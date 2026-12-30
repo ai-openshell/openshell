@@ -155,11 +155,11 @@ impl Health {
                 metrics::gauge!("openshell_sandboxd_vcpus", "state" => kind)
                     .set(f64::from(resources.vcpus));
                 metrics::describe_gauge!(
-                    "openshell_sandboxd_cpu_millicores",
-                    "Node CPU millicores by allocation state."
+                    "openshell_sandboxd_cpu_cores",
+                    "Node CPU capacity and commitments in cores by allocation state."
                 );
-                metrics::gauge!("openshell_sandboxd_cpu_millicores", "state" => kind)
-                    .set(f64::from(resources.cpu_millis));
+                metrics::gauge!("openshell_sandboxd_cpu_cores", "state" => kind)
+                    .set(f64::from(resources.cpu_millis) / 1000.0);
                 metrics::describe_gauge!(
                     "openshell_sandboxd_memory_bytes",
                     "Node memory bytes by allocation state."
@@ -299,6 +299,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn metrics_remain_available_while_unready_and_draining() {
+        let health = Arc::new(Health::default());
+        let (code, body) = request(&health, "/metrics").await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("openshell_sandboxd_ready 0"));
+
+        let status = NodeStatus {
+            draining: true,
+            ..NodeStatus::default()
+        };
+        let (sender, receiver) = watch::channel(Snapshot::from(&status));
+        health.attach(receiver);
+        health.set_serving(true);
+        for unready in [false, true] {
+            if unready {
+                sender.send_modify(|snapshot| {
+                    snapshot.observed_at = Instant::now().checked_sub(MAX_OBSERVATION_AGE);
+                });
+            }
+            let expected = if unready {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(request(&health, "/readyz").await.0, expected);
+            let (code, body) = request(&health, "/metrics").await;
+            assert_eq!(code, StatusCode::OK);
+            assert!(body.contains("openshell_sandboxd_draining 1"));
+            assert!(body.contains(&format!("openshell_sandboxd_ready {}", u8::from(!unready))));
+        }
+        health.stop();
+        let (code, body) = request(&health, "/metrics").await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("openshell_sandboxd_ready 0"));
+        assert!(body.contains("openshell_sandboxd_draining 1"));
+    }
+
+    #[tokio::test]
     async fn prometheus_reports_current_bounded_observations() {
         let health = Arc::new(Health::default());
         let status = NodeStatus {
@@ -311,7 +349,7 @@ mod tests {
             }),
             committed: Some(Resources {
                 vcpus: 2,
-                cpu_millis: 2000,
+                cpu_millis: 2500,
                 memory_mib: 512,
                 disk_mib: 1024,
             }),
@@ -333,7 +371,8 @@ mod tests {
             "openshell_sandboxd_active_boots 1",
             "openshell_sandboxd_active_image_preparations 2",
             "openshell_sandboxd_vcpus{state=\"allocatable\"} 8",
-            "openshell_sandboxd_cpu_millicores{state=\"committed\"} 2000",
+            "openshell_sandboxd_cpu_cores{state=\"allocatable\"} 8",
+            "openshell_sandboxd_cpu_cores{state=\"committed\"} 2.5",
             "openshell_sandboxd_memory_bytes{state=\"committed\"} 536870912",
             "openshell_sandboxd_disk_bytes{state=\"committed\"} 1073741824",
         ] {
@@ -341,6 +380,7 @@ mod tests {
         }
         assert!(body.contains("# TYPE openshell_sandboxd_ready gauge"));
         assert!(!body.contains("private-node-name"));
+        assert!(!body.contains("cpu_millicores"));
         sender.send_modify(|snapshot| {
             snapshot.draining = true;
             snapshot.instances = 3;

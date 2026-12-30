@@ -1832,8 +1832,13 @@ sandboxd's logical HTTP readiness at `/readyz` on `node.health.port` (default
 requires completed startup/recovery, a serving control API, fresh manager
 observations, and a daemon that is not shutting down. Full capacity and draining
 alone do not make the node unready: draining nodes remain discoverable to manage
-existing instances, while the scheduler excludes them from new placements. Restrict this unauthenticated
-host-network listener to kubelets and monitoring using node firewall rules.
+existing instances, while the scheduler excludes them from new placements.
+For metrics discovery, use the chart's separate headless `<fullname>-metrics`
+Service, whose `metrics` port publishes unready targets. Avoid readiness-based
+scrape filters so `ready` and `draining` gauges remain observable. The CPU
+allocation gauge uses cores (`openshell_sandboxd_cpu_cores`), rather than CPU time.
+Restrict this unauthenticated host-network listener to kubelets and monitoring
+using node firewall rules.
 
 #### Experimental warm capacity
 

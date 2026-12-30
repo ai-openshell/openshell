@@ -37,15 +37,26 @@ The manager normally publishes observations at least every five seconds. Probe
 and scrape handlers read a fixed-size observation without host checks or
 per-instance enumeration. Full placement capacity and draining alone do not change
 readiness. A draining node must remain discoverable for control of existing
-instances; the scheduler's existing draining flag excludes new placements. `/healthz` reports process responsiveness, not capacity or readiness;
+instances; the scheduler's existing draining flag excludes new placements.
+`/healthz` reports process responsiveness, not capacity or readiness;
 the chart does not add a liveness restart policy.
 
 Metrics use the `openshell_sandboxd_` prefix. Resource gauges are `vcpus`,
-`cpu_millicores`, `memory_bytes`, and `disk_bytes`, with only two `state` label
+`cpu_cores`, `memory_bytes`, and `disk_bytes`, with only two `state` label
 values: `allocatable` and `committed`. The other gauges are `ready`, `draining`,
 `instances` (including unbound reservations), `max_instances`, `active_boots`,
 and `active_image_preparations`. No sandbox, image, or node identifiers are
-exported; monitoring should attach target labels.
+exported; monitoring should attach target labels. `cpu_cores` converts configured
+CPU millicores to cores (for example, `2500` millicores becomes `2.5` cores).
+These are capacity and reservation gauges. CPU time/utilization counters such
+as node-exporter's `node_cpu_seconds_total` remain the host exporter's concern.
+
+The chart's separate headless `<fullname>-metrics` Service publishes unready
+addresses for monitoring; use its named `metrics` port and avoid readiness-based
+scrape filters. See the [chart scrape example](../../deploy/helm/openshell-sandboxd/README.md#health-and-metrics).
+`/metrics` remains HTTP 200 while `/readyz` fails and while draining. These gauges
+report sampled state, not a guaranteed record of every drain/shutdown transition.
+Use Prometheus `up` and missing-series detection after a process or Pod disappears.
 
 This listener is unauthenticated. Bind loopback for standalone use or restrict
 access to kubelets and monitoring through node firewall rules. Helm uses host

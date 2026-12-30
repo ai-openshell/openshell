@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+{{- $name := include "openshell-sandboxd.fullname" . -}}
+# Separate discovery for monitoring: retain targets while /readyz fails without
+# publishing unready nodes through the gateway's node-control discovery Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name | trunc 55 | trimSuffix "-" }}-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openshell-sandboxd.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: node
+  ports:
+    - name: metrics
+      port: {{ include "openshell-sandboxd.healthPort" . }}
+      targetPort: health

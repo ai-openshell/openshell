@@ -24,10 +24,44 @@ existing instances; the scheduler excludes draining nodes from new placements.
 The HTTP listener stays live during initialization and graceful shutdown;
 readiness failure does not itself trigger a liveness restart.
 
-Scrape each node Pod's named `health` port at `/metrics`. This listener uses
-unauthenticated HTTP on the host network: restrict node firewall access to
-kubelet probes and monitoring. Pod NetworkPolicy alone may not protect
-host-network listeners. It serves no node-control operations.
+The chart creates a separate headless `<fullname>-metrics` Service with
+`publishNotReadyAddresses: true` and a named `metrics` port targeting the Pod's
+`health` port. Discover scrape targets through this Service's EndpointSlices so
+startup and unready daemons remain observable. The node-control discovery
+Service keeps its existing readiness filtering. Do not filter metrics targets by
+Pod readiness or use the node-control Service for scrape discovery.
+
+For example, for release `openshell` in namespace `openshell`, add this
+Prometheus scrape job (the Prometheus account needs Kubernetes discovery access):
+
+```yaml
+scrape_configs:
+  - job_name: openshell-sandboxd
+    metrics_path: /metrics
+    kubernetes_sd_configs:
+      - role: endpointslice
+        namespaces:
+          names: [openshell]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_service_name]
+        regex: openshell-sandboxd-metrics
+        action: keep
+      - source_labels: [__meta_kubernetes_endpointslice_port_name]
+        regex: metrics
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node
+```
+
+`/metrics` returns HTTP 200 independently of `/readyz`, including while draining
+and during graceful shutdown while the listener remains running. `ready` and
+`draining` report sampled state; a brief transition can occur between scrapes.
+Use Prometheus `up` for discovered targets that cannot be scraped and missing
+series detection for targets removed when their Pod disappears.
+
+This listener uses unauthenticated HTTP on the host network: restrict node
+firewall access to kubelet probes and monitoring. Pod NetworkPolicy alone may not
+protect host-network listeners. It serves no node-control operations.
 
 See [`crates/openshell-sandboxd/README.md`](../../../crates/openshell-sandboxd/README.md)
 for prerequisites, node-control mTLS setup, guest kernel build instructions,

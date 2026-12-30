@@ -71,8 +71,10 @@ valid port in the same upgrade. `metrics.tls.enabled=true` requires
 
 The separate `deploy/helm/openshell-sandboxd` chart uses HTTP `/readyz` on
 `node.health.port` (default `7701`); it no longer probes the mTLS control port.
-The same listener serves `/healthz` and Prometheus `/metrics`. Match the node
-image to the chart version. With host networking, restrict this unauthenticated
+The same listener serves `/healthz` and Prometheus `/metrics`. Scrape through the
+separate headless `<fullname>-metrics` Service's named `metrics` port; it publishes
+unready addresses so monitoring is independent of control discovery. Do not drop
+scrape targets based on readiness. Match the node image to the chart version. With host networking, restrict this unauthenticated
 listener through node firewall rules. For Linux KVM-backed development, use
 `mise run sandboxd:dev:up`, `sandboxd:dev:deploy`, and `sandboxd:dev:smoke`.
 

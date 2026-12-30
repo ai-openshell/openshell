@@ -4,6 +4,7 @@ suite: sandboxd health endpoints
 templates:
   - templates/sandboxd-configmap.yaml
   - templates/sandboxd-daemonset.yaml
+  - templates/sandboxd-metrics-service.yaml
 tests:
   - it: probes logical readiness on the dedicated health listener
     asserts:
@@ -45,12 +46,16 @@ tests:
         equal:
           path: spec.template.spec.containers[0].ports[0].containerPort
           value: 7700
+      - template: templates/sandboxd-metrics-service.yaml
+        equal:
+          path: spec.ports[0].port
+          value: 17701
 
   - it: rejects a health port shared with node control
     set:
       node.health.port: 7700
     asserts:
-      - template: templates/sandboxd-daemonset.yaml
+      - template: templates/sandboxd-metrics-service.yaml
         failedTemplate:
           errorMessage: "node.health.port must differ from nodeControl.port"
 
@@ -58,7 +63,7 @@ tests:
     set:
       node.health.port: 0
     asserts:
-      - template: templates/sandboxd-daemonset.yaml
+      - template: templates/sandboxd-metrics-service.yaml
         failedTemplate:
           errorMessage: "node.health.port must be an integer from 1 to 65535"
 
@@ -66,6 +71,54 @@ tests:
     set:
       node.health.port: 65536
     asserts:
-      - template: templates/sandboxd-daemonset.yaml
+      - template: templates/sandboxd-metrics-service.yaml
         failedTemplate:
           errorMessage: "node.health.port must be an integer from 1 to 65535"
+
+  - it: retains unready metrics targets independently of control discovery
+    release:
+      name: openshell
+      namespace: monitoring-test
+    asserts:
+      - template: templates/sandboxd-metrics-service.yaml
+        equal:
+          path: metadata.name
+          value: openshell-sandboxd-metrics
+      - template: templates/sandboxd-metrics-service.yaml
+        equal:
+          path: metadata.namespace
+          value: monitoring-test
+      - template: templates/sandboxd-metrics-service.yaml
+        equal:
+          path: metadata.labels["app.kubernetes.io/component"]
+          value: metrics
+      - template: templates/sandboxd-metrics-service.yaml
+        equal:
+          path: spec.clusterIP
+          value: None
+      - template: templates/sandboxd-metrics-service.yaml
+        equal:
+          path: spec.publishNotReadyAddresses
+          value: true
+      - template: templates/sandboxd-metrics-service.yaml
+        equal:
+          path: spec.selector
+          value:
+            app.kubernetes.io/instance: openshell
+            app.kubernetes.io/component: node
+      - template: templates/sandboxd-metrics-service.yaml
+        equal:
+          path: spec.ports
+          value:
+            - name: metrics
+              port: 7701
+              targetPort: health
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 1
+        notExists:
+          path: spec.publishNotReadyAddresses
+      - template: templates/sandboxd-daemonset.yaml
+        documentIndex: 1
+        equal:
+          path: spec.ports[0].name
+          value: control
