@@ -21,7 +21,10 @@ use crate::certgen;
 use crate::compute::driver_config::GuestTlsPaths;
 use crate::config_file::{self, ConfigFile, GatewayFileSection};
 use crate::defaults::{self, LocalTlsPaths};
-use crate::{ComputeDriverRegistry, ServerStartupConfig, run_server, tracing_bus::TracingLogBus};
+use crate::{
+    ComputeDriverRegistry, ServerStartupConfig, record_forwarder::SandboxRecordForwarder,
+    run_server,
+};
 
 /// `OpenShell` gateway process - gRPC and HTTP server with protocol multiplexing.
 ///
@@ -358,7 +361,7 @@ struct RunArgs {
     enable_gateway_service_auth: bool,
 
     /// Hostname format for exposed sandbox services: `readable` (default)
-    /// keeps `<workspace>--<sandbox>[--<service>]` hostnames; `hashed` mints
+    /// uses readable labels up to 63 characters and hashes longer labels. `hashed` always mints
     /// opaque one-label hostnames discriminated by the gateway installation
     /// name.
     #[arg(long, env = "OPENSHELL_SERVICE_HOSTNAME_FORMAT")]
@@ -1031,7 +1034,7 @@ async fn run_from_args(
         tracing::debug!("gateway OCSF identity already initialized, keeping existing");
     }
 
-    let tracing_log_bus = TracingLogBus::new();
+    let record_forwarder = SandboxRecordForwarder::new();
     let ocsf_log = prepared
         .config_file
         .as_ref()
@@ -1065,7 +1068,7 @@ async fn run_from_args(
             filter_directives: &EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new(&prepared.config.log_level))
                 .to_string(),
-            tracing_log_bus: &tracing_log_bus,
+            record_forwarder: &record_forwarder,
             ocsf_log: ocsf_log.as_ref(),
             otlp: otlp_export.as_ref(),
             driver: compute_driver_tracing,
@@ -1222,7 +1225,7 @@ async fn run_from_args(
 
     let result = Box::pin(run_server(
         prepared,
-        tracing_log_bus,
+        record_forwarder,
         compute_drivers,
         metrics_recorder,
     ))
@@ -5978,8 +5981,8 @@ enable_loopback_service_http = false
                     .expect("server config is prepared");
                 assert!(!prepared.config.service_routing.enabled);
                 assert_eq!(
-                    prepared.config.service_routing_discriminator(),
-                    Some("gateway-west")
+                    prepared.config.service_hostname().gateway_name,
+                    "gateway-west"
                 );
 
                 let invalid_path = state.path().join("invalid-gateway-name.toml");

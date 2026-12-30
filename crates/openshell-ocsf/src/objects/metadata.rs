@@ -22,10 +22,6 @@ pub struct Metadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uid: Option<String>,
 
-    /// Log source path (e.g., "/dev/kmsg" for bypass detection).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub log_source: Option<String>,
-
     /// Identifier shared by events about the same request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub correlation_uid: Option<String>,
@@ -78,7 +74,6 @@ mod tests {
             product: Product::openshell_sandbox("0.1.0"),
             profiles: vec!["security_control".to_string(), "container".to_string()],
             uid: Some("sandbox-abc123".to_string()),
-            log_source: None,
             correlation_uid: None,
         };
 
@@ -90,18 +85,16 @@ mod tests {
     }
 
     #[test]
-    fn test_metadata_with_log_source() {
+    fn test_metadata_omits_empty_profiles() {
         let metadata = Metadata {
             version: "1.8.0".to_string(),
             product: Product::openshell_sandbox("0.1.0"),
             profiles: vec![],
             uid: None,
-            log_source: Some("/dev/kmsg".to_string()),
             correlation_uid: None,
         };
 
         let json = serde_json::to_value(&metadata).unwrap();
-        assert_eq!(json["log_source"], "/dev/kmsg");
         // Empty profiles should be omitted
         assert!(json.get("profiles").is_none());
     }

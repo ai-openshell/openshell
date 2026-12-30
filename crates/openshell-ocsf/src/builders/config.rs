@@ -3,22 +3,18 @@
 
 //! Builder for Device Config State Change [5019] events.
 
-use crate::builders::ContextRef;
-use crate::enums::{SecurityLevelId, SeverityId, StateId, StatusId};
-use crate::events::base_event::BaseEventData;
+use crate::builders::{CommonFields, ContextRef};
+use crate::enums::{SecurityLevelId, StateId};
+use crate::events::EventClass;
 use crate::events::{DeviceConfigStateChangeEvent, OcsfEvent};
 
 /// Builder for Device Config State Change [5019] events.
 pub struct ConfigStateChangeBuilder<'a> {
     ctx: ContextRef<'a>,
-    severity: SeverityId,
-    status: Option<StatusId>,
+    common: CommonFields,
     state_id: Option<StateId>,
     state_label: Option<String>,
     security_level: Option<SecurityLevelId>,
-    prev_security_level: Option<SecurityLevelId>,
-    message: Option<String>,
-    unmapped: serde_json::Map<String, serde_json::Value>,
 }
 
 impl<'a> ConfigStateChangeBuilder<'a> {
@@ -26,14 +22,10 @@ impl<'a> ConfigStateChangeBuilder<'a> {
     pub fn new(ctx: impl Into<ContextRef<'a>>) -> Self {
         Self {
             ctx: ctx.into(),
-            severity: SeverityId::Informational,
-            status: None,
+            common: CommonFields::default(),
             state_id: None,
             state_label: None,
             security_level: None,
-            prev_security_level: None,
-            message: None,
-            unmapped: serde_json::Map::new(),
         }
     }
 
@@ -50,44 +42,23 @@ impl<'a> ConfigStateChangeBuilder<'a> {
         self.security_level = Some(id);
         self
     }
-    #[must_use]
-    pub fn prev_security_level(mut self, id: SecurityLevelId) -> Self {
-        self.prev_security_level = Some(id);
-        self
-    }
-
-    /// Add an unmapped field.
-    #[must_use]
-    pub fn unmapped(mut self, key: &str, value: impl Into<serde_json::Value>) -> Self {
-        self.unmapped.insert(key.to_string(), value.into());
-        self
-    }
 
     #[must_use]
     pub fn build(self) -> OcsfEvent {
-        let mut base = BaseEventData::new(
-            5019,
-            "Device Config State Change",
-            5,
-            "Discovery",
+        let base = self.ctx.base_event(
+            EventClass::DeviceConfigStateChange,
             1,
             "Log", // activity_id=1 (Log)
-            self.severity,
             self.ctx
                 .metadata(&["security_control", "container", "host"]),
+            self.common,
         );
-        if !self.unmapped.is_empty() {
-            base.unmapped = Some(serde_json::Value::Object(self.unmapped));
-        }
-        self.ctx
-            .apply_common_fields(&mut base, self.status, self.message);
 
         OcsfEvent::DeviceConfigStateChange(DeviceConfigStateChangeEvent {
             base,
             state: self.state_id,
             state_custom_label: self.state_label,
             security_level: self.security_level,
-            prev_security_level: self.prev_security_level,
         })
     }
 }
@@ -98,6 +69,7 @@ impl_builder_setters!(ConfigStateChangeBuilder);
 mod tests {
     use super::*;
     use crate::builders::test_sandbox_context;
+    use crate::enums::{SeverityId, StatusId};
 
     #[test]
     fn test_config_state_change_builder() {
@@ -105,7 +77,6 @@ mod tests {
         let event = ConfigStateChangeBuilder::new(&ctx)
             .state(StateId::Enabled, "loaded")
             .security_level(SecurityLevelId::Secure)
-            .prev_security_level(SecurityLevelId::Unknown)
             .severity(SeverityId::Informational)
             .status(StatusId::Success)
             .unmapped("policy_version", serde_json::json!("v3"))

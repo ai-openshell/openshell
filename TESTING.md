@@ -5,6 +5,9 @@
 E2E tests run against a real OpenShell gateway. You can run them against your
 own deployment or use the same environments as CI.
 
+To test your compute driver,
+follow the [conformance walkthrough](tests/suites/conformance/README.md#running-it).
+
 - [testkit](tests/testkit/README.md) wraps a normal Rust test with
   `#[testkit::test]`. It injects a `Context` connected to a gateway and provides
   helpers for common operations like creating sandboxes, running commands,
@@ -195,6 +198,22 @@ Tests for the repository's Python scripts use the `*_test.py` suffix and live
 next to the script they test. `mise run test:python-scripts` runs the release,
 test-guest gateway config, and license header script tests; other script tests
 have their own `test:*` tasks in `tasks/test.toml`.
+
+## Logging tests
+
+Logging compatibility runs in `drivers/kubernetes/logging` with the `k3s` and
+`k3s-shared-supervisor` installers. The destructive
+`destructive/kubernetes-logging` suite checks history and cursor retention
+across gateway/supervisor restarts and mirror recovery after replacement.
+
+For an existing disposable Helm fixture, set `OPENSHELL_TEST_KUBECONFIG`,
+`OPENSHELL_TEST_KUBE_NAMESPACE`, `OPENSHELL_TEST_KUBE_RELEASE`, and
+`OPENSHELL_TEST_DISPOSABLE_GATEWAY=1`. Run
+`mise run e2e:kubernetes:logging-compatibility` or
+`mise run e2e:kubernetes:logging`. These tasks do not provision a fixture.
+Recovery requires shared supervisors and a gateway port-forward that reconnects
+after replacement. The helper locates containers across the selected k3d/kind
+nodes; other environments must supply `OPENSHELL_TEST_KILL_CONTAINER`.
 
 ## Testing exposed services
 

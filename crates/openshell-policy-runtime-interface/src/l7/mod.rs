@@ -3,9 +3,7 @@
 
 //! Parsed request metadata and policy configuration, independent of transport.
 
-use crate::policy_types::{
-    AccessSetting, EndpointConfig, EndpointProtocol, EnforcementSetting, TlsSetting,
-};
+use crate::policy_types::{AccessSetting, EndpointConfig, EnforcementSetting, TlsSetting};
 use openshell_core::mcp::McpProtocolVersion;
 pub use openshell_core::policy_l7::L7Protocol;
 use openshell_core::policy_l7::{
@@ -185,6 +183,8 @@ fn sorted(mut policies: Vec<String>) -> Vec<String> {
 /// Parsed L7 request metadata used for policy evaluation and logging.
 #[derive(Debug, Clone)]
 pub struct L7RequestInfo {
+    /// True for a WebSocket upgrade or a message on an upgraded connection.
+    pub is_websocket: bool,
     /// Protocol action: HTTP method (GET, POST, ...) or SQL command (SELECT, INSERT, ...).
     pub action: String,
     /// Target: URL path for REST, or empty for SQL.
@@ -336,10 +336,18 @@ pub fn parse_tls_mode(config: &EndpointConfig) -> TlsMode {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Credential guard mirrors independent endpoint policy toggles."
+)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EndpointCredentialGuard {
     pub provider_credentialed: bool,
     pub allow_uninspected_credentials: bool,
+    /// The endpoint opts in to sending provider credentials upstream over
+    /// plaintext HTTP, and either inspects HTTP or admits credentials on
+    /// uninspected traffic.
+    pub allow_plaintext_credentials: bool,
     pub has_l7_protocol: bool,
     pub tls: TlsMode,
 }
@@ -355,13 +363,17 @@ impl EndpointCredentialGuard {
 }
 
 pub fn parse_endpoint_credential_guard(config: &EndpointConfig) -> EndpointCredentialGuard {
-    EndpointCredentialGuard {
+    let mut guard = EndpointCredentialGuard {
         provider_credentialed: config.provider_credentialed,
         allow_uninspected_credentials: config.allow_uninspected_credentials,
-        // Any declared protocol counts, including explicit TCP.
-        has_l7_protocol: config.protocol != EndpointProtocol::None,
+        allow_plaintext_credentials: config.allow_plaintext_credentials,
+        // Only a protocol the relay inspects counts. Native TCP is declared
+        // but uninspected.
+        has_l7_protocol: parse_l7_config(config).is_some(),
         tls: parse_tls_mode(config),
-    }
+    };
+    guard.allow_plaintext_credentials &= !guard.blocks_connect();
+    guard
 }
 
 pub fn parse_canonical_mcp_versions(labels: &[String]) -> Option<Vec<McpProtocolVersion>> {
@@ -1757,6 +1769,7 @@ pub fn l7_request_policy_input(
         },
         "request": {
             "method": request.action,
+            "is_websocket": request.is_websocket,
             "path": request.target,
             "query_params": request.query_params.clone(),
             "graphql": request.graphql.clone(),

@@ -143,6 +143,14 @@ Multi-architecture release builds use Buildx and its image cache;
 `setup-buildx` must not export the runtime token. See `CI.md#envoy-service-router-images`
 for the cache and builder configuration.
 
+Logging E2E uses the testkit suites `drivers/kubernetes/logging` (dedicated
+and shared supervisor compatibility) and `destructive/kubernetes-logging`
+(gateway restart, in-place supervisor restart, and mirror recovery). Inspect
+their `e2e-results-drivers-kubernetes-logging-*` and
+`e2e-results-destructive-kubernetes-logging-*` artifacts. Recovery uses the
+installer's `OPENSHELL_TEST_KILL_CONTAINER` hook and a disposable gateway;
+it does not use the legacy `e2e/rust` harness.
+
 For Branch Checks `Reviewer Roster` failures, the log lists non-collaborators in
 `REVIEWERS.md`. Remove those entries or arrange repository access before rerunning.
 Lookup errors fail the check rather than treating missing results as eligibility.
@@ -151,7 +159,7 @@ App-listener E2E uses the testkit suites `drivers/kubernetes/app-listener` and
 `drivers/kubernetes/app-listener-disabled`. Their rows in
 `tests/suites/ci-matrix.yaml` cover dedicated poll/push and shared supervisors,
 including explicitly disabled listeners. Inspect the corresponding
-`e2e-results-drivers-kubernetes-app-listener[-disabled]-ubuntu-k3s-<installer>`
+`e2e-results-drivers-kubernetes-app-listener[-disabled]-ubuntu-k3s-app-listener-tls-<installer>`
 artifact for nextest results and guest diagnostics.
 
 The `features/service-router-envoy` rows use `k3s-service-router-envoy` and

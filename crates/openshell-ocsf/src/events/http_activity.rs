@@ -91,16 +91,14 @@ impl Serialize for HttpActivityEvent {
 mod tests {
     use super::*;
     use crate::enums::{ActionId, DispositionId, SeverityId};
+    use crate::events::EventClass;
     use crate::objects::{Metadata, Product, Url};
 
     #[test]
     fn test_http_activity_serialization() {
         let event = HttpActivityEvent {
             base: BaseEventData::new(
-                4002,
-                "HTTP Activity",
-                4,
-                "Network Activity",
+                EventClass::HttpActivity,
                 3,
                 "Get",
                 SeverityId::Informational,
@@ -109,7 +107,6 @@ mod tests {
                     product: Product::openshell_sandbox("0.1.0"),
                     profiles: vec!["security_control".to_string()],
                     uid: Some("sandbox-abc123".to_string()),
-                    log_source: None,
                     correlation_uid: None,
                 },
             ),
