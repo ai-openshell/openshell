@@ -1745,12 +1745,13 @@ mod linux {
             &self,
             request: tonic::Request<DescribeIsolationBackendRequest>,
         ) -> Result<tonic::Response<DescribeIsolationBackendResponse>, tonic::Status> {
-            let backend =
-                openshell_sandbox_backend::isolation_protocol::metadata("openshell/sandbox");
-            openshell_sandbox_backend::isolation_protocol::negotiate(
-                &backend,
-                request.into_inner().supervisor,
-            )?;
+            use openshell_sandbox_backend::isolation_protocol;
+
+            let mut backend = isolation_protocol::metadata("openshell/sandbox");
+            backend
+                .supported_capabilities
+                .push(isolation_protocol::EXEC_PTY_SIZE_CAPABILITY.to_owned());
+            isolation_protocol::negotiate(&backend, request.into_inner().supervisor)?;
             self.negotiated.store(true, Ordering::Release);
             Ok(tonic::Response::new(DescribeIsolationBackendResponse {
                 backend: Some(backend),

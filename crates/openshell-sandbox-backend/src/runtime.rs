@@ -1343,6 +1343,12 @@ impl BoundaryExec {
 }
 
 impl BoundaryExec {
+    pub fn supports_initial_pty_size(&self) -> bool {
+        self.client
+            .backend_supports_exec_pty_size
+            .load(Ordering::Acquire)
+    }
+
     pub async fn exec(&self, spec: ExecSpec) -> Result<ExecSession, BackendError> {
         let mut generation = self.publication_generation.lock().await;
         self.synchronize(&mut generation).await?;
@@ -1765,6 +1771,7 @@ struct BoundaryClient {
     backend_supports_suspend: AtomicBool,
     backend_supports_process_events: AtomicBool,
     backend_supports_log_mirror: AtomicBool,
+    backend_supports_exec_pty_size: AtomicBool,
     supervisor_instance_id: crate::boundary_protocol::SupervisorInstanceId,
     sandbox_bearer: openshell_core::jwt::SessionBearerTokenSlot,
     attach_request_timeout: Duration,
@@ -1974,6 +1981,7 @@ impl BoundaryClient {
             backend_supports_suspend: AtomicBool::new(false),
             backend_supports_process_events: AtomicBool::new(false),
             backend_supports_log_mirror: AtomicBool::new(false),
+            backend_supports_exec_pty_size: AtomicBool::new(false),
             supervisor_instance_id: crate::boundary_protocol::SupervisorInstanceId::new(),
             sandbox_bearer,
             attach_request_timeout: ATTACH_REQUEST_TIMEOUT,
@@ -2828,6 +2836,12 @@ impl BoundaryClient {
         self.backend_supports_process_events.store(
             backend.supported_capabilities.iter().any(|capability| {
                 capability == crate::isolation_protocol::PROCESS_EVENTS_CAPABILITY
+            }),
+            Ordering::Release,
+        );
+        self.backend_supports_exec_pty_size.store(
+            backend.supported_capabilities.iter().any(|capability| {
+                capability == crate::isolation_protocol::EXEC_PTY_SIZE_CAPABILITY
             }),
             Ordering::Release,
         );

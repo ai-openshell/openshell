@@ -20,6 +20,7 @@ use crate::main_session::{MainOutput, MainSession};
 use libc;
 use miette::{IntoDiagnostic, Result};
 use openshell_core::VERSION;
+use openshell_isolation_interface::contract::TerminalSize;
 use openshell_ocsf::{
     ActionId, ActivityId, DispositionId, SeverityId, SshActivityBuilder, StatusId, ocsf_emit,
 };
@@ -1315,7 +1316,11 @@ impl SshHandler {
             .ok_or_else(|| anyhow::anyhow!("start_shell on unknown channel {channel:?}"))?;
         let no_login_shell = state.no_login_shell;
         let pty = state.pty_request.take();
-        let pty_requested = pty.is_some();
+        let pty_size = pty.as_ref().map(|request| TerminalSize {
+            cols: to_u16(request.col_width.max(1)),
+            rows: to_u16(request.row_height.max(1)),
+        });
+        let size_at_launch = self.boundary_exec.supports_initial_pty_size();
         let env = pty
             .as_ref()
             .map(|request| vec![("TERM".to_string(), request.term.clone())])
@@ -1333,19 +1338,22 @@ impl SshHandler {
                 runtime_helper: None,
                 env,
                 workdir: None,
-                pty: pty_requested,
-                pty_size: None,
+                pty: pty.is_some(),
+                pty_size: pty_size.filter(|_| size_at_launch),
             },
         )
         .await?;
-        if let (Some(pty), Some(terminal)) = (
-            pty,
-            self.channels
-                .get(&channel)
-                .and_then(|state| state.terminal.as_ref()),
-        ) {
+        // Older boundaries still need the initial dimensions after exec returns.
+        if !size_at_launch
+            && let (Some(size), Some(terminal)) = (
+                pty_size,
+                self.channels
+                    .get(&channel)
+                    .and_then(|state| state.terminal.as_ref()),
+            )
+        {
             terminal
-                .resize(to_u16(pty.col_width.max(1)), to_u16(pty.row_height.max(1)))
+                .resize(size.cols, size.rows)
                 .await
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
