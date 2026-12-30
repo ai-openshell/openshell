@@ -241,61 +241,146 @@ async fn start_optional_ssh(
     Ok(None)
 }
 
-/// Report the canonical process exit until the gateway acknowledges it.
+type ExitNotificationResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+fn is_permanent_exit_rejection(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    error.downcast_ref::<tonic::Status>().is_some_and(|status| {
+        matches!(
+            status.code(),
+            tonic::Code::Unauthenticated
+                | tonic::Code::PermissionDenied
+                | tonic::Code::NotFound
+                | tonic::Code::InvalidArgument
+                | tonic::Code::Unimplemented
+                | tonic::Code::OutOfRange
+        )
+    })
+}
+
+async fn retry_exit_notification<F, Fut>(
+    sandbox_id: &str,
+    instance_id: &str,
+    operation: &'static str,
+    mut notify: F,
+) where
+    F: FnMut() -> Fut + Send,
+    Fut: Future<Output = ExitNotificationResult> + Send,
+{
+    let mut delay = Duration::from_millis(250);
+    loop {
+        match notify().await {
+            Ok(()) => return,
+            Err(error) if is_permanent_exit_rejection(error.as_ref()) => {
+                tracing::warn!(sandbox_id, instance_id, %error, "{operation} permanently rejected; stopping retries");
+                return;
+            }
+            Err(error) => {
+                // FailedPrecondition may mean finalization raced with exit
+                // persistence. Transport and store failures also remain retryable.
+                tracing::warn!(sandbox_id, instance_id, %error, "{operation} failed; retrying");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+/// Report the canonical process exit until accepted or permanently rejected.
 pub async fn report_main_process_exit(
     gateway: &openshell_core::grpc_client::GatewayEndpoint,
     sandbox_id: &str,
     instance_id: &str,
     exit_code: i32,
 ) {
-    let mut delay = Duration::from_millis(250);
-    loop {
-        match crate::supervisor_session::report_main_process_exit(
+    retry_exit_notification(sandbox_id, instance_id, "main-process exit report", || {
+        crate::supervisor_session::report_main_process_exit(
             gateway,
             sandbox_id,
             instance_id,
             exit_code,
         )
-        .await
-        {
-            Ok(()) => break,
-            Err(error) => {
-                tracing::warn!(%error, "main-process exit report failed; retrying");
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(2));
-            }
-        }
-    }
+    })
+    .await;
 }
 
-/// Finalize canonical process terminal delivery until acknowledged.
+/// Finalize terminal delivery until accepted or permanently rejected.
 pub async fn finalize_main_process_exit(
     gateway: &openshell_core::grpc_client::GatewayEndpoint,
     sandbox_id: &str,
     instance_id: &str,
 ) {
-    let mut delay = Duration::from_millis(250);
-    loop {
-        match crate::supervisor_session::finalize_main_process_exit(
-            gateway,
-            sandbox_id,
-            instance_id,
-        )
-        .await
-        {
-            Ok(()) => break,
-            Err(error) => {
-                tracing::warn!(%error, "main-process finalization failed; retrying");
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(2));
-            }
-        }
-    }
+    retry_exit_notification(sandbox_id, instance_id, "main-process finalization", || {
+        crate::supervisor_session::finalize_main_process_exit(gateway, sandbox_id, instance_id)
+    })
+    .await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn exit_notifications_stop_after_a_permanent_gateway_rejection() {
+        use std::sync::atomic::AtomicUsize;
+        for code in [
+            tonic::Code::Unauthenticated,
+            tonic::Code::PermissionDenied,
+            tonic::Code::NotFound,
+            tonic::Code::InvalidArgument,
+            tonic::Code::Unimplemented,
+            tonic::Code::OutOfRange,
+        ] {
+            let attempts = AtomicUsize::new(0);
+            retry_exit_notification("sandbox-deleted", "instance-old", "test report", || {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                let result: ExitNotificationResult =
+                    Err(Box::new(tonic::Status::new(code, "permanent rejection")));
+                std::future::ready(result)
+            })
+            .await;
+            assert_eq!(attempts.load(Ordering::Relaxed), 1, "{code:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exit_notifications_retry_transient_errors_until_acknowledged() {
+        use std::sync::atomic::AtomicUsize;
+        for code in [
+            tonic::Code::Unavailable,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::ResourceExhausted,
+            tonic::Code::Aborted,
+            tonic::Code::Internal,
+            tonic::Code::Unknown,
+            tonic::Code::FailedPrecondition,
+        ] {
+            let attempts = AtomicUsize::new(0);
+            retry_exit_notification("sandbox-live", "instance-current", "test report", || {
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                let result: ExitNotificationResult = if attempt < 2 {
+                    Err(Box::new(tonic::Status::new(code, "retryable failure")))
+                } else {
+                    Ok(())
+                };
+                std::future::ready(result)
+            })
+            .await;
+            assert_eq!(attempts.load(Ordering::Relaxed), 3, "{code:?}");
+        }
+        let attempts = AtomicUsize::new(0);
+        retry_exit_notification("sandbox-live", "instance-current", "test report", || {
+            let result: ExitNotificationResult = if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                Err(Box::new(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                )))
+            } else {
+                Ok(())
+            };
+            std::future::ready(result)
+        })
+        .await;
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
 
     // Unit-only boundary fixture: these tests exercise access-plane composition,
     // not isolation enforcement or E2E qualification.

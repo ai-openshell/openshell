@@ -366,6 +366,14 @@ The supervisor orders log lines and platform events in a shared ingestion sequen
 
 Startup-event cursors also resume across the database journal's handoff to the supervisor. `event_tail` controls only the initial replay of a new watch. A new watch of an established sandbox still honors its tail limits if it waits for the supervisor to reconnect. If the supervisor no longer retains the journal resume position, the watch ends with `OUT_OF_RANGE` instead of silently skipping events. If earlier supervisor records were trimmed but the journal position remains, replay continues with a loss warning.
 
+## Exit and Exec Diagnostics
+
+Exit-report and finalization warnings include `sandbox_id` and `instance_id`.
+A permanent gateway rejection stops those retries; transient failures continue
+with backoff. Mediated DNS accept warnings also include `sandbox_id`.
+If SSH exec cannot obtain its final status, it logs the underlying wait error
+with the sandbox and channel before returning exit code 74.
+
 ## Console Colors
 
 The gateway and compute drivers color their console logs only when the output stream is a terminal that renders ANSI, so logs collected from containers and services are plain text. Set `NO_COLOR` to any non-empty value to disable color on a terminal, or `FORCE_COLOR` to keep it when piping output.

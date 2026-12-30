@@ -30,13 +30,16 @@ const MEDIATION_ACCEPT_WINDOW: usize = 32;
 const MEDIATION_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 const MEDIATION_MAX_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
-async fn accept_mediated_dns(source: Arc<NetworkMediationSource>) -> PendingDnsQuery {
+async fn accept_mediated_dns(
+    source: Arc<NetworkMediationSource>,
+    sandbox_id: Arc<str>,
+) -> PendingDnsQuery {
     let mut delay = MEDIATION_RETRY_DELAY;
     loop {
         match source.accept_dns().await {
             Ok(query) => return query,
             Err(error) => {
-                tracing::warn!(%error, "mediated DNS accept failed; retrying");
+                tracing::warn!(sandbox_id = %sandbox_id, %error, "mediated DNS accept failed; retrying");
                 tokio::time::sleep(delay).await;
                 delay = delay.saturating_mul(2).min(MEDIATION_MAX_RETRY_DELAY);
             }
@@ -149,6 +152,7 @@ impl PolicyDnsRuntime {
             .with_mcp_door(config.mcp_door),
         );
         let dns_service = service.clone();
+        let sandbox_id: Arc<str> = openshell_ocsf::ctx::ctx().sandbox_id.as_str().into();
         let task = tokio::spawn(async move {
             if engine_ready.wait_for(|ready| *ready).await.is_err() {
                 return;
@@ -156,14 +160,14 @@ impl PolicyDnsRuntime {
             let mut accepts = FuturesUnordered::new();
             for _ in 0..MEDIATION_ACCEPT_WINDOW {
                 let source = source.clone();
-                accepts.push(accept_mediated_dns(source).boxed());
+                accepts.push(accept_mediated_dns(source, sandbox_id.clone()).boxed());
             }
             loop {
                 let Some(query) = accepts.next().await else {
                     return;
                 };
                 let source = source.clone();
-                accepts.push(accept_mediated_dns(source).boxed());
+                accepts.push(accept_mediated_dns(source, sandbox_id.clone()).boxed());
                 let service = dns_service.clone();
                 tokio::spawn(async move {
                     let timing = query.timing.clone();
@@ -739,7 +743,10 @@ mod tests {
         let start = tokio::time::Instant::now();
         let query = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            accept_mediated_dns(rpc_test::network(source.clone())),
+            accept_mediated_dns(
+                rpc_test::network(source.clone()),
+                "sandbox-dns-retry".into(),
+            ),
         )
         .await
         .expect("RPC DNS source did not recover");
@@ -749,7 +756,9 @@ mod tests {
         assert!(start.elapsed() >= MEDIATION_RETRY_DELAY * 3);
         // The same source remains usable when the accept window replenishes.
         assert_eq!(
-            accept_mediated_dns(rpc_test::network(source)).await.message,
+            accept_mediated_dns(rpc_test::network(source), "sandbox-dns-retry".into())
+                .await
+                .message,
             b"recovered query"
         );
     }

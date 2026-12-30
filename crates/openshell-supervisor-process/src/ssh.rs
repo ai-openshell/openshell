@@ -40,6 +40,20 @@ fn ssh_server_endpoint(listen_path: &Path) -> openshell_ocsf::Endpoint {
     openshell_ocsf::Endpoint::local_service("ssh", Some(&listen_path.display().to_string()))
 }
 
+fn exec_exit_status_or_log<E: std::fmt::Display>(
+    result: std::result::Result<openshell_isolation_interface::contract::BoundaryExitStatus, E>,
+    sandbox_id: &str,
+    channel: u32,
+) -> Option<openshell_isolation_interface::contract::BoundaryExitStatus> {
+    match result {
+        Ok(status) => Some(status),
+        Err(error) => {
+            warn!(sandbox_id, ?channel, %error, exit_code = 74, "exec exit status unavailable; returning exit code 74");
+            None
+        }
+    }
+}
+
 const NO_LOGIN_SHELL_ENV: (&str, &str) = ("OPENSHELL_NO_LOGIN_SHELL", "1");
 const MAIN_DETACH_PREFIX: u8 = 0x10;
 const MAIN_DETACH_KEY: u8 = 0x11;
@@ -1432,6 +1446,7 @@ impl SshHandler {
                 }
             })
         });
+        let sandbox_id = openshell_ocsf::ctx::ctx().sandbox_id.clone();
         tokio::spawn(async move {
             let status = if let Some(output_status) = output_status {
                 // The boundary stream's final status includes output delivery
@@ -1440,9 +1455,13 @@ impl SshHandler {
                 if let Some(task) = stderr_task {
                     let _ = task.await;
                 }
-                output_status.await.ok()
+                exec_exit_status_or_log(output_status.await, &sandbox_id, channel.number())
             } else {
-                let status = exec.process.wait().await.ok();
+                let status = exec_exit_status_or_log(
+                    exec.process.wait().await,
+                    &sandbox_id,
+                    channel.number(),
+                );
                 let _ = stdout_task.await;
                 if let Some(task) = stderr_task {
                     let _ = task.await;
@@ -1627,6 +1646,35 @@ fn direct_tcpip_target(
 )]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn missing_exec_status_logs_the_wait_error_and_sandbox() {
+        use tracing_subscriber::prelude::*;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let subscriber = tracing_subscriber::registry()
+            .with(crate::log_capture::LogLayer::new("sandbox-wait".into(), tx));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let status = exec_exit_status_or_log(
+            Err(
+                openshell_isolation_interface::contract::BackendError::Terminated(
+                    "test boundary loss".into(),
+                ),
+            ),
+            "sandbox-wait",
+            7,
+        );
+        assert!(status.is_none());
+        let crate::log_capture::CapturedLine::Native { line } = rx.try_recv().unwrap() else {
+            panic!("native wait diagnostic");
+        };
+        assert!(line.message.contains("exit code 74"));
+        assert_eq!(line.fields["sandbox_id"], "sandbox-wait");
+        assert!(line.fields["error"].contains("test boundary loss"));
+        let (tx, rx_status) = tokio::sync::oneshot::channel();
+        drop(tx);
+        assert!(exec_exit_status_or_log(rx_status.await, "sandbox-wait", 8).is_none());
+        assert!(rx.try_recv().is_ok());
+    }
 
     #[test]
     fn ssh_events_name_their_own_server_socket_and_conform_to_ocsf() {
