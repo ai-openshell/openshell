@@ -117,8 +117,11 @@ async fn litellm_proxies_a_chat_request(cx: &mut Context) -> testkit::Result {
     );
     // LiteLLM reports a refused upstream connection as 500 and forwards
     // an HTTP policy denial as 403.
+    let status = result["blocked"]["status"].as_u64();
+    let error = result["blocked"]["error"].as_str().unwrap_or_default();
     ensure!(
-        matches!(result["blocked"]["status"].as_u64(), Some(403 | 500)),
+        status == Some(403)
+            || (status == Some(500) && error.contains("OpenAIException - Connection error.")),
         "expected a policy denial: {result}"
     );
     Ok(())
