@@ -114,6 +114,9 @@ mod lifecycle_reconciliation {
                 "supervisor-replaced",
                 "resource-replaced",
                 "read-error",
+                "lookup-read-error",
+                "fence-read-error",
+                "shared-disconnected",
                 "deleting",
             ] {
                 let mut object = restarted_snapshot(version);
@@ -139,6 +142,18 @@ mod lifecycle_reconciliation {
                     ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID.into(),
                     serde_json::json!("workload-uid"),
                 );
+                if case == "shared-disconnected" {
+                    annotations.insert(
+                        ANNOTATION_SUPERVISOR_TOPOLOGY.into(),
+                        serde_json::json!("gateway"),
+                    );
+                    annotations.insert(
+                        ANNOTATION_SUPERVISOR_SESSION.into(),
+                        serde_json::json!("rt-0123456789abcdef0123456789abcdef"),
+                    );
+                }
+                let fail_read = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let fail_once = fail_read.clone();
                 object["status"] = serde_json::json!({"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}]});
                 let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let requests = recorded.clone();
@@ -156,9 +171,16 @@ mod lifecycle_reconciliation {
                         let path = request.uri().path();
                         let mut code = http::StatusCode::OK;
                         let body = if path.ends_with("/sandboxes") {
+                            if case == "lookup-read-error"
+                                && fail_once.swap(false, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                code = http::StatusCode::INTERNAL_SERVER_ERROR;
+                            }
                             serde_json::json!({"apiVersion": format!("{SANDBOX_GROUP}/{version}"), "kind": "SandboxList", "items": [object.clone()]})
                         } else if path.ends_with("/pods/sandbox-cr") {
-                            if case == "read-error" {
+                            if case == "read-error"
+                                && fail_once.swap(false, std::sync::atomic::Ordering::SeqCst)
+                            {
                                 code = http::StatusCode::INTERNAL_SERVER_ERROR;
                             }
                             serde_json::json!({"apiVersion":"v1", "kind":"Pod", "metadata":{"name":"sandbox-cr", "uid":if case == "workload-replaced" {"replacement"} else {"workload-uid"}}, "status":{"phase":"Running", "conditions":[{"type":"Ready","status":"True"}]}})
@@ -167,6 +189,11 @@ mod lifecycle_reconciliation {
                         } else if path.contains("/services/") {
                             serde_json::json!({"apiVersion":"v1", "kind":"Service", "metadata":{"name":"boundary"}})
                         } else if path.contains("/networkpolicies/") {
+                            if case == "fence-read-error"
+                                && fail_once.swap(false, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                code = http::StatusCode::INTERNAL_SERVER_ERROR;
+                            }
                             serde_json::json!({"apiVersion":"networking.k8s.io/v1", "kind":"NetworkPolicy", "metadata":{"name":"fence"}})
                         } else {
                             panic!("unexpected adoption request {path}");
@@ -194,7 +221,45 @@ mod lifecycle_reconciliation {
                         "kubernetes://openshell/cr-uid/new-supervisor-uid"
                     );
                 } else {
-                    assert!(result.is_err(), "{case} must not be adopted");
+                    let error = result.expect_err("unverified generation must not be adopted");
+                    if matches!(
+                        case,
+                        "read-error"
+                            | "lookup-read-error"
+                            | "fence-read-error"
+                            | "shared-disconnected"
+                    ) {
+                        let status: tonic::Status =
+                            openshell_core::ComputeDriverError::from(error).into();
+                        assert!(openshell_core::ComputeDriverError::outcome_is_unknown(
+                            &status
+                        ));
+                        // Metadata is the contract across a launched-driver RPC.
+                        let mut headers = http::HeaderMap::new();
+                        status.add_header(&mut headers).unwrap();
+                        let transported = tonic::Status::from_header_map(&headers).unwrap();
+                        assert!(openshell_core::ComputeDriverError::outcome_is_unknown(
+                            &transported
+                        ));
+                    }
+                    if matches!(
+                        case,
+                        "read-error" | "lookup-read-error" | "fence-read-error"
+                    ) {
+                        assert!(!fail_read.load(std::sync::atomic::Ordering::SeqCst));
+                        assert_eq!(
+                            driver
+                                .start_sandbox(
+                                    "sandbox-1",
+                                    "generation-1",
+                                    &authentication,
+                                    expected
+                                )
+                                .await
+                                .unwrap(),
+                            "kubernetes://openshell/cr-uid/new-supervisor-uid"
+                        );
+                    }
                 }
                 assert!(!recorded.lock().unwrap().is_empty());
             }

@@ -259,6 +259,21 @@ impl ComputeRuntime {
         starting: &Sandbox,
         operation: impl Future<Output = Result<T, Status>> + Send + 'static,
     ) -> Result<(T, Box<Sandbox>), ProvisioningOperationError> {
+        self.await_claimed_provisioning_operation_with_runtime_identity(starting, operation, |_| {
+            Ok(None)
+        })
+        .await
+    }
+
+    /// Persist a recovered runtime binding in the same CAS that settles START.
+    pub(super) async fn await_claimed_provisioning_operation_with_runtime_identity<
+        T: Send + 'static,
+    >(
+        &self,
+        starting: &Sandbox,
+        operation: impl Future<Output = Result<T, Status>> + Send + 'static,
+        runtime_identity: impl FnOnce(&T) -> Result<Option<String>, Status> + Send + 'static,
+    ) -> Result<(T, Box<Sandbox>), ProvisioningOperationError> {
         let tracked = sandbox_provisioning_attempt_id(starting).is_some();
         let runtime = self.clone();
         let owned_attempt = starting.clone();
@@ -303,15 +318,26 @@ impl ComputeRuntime {
                     && !evidence.may_have_been_submitted()
                 {
                     runtime
-                        .settle_provisioning_operation(&owned_attempt)
+                        .settle_provisioning_operation(&owned_attempt, None)
                         .await
                         .map_err(ProvisioningOperationError::Monitor)?;
                 }
                 return Err(ProvisioningOperationError::Unsettled(status.clone()));
             }
+            if let Err(status) = &result
+                && openshell_core::ComputeDriverError::outcome_is_unknown(status)
+            {
+                return Err(ProvisioningOperationError::Unsettled(status.clone()));
+            }
+            let binding = match &result {
+                Ok(response) => {
+                    runtime_identity(response).map_err(ProvisioningOperationError::Unsettled)?
+                }
+                Err(_) => None,
+            };
             let settled = if tracked {
                 let settled = runtime
-                    .settle_provisioning_operation(&owned_attempt)
+                    .settle_provisioning_operation(&owned_attempt, binding.as_deref())
                     .await
                     .map_err(ProvisioningOperationError::Monitor)?;
                 // Settlement records a known response even if another writer
@@ -432,12 +458,18 @@ impl ComputeRuntime {
         ))
     }
 
-    async fn settle_provisioning_operation(&self, starting: &Sandbox) -> Result<Sandbox, Status> {
+    async fn settle_provisioning_operation(
+        &self,
+        starting: &Sandbox,
+        runtime_identity: Option<&str>,
+    ) -> Result<Sandbox, Status> {
         // Keep the observed response in this task across transient persistence
         // failures. A process crash still leaves the durable claim intact;
         // neither lease expiry nor backend absence can safely clear it.
         loop {
-            let result = self.try_settle_provisioning_operation(starting).await;
+            let result = self
+                .try_settle_provisioning_operation(starting, runtime_identity)
+                .await;
             match result {
                 Ok(settled) => return Ok(settled),
                 Err(error) if error.code() == tonic::Code::Aborted => return Err(error),
@@ -453,6 +485,7 @@ impl ComputeRuntime {
     async fn try_settle_provisioning_operation(
         &self,
         starting: &Sandbox,
+        runtime_identity: Option<&str>,
     ) -> Result<Sandbox, Status> {
         let current = self
             .store
@@ -463,6 +496,11 @@ impl ComputeRuntime {
         if !same_operation(&current, starting) {
             return Err(Status::aborted(
                 "provisioning attempt changed before driver settlement",
+            ));
+        }
+        if runtime_identity.is_some() && !same_launch(&current, starting) {
+            return Err(Status::aborted(
+                "runtime generation changed before binding settlement",
             ));
         }
         if !provisioning_deadline::driver_operation_pending(&current) {
@@ -476,6 +514,17 @@ impl ComputeRuntime {
                 starting.object_id(),
                 sandbox_resource_version(&current),
                 |sandbox| {
+                    if let Some(identity) = runtime_identity {
+                        let metadata = sandbox.metadata.get_or_insert_default();
+                        metadata.annotations.insert(
+                            super::COMPUTE_DRIVER_ANNOTATION.into(),
+                            self.configured_driver_name().into(),
+                        );
+                        metadata.annotations.insert(
+                            super::COMPUTE_RUNTIME_IDENTITY_ANNOTATION.into(),
+                            identity.into(),
+                        );
+                    }
                     if let Some(record) = sandbox
                         .status
                         .as_mut()

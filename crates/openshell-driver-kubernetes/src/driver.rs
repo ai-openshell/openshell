@@ -527,6 +527,8 @@ pub enum KubernetesDriverError {
     #[error("{0}")]
     Precondition(String),
     #[error("{0}")]
+    OutcomeUnknown(String),
+    #[error("{0}")]
     Message(String),
 }
 
@@ -719,6 +721,7 @@ impl From<KubernetesDriverError> for openshell_core::ComputeDriverError {
             KubernetesDriverError::StalePreparation => Self::Precondition(err.to_string()),
             KubernetesDriverError::InvalidArgument(m) => Self::InvalidArgument(m),
             KubernetesDriverError::Precondition(m) => Self::Precondition(m),
+            KubernetesDriverError::OutcomeUnknown(m) => Self::OutcomeUnknown(m),
             KubernetesDriverError::Message(m) => Self::Message(m),
         }
     }
@@ -4914,7 +4917,7 @@ impl KubernetesComputeDriver {
         object: &DynamicObject,
     ) -> Result<String, KubernetesDriverError> {
         if object.metadata.deletion_timestamp.is_some() {
-            return Err(KubernetesDriverError::Precondition(
+            return Err(KubernetesDriverError::OutcomeUnknown(
                 "cannot adopt a deleting sandbox generation".into(),
             ));
         }
@@ -4950,7 +4953,7 @@ impl KubernetesComputeDriver {
                     == SandboxRuntimeControlAvailability::Available
             })
         {
-            return Err(KubernetesDriverError::Precondition(
+            return Err(KubernetesDriverError::OutcomeUnknown(
                 "cannot verify the running start generation; refusing to replace it during recovery".into(),
             ));
         }
@@ -4987,13 +4990,13 @@ impl KubernetesComputeDriver {
         let lookup_api = self
             .supported_sandbox_api_for_lookup(self.client.clone())
             .await
-            .map_err(KubernetesDriverError::Message)?;
+            .map_err(KubernetesDriverError::OutcomeUnknown)?;
         let selector = self.sandbox_lookup_selector(sandbox_id);
         let objects = lookup_api
             .api
             .list(&ListParams::default().labels(&selector))
             .await
-            .map_err(KubernetesDriverError::from_kube)?
+            .map_err(|error| KubernetesDriverError::OutcomeUnknown(error.to_string()))?
             .items;
         let mut object = select_expected_sandbox_runtime(objects, &expected_runtime_identity)?;
         self.admit_stored_resources(&object)

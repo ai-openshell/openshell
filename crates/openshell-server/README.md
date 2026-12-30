@@ -869,8 +869,11 @@ and archive protection.
 
 Automatic restarts record replacement START intent before dispatch so peers
 replay that stage with the same operation and runtime generation, including
-after readiness, without stopping the replacement. A sweep waits up to 10
-seconds per transition, then lets its claimed worker continue in the background
+after readiness, without stopping the replacement. Inconclusive adoption keeps
+its pending operation for another sweep. A verified runtime binding and START
+settlement are written together, so a cleared interlock cannot expose the
+predecessor binding. A sweep waits up to 10 seconds per transition, then lets
+its claimed worker continue in the background
 within a separate five-minute execution budget, extended when needed to honor
 a persisted START deadline. Ownership loss still cancels driver work;
 execution timeout retains the transition for retry. Later sweeps

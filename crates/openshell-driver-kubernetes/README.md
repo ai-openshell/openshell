@@ -150,8 +150,10 @@ even after its bootstrap marker is cleared. The driver checks the retained
 Sandbox resource identity, generation, live workload and supervisor UIDs,
 readiness, and control dependencies before returning its existing runtime
 identity. Failed or uncertain verification rejects adoption without suspending
-or recreating that Ready workload. A later start transition uses a new
-generation and retains the normal replacement behavior.
+or recreating that Ready workload. Inconclusive verification reports an unknown
+operation outcome so the gateway retains pending START and retries the same
+generation. A later start transition uses a new generation and retains the
+normal replacement behavior.
 
 For `runtime-initiated`:
 

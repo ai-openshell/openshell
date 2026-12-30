@@ -2374,23 +2374,30 @@ impl ComputeRuntime {
                     staged.prepare_dispatch().await?;
                     staged.disarm();
                 }
-                let response = create_driver
+                create_driver
                     .call_owned(
                         openshell_otel::rpc::CREATE_SANDBOX,
                         Some(&create_id),
                         move |driver| async move {
-                            driver
+                            let response = driver
                                 .create_sandbox(Request::new(CreateSandboxRequest {
                                     sandbox: Some(driver_sandbox),
                                 }))
-                                .await
+                                .await;
+                            // Only a concrete driver response may finalize the
+                            // archive. A surrounding lease check can instead
+                            // return ownership loss with an unknown outcome.
+                            if !response
+                                .as_ref()
+                                .is_err_and(openshell_core::ComputeDriverError::outcome_is_unknown)
+                                && let Some(staged) = staged.as_mut()
+                            {
+                                staged.finish_driver_operation(response.is_ok()).await;
+                            }
+                            response
                         },
                     )
-                    .await;
-                if let Some(staged) = staged.as_mut() {
-                    staged.finish_driver_operation(response.is_ok()).await;
-                }
-                response
+                    .await
             },
         ))
         .await;
@@ -5607,7 +5614,29 @@ impl ComputeRuntime {
                 // Pending CREATEs remain protected: they may include an
                 // upload that cannot safely be reconstructed for dispatch.
                 let result = if resuming_start {
-                    Box::pin(self.await_claimed_provisioning_operation(&sandbox, operation)).await
+                    let bind_runtime = self.supports_sandbox_authentication();
+                    Box::pin(
+                        self.await_claimed_provisioning_operation_with_runtime_identity(
+                            &sandbox,
+                            operation,
+                            move |response| {
+                                if !bind_runtime {
+                                    return Ok(None);
+                                }
+                                let identity = &response.get_ref().runtime_identity;
+                                if identity.is_empty() {
+                                    return Err(
+                                        openshell_core::ComputeDriverError::OutcomeUnknown(
+                                            "recovered start returned no runtime identity".into(),
+                                        )
+                                        .into(),
+                                    );
+                                }
+                                Ok(Some(identity.clone()))
+                            },
+                        ),
+                    )
+                    .await
                 } else {
                     Box::pin(self.await_provisioning_operation(&sandbox, operation)).await
                 };
@@ -6272,7 +6301,10 @@ impl ComputeRuntime {
                         .await;
                 Ok(match start {
                     Ok(response) => RestartOutcome::Started(response.into_inner()),
-                    Err(status) if lifecycle_claim::is_ownership_lost(&status) => {
+                    Err(status)
+                        if lifecycle_claim::is_ownership_lost(&status)
+                            || openshell_core::ComputeDriverError::outcome_is_unknown(&status) =>
+                    {
                         return Err(status);
                     }
                     Err(status) => RestartOutcome::DriverError("start", status),
@@ -12124,6 +12156,7 @@ mod tests {
         create_blocked: AtomicBool,
         create_calls: AtomicUsize,
         create_error: TestMutex<Option<Status>>,
+        create_revoke_claim: TestMutex<Option<Arc<lifecycle_claim::LifecycleClaim>>>,
         track_compute: AtomicBool,
         compute_exists: AtomicBool,
         stop_started: Notify,
@@ -12143,6 +12176,7 @@ mod tests {
         start_generations: TestMutex<Vec<String>>,
         start_expected_runtime_identities: TestMutex<Vec<String>>,
         start_outcome: TestMutex<ControlledLifecycleOutcome>,
+        start_error: TestMutex<Option<Status>>,
         start_resume_requests: TestMutex<Vec<(bool, bool)>>,
         suspend_started: Notify,
         suspend_release: Semaphore,
@@ -12177,6 +12211,7 @@ mod tests {
                 create_blocked: AtomicBool::new(false),
                 create_calls: AtomicUsize::new(0),
                 create_error: TestMutex::new(None),
+                create_revoke_claim: TestMutex::new(None),
                 track_compute: AtomicBool::new(false),
                 compute_exists: AtomicBool::new(false),
                 stop_started: Notify::new(),
@@ -12196,6 +12231,7 @@ mod tests {
                 start_generations: TestMutex::new(Vec::new()),
                 start_expected_runtime_identities: TestMutex::new(Vec::new()),
                 start_outcome: TestMutex::new(ControlledLifecycleOutcome::Ok),
+                start_error: TestMutex::new(None),
                 start_resume_requests: TestMutex::new(Vec::new()),
                 suspend_started: Notify::new(),
                 suspend_release: Semaphore::new(0),
@@ -12479,6 +12515,10 @@ mod tests {
                     .expect("create release semaphore closed")
                     .forget();
             }
+            let revoke_claim = self.create_revoke_claim.lock().unwrap().take();
+            if let Some(claim) = revoke_claim {
+                claim.stop();
+            }
             self.create_finished.notify_one();
             let create_error = self
                 .create_error
@@ -12574,6 +12614,10 @@ mod tests {
                     .await
                     .expect("start release semaphore closed")
                     .forget();
+            }
+            let start_error = self.start_error.lock().unwrap().clone();
+            if let Some(error) = start_error {
+                return Err(error);
             }
             self.start_finished.notify_one();
             let outcome = self

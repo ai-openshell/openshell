@@ -12,6 +12,110 @@ fn peer(runtime: &ComputeRuntime, driver: SharedComputeDriver) -> ComputeRuntime
 }
 
 #[tokio::test]
+async fn recovered_start_binds_runtime_before_settlement_even_if_monitor_is_aborted() {
+    let driver = ControlledDriver::new();
+    driver.block_start();
+    driver.set_runtime_identity("adopted-runtime");
+    let mut runtime = test_runtime(driver.clone()).await;
+    enable_runtime_identity_binding(&mut runtime);
+    let mut sandbox = sandbox_record("sb-atomic-binding", "atomic-binding", SandboxPhase::Ready);
+    set_compute_runtime_binding(&mut sandbox, "predecessor-runtime");
+    sandbox.status.as_mut().unwrap().provisioning = Some(provisioning_deadline::new_record(
+        openshell_core::time::now_ms(),
+        300_000,
+    ));
+    provisioning_operation::claim_record(&mut sandbox, DriverOperationKind::Start);
+    runtime.store.put_message(&sandbox).await.unwrap();
+    let guard = runtime.lifecycle_guard(sandbox.object_id()).await.unwrap();
+    let recovering = runtime.clone();
+    let monitor = tokio::spawn(async move {
+        let operation = recovering.driver.call_owned(
+            openshell_otel::rpc::START_SANDBOX,
+            Some(sandbox.object_id()),
+            |driver| async move {
+                driver
+                    .start_sandbox(Request::new(StartSandboxRequest::default()))
+                    .await
+            },
+        );
+        recovering
+            .await_claimed_provisioning_operation_with_runtime_identity(
+                &sandbox,
+                operation,
+                |response| Ok(Some(response.get_ref().runtime_identity.clone())),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), driver.start_started.notified())
+        .await
+        .unwrap();
+    monitor.abort();
+    let _ = monitor.await;
+    driver.release_start();
+    let settled = wait_driver_pending(&runtime, "sb-atomic-binding", false).await;
+    assert_eq!(
+        sandbox_compute_runtime_identity(&settled),
+        "adopted-runtime"
+    );
+    drop(guard);
+}
+
+#[tokio::test]
+async fn submitted_create_preserves_its_archive_when_lease_checks_reject_the_result() {
+    for reply_before_revocation in [false, true] {
+        let driver = ControlledDriver::new();
+        driver.block_create();
+        let mut runtime = test_runtime(driver.clone()).await;
+        let mut sandbox = sandbox_record(
+            "sb-archive-loss",
+            "archive-loss",
+            SandboxPhase::Provisioning,
+        );
+        sandbox.status.as_mut().unwrap().provisioning =
+            Some(provisioning_deadline::new_preparation_record(
+                openshell_core::time::now_ms(),
+                1800,
+                300_000,
+            ));
+        let root = tempfile::tempdir().unwrap();
+        let upload = stage_create_test_upload(&mut runtime, &mut sandbox, root.path());
+        let marker = upload.parent().unwrap().join(".driver-request-pending");
+        let creating = runtime.clone();
+        let create =
+            tokio::spawn(async move { creating.create_sandbox(sandbox, None, false).await });
+        tokio::time::timeout(Duration::from_secs(3), driver.create_started.notified())
+            .await
+            .unwrap();
+        let claim = runtime.driver.claim_for("sb-archive-loss").unwrap();
+        if reply_before_revocation {
+            // Revoke in the driver's response poll: the inner ownership check
+            // rejects success after the concrete closure has finalized it.
+            *driver.create_revoke_claim.lock().unwrap() = Some(claim);
+            driver.release_create();
+        } else {
+            claim.stop();
+        }
+        assert!(create.await.unwrap().is_err());
+        wait_lifecycle_released(&runtime, "sb-archive-loss").await;
+        let pending = wait_driver_pending(&runtime, "sb-archive-loss", true).await;
+        assert!(provisioning_deadline::driver_operation_pending(&pending));
+        assert!(
+            upload.exists(),
+            "an ownership error must not delete a submitted archive"
+        );
+        if !reply_before_revocation {
+            assert!(
+                marker.exists(),
+                "an unresolved driver call must stay protected"
+            );
+        }
+        // Cancellation can interrupt even successful marker removal. Keeping
+        // the marker in that case is conservative; the archive must survive.
+        assert_eq!(driver.create_calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn create_cancelled_during_archive_preparation_is_proven_unsent() {
     let driver = ControlledDriver::new();
     driver.set_delete_outcome(ControlledDeleteOutcome::Ok(false));
@@ -962,6 +1066,24 @@ async fn graceful_shutdown_hands_off_an_automatic_restart_with_its_operation_ide
         runtime.prepare_lifecycle_shutdown().await;
         assert!(restart.await.unwrap().is_err());
         other.restart_due_sandboxes().await.unwrap();
+        *other_driver.start_error.lock().unwrap() = Some(
+            openshell_core::ComputeDriverError::OutcomeUnknown(
+                "temporary Kubernetes fence read failure".into(),
+            )
+            .into(),
+        );
+        other.recover_lifecycle_transitions(false).await.unwrap();
+        wait_lifecycle_released(&other, "sb-restart-handoff").await;
+        let inconclusive = wait_driver_pending(&other, "sb-restart-handoff", true).await;
+        assert!(provisioning_operation::same_operation(
+            &owned,
+            &inconclusive
+        ));
+        assert_eq!(
+            sandbox_compute_runtime_identity(&inconclusive),
+            "old-runtime"
+        );
+        *other_driver.start_error.lock().unwrap() = None;
         other.recover_lifecycle_transitions(false).await.unwrap();
         let recovered = wait_driver_pending(&other, "sb-restart-handoff", false).await;
         assert_eq!(
@@ -969,7 +1091,7 @@ async fn graceful_shutdown_hands_off_an_automatic_restart_with_its_operation_ide
             0,
             "replacement START must not replay the old STOP"
         );
-        assert_eq!(other_driver.start_calls(), 1);
+        assert_eq!(other_driver.start_calls(), 2);
         assert_eq!(
             sandbox_compute_runtime_identity(&recovered),
             "replacement-runtime"
