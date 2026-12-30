@@ -104,7 +104,7 @@ suites:
   features/policy-dns-ipv6:           { family: features, package: policy-dns-ipv6 }
   features/provider-refresh:          { family: features, package: provider-refresh }
   features/provider-rotation:         { family: features, package: provider-rotation }
-  features/provider-token-exchange:   { family: features, package: provider-token-exchange, test_timeout: 300 }
+  features/provider-token-exchange:   { family: features, package: provider-token-exchange }
   features/resource-limits:           { family: features, package: resource-limits }
   features/routable-host-ip:          { family: features, package: routable-host-ip }
   features/service-exposure:          { family: features, package: service-exposure }
