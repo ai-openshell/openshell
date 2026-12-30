@@ -218,4 +218,44 @@ mod tests {
             "crowded"
         );
     }
+
+    #[test]
+    fn default_attempts_place_every_launch_that_ranks_one_stale_view() {
+        // Launches in flight rank the same node view, which does not yet show
+        // their reservations, so each finds the best-ranked nodes already full.
+        let scheduling = crate::config::SchedulingConfig::default();
+        let burst = scheduling.max_launches_in_flight;
+        let view = (0..burst)
+            .map(|index| {
+                let mut one_slot_left = node(&format!("node-{index:03}"), 8192);
+                one_slot_left.instance_count = one_slot_left.max_instances - 1;
+                one_slot_left
+            })
+            .collect::<Vec<_>>();
+        let mut free_slots = view
+            .iter()
+            .map(|node| (node.name.clone(), 1_u32))
+            .collect::<HashMap<_, _>>();
+        let mut failed = 0;
+        for _ in 0..burst {
+            let reserved = rank(&view, DEMAND, "img", "w")
+                .iter()
+                .take(scheduling.max_placement_attempts.max(1))
+                .any(|name| {
+                    let free = free_slots.get_mut(name).expect("ranked node exists");
+                    let fits = *free > 0;
+                    if fits {
+                        *free -= 1;
+                    }
+                    fits
+                });
+            if !reserved {
+                failed += 1;
+            }
+        }
+        assert_eq!(
+            failed, 0,
+            "launches gave up while other nodes still had room"
+        );
+    }
 }

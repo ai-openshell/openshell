@@ -1816,6 +1816,12 @@ instead of `service_name`. Use the opt-in umbrella chart
 `deploy/helm/openshell-sandboxd` to deploy the DaemonSet, headless Service,
 `EndpointSlice` RBAC, and gateway configuration together.
 
+Each launch tries up to `max_placement_attempts` ranked nodes in
+`[openshell.drivers.kubernetes.sandboxd.scheduling]` before it fails. It
+defaults to 256. Keep it at least `max_launches_in_flight` (also 256 by
+default), or concurrent creates can fail with `node capacity is exhausted`
+while other nodes have room.
+
 #### Experimental warm capacity
 
 Warm pooling is disabled by default. Set `warm_pool.enabled = true` on every

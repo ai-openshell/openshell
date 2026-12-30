@@ -152,7 +152,10 @@ impl Default for SandboxLimits {
 pub struct SchedulingConfig {
     /// Lifetime of a reservation before the node reclaims it unbound.
     pub reservation_ttl_seconds: u32,
-    /// Maximum nodes tried per launch before giving up.
+    /// Maximum nodes tried per launch before giving up. Keep this at least
+    /// `max_launches_in_flight`: concurrent launches rank the same node view,
+    /// which does not show their reservations yet, so a launch can find up to
+    /// that many of its best-ranked nodes already full while others have room.
     pub max_placement_attempts: usize,
     /// Maximum launches one workspace may have in flight concurrently.
     pub max_launches_per_workspace: usize,
@@ -164,7 +167,7 @@ impl Default for SchedulingConfig {
     fn default() -> Self {
         Self {
             reservation_ttl_seconds: 120,
-            max_placement_attempts: 3,
+            max_placement_attempts: 256,
             max_launches_per_workspace: 64,
             max_launches_in_flight: 256,
         }
