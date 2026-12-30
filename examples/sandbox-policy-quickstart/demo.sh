@@ -18,6 +18,8 @@
 set -euo pipefail
 
 SANDBOX_NAME="policy-demo"
+# The default sandbox image has no curl; build one that does (see Dockerfile).
+IMAGE="openshell-policy-quickstart:local"
 SSH_CONFIG=$(mktemp)
 
 cleanup() {
@@ -52,7 +54,8 @@ run() {
 
 # Keep only OCSF network and HTTP policy decisions from `openshell logs`.
 policy_events() {
-    grep -E '(NET|HTTP):[A-Z]+ .*(ALLOWED|DENIED)'
+    # `|| true`: no match (exit 1) must not abort the script under pipefail.
+    grep -E '(NET|HTTP):[A-Z]+ .*(ALLOWED|DENIED)' || true
 }
 
 colorize_logs() {
@@ -83,9 +86,13 @@ wait_for_ssh() {
 
 # ------------------------------------------------------------------
 
+step "Building sandbox image with curl"
+run docker build -q -t "$IMAGE" "$(dirname "${BASH_SOURCE[0]}")"
+
 step "1/7  Creating sandbox \"${SANDBOX_NAME}\" (default-deny networking)"
 run openshell sandbox create \
     --name "$SANDBOX_NAME" \
+    --from "$IMAGE" \
     --no-auto-providers \
     --no-tty \
     -- echo "sandbox ready"
@@ -142,8 +149,8 @@ step "6/7  Attempting POST — should be BLOCKED by L7"
 printf "  ${BOLD}\$ curl -sS -X POST https://api.github.com/repos/octocat/hello-world/issues -d '{\"title\":\"oops\"}'${RESET}\n"
 RESPONSE=$(sandbox_exec curl -sS --max-time 10 -X POST \
     https://api.github.com/repos/octocat/hello-world/issues \
-    -H "Content-Type: application/json" \
-    -d '{"title":"oops"}')
+    -H "Content-Type:application/json" \
+    -d '{"title":"oops"}') || true # a blocked POST makes curl exit non-zero
 printf "  ${YELLOW}%s${RESET}\n" "$RESPONSE"
 
 # ------------------------------------------------------------------
