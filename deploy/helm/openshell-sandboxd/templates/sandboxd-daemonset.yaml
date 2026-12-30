@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 {{- $name := include "openshell-sandboxd.fullname" . -}}
 {{- $state := .Values.node.hostStatePath }}
+{{- $maxUnavailable := .Values.sandboxd.updateStrategy.maxUnavailable | toString }}
+{{- if not (regexMatch "^([1-9][0-9]*|([1-9]|[1-9][0-9]|100)%)$" $maxUnavailable) }}
+{{- fail "sandboxd.updateStrategy.maxUnavailable must be a positive integer or a percentage from 1% to 100%" }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -17,7 +21,7 @@ spec:
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
-      maxUnavailable: 1
+      maxUnavailable: {{ $maxUnavailable }}
   template:
     metadata:
       labels:

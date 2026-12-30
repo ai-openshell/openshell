@@ -91,6 +91,14 @@ Use gateway metadata, deployment values, or the user's setup notes to identify t
 | VM | VM driver logs, rootfs availability, host virtualization support. |
 | Extension | External driver process, Unix socket ownership/mode, configured driver name, capability handshake, gateway logs. |
 
+For sandboxd-backed Kubernetes deployments, inspect the sandboxd DaemonSet's
+`spec.updateStrategy.rollingUpdate.maxUnavailable` when upgrades progress one
+node daemon at a time. Configure `sandboxd.updateStrategy.maxUnavailable` in the
+sandboxd chart's Helm values instead of patching the live DaemonSet; Helm replaces
+manual patches on upgrade. The default is `1`; higher counts or percentages
+increase concurrent daemon unavailability. See the deployed chart's values and
+rollout documentation before increasing it.
+
 ### Step 3: Check Gateway Startup Dependencies
 
 Before debugging the compute platform, inspect gateway logs for failures in dependencies initialized before the listener becomes ready.

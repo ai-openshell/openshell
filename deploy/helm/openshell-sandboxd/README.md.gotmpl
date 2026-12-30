@@ -14,5 +14,14 @@ See [`crates/openshell-sandboxd/README.md`](../../../crates/openshell-sandboxd/R
 for prerequisites, node-control mTLS setup, guest kernel build instructions,
 and local `kind` deployment commands (`mise run sandboxd:dev:*`).
 
+## Rollout concurrency
+
+Set `sandboxd.updateStrategy.maxUnavailable` in your Helm values to a positive
+integer or a percentage such as `"20%"`. The default is `1`. For 215 eligible
+nodes, `"20%"` allows up to 43 sandboxd Pods to be unavailable at once. Increasing
+it can shorten upgrades but temporarily removes more node daemons from service;
+it does not guarantee a rollout duration or restart Kubernetes nodes.
+Keep the setting in the values supplied to subsequent upgrades.
+
 {{ template "chart.valuesSection" . }}
 {{ template "helm-docs.versionFooter" . }}
