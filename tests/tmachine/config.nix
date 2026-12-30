@@ -154,10 +154,6 @@ let
     )
   ) featureFiles;
 
-  presets.ubuntu-k3s-spire = {
-    base = "ubuntu-k3s";
-    features = [ "spire" ];
-  };
   requires = {
     envoy = [ "app-listener-tls" ];
     autoscaling = [ "postgres" ];
@@ -165,11 +161,9 @@ let
   };
   resolve = library.mkResolver {
     inherit bases features requires;
-    environments = presets;
+    environments = { };
   };
-  environments = map (name: (resolve { environment = name; }) // { inherit name; }) (
-    builtins.attrNames (bases // presets)
-  );
+  environments = map (environment: resolve { inherit environment; }) (builtins.attrNames bases);
 
   testsuites = [
     {

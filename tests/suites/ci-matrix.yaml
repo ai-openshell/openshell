@@ -162,10 +162,10 @@ rows:
   # issue only means dropping its skips.
   - { suite: destructive/kubernetes-shared-supervisor-node, environment: ubuntu-k3s,                       installer: k3s-shared-supervisor-node }
   - { suite: destructive/kubernetes-shared-supervisor-scaling, environment: ubuntu-k3s,                    installer: k3s-shared-supervisor-scaling }
-  - { suite: destructive/kubernetes-spire,       environment: ubuntu-k3s-spire,                            installer: k3s-spire }
-  - { suite: drivers/kubernetes/spire,           environment: ubuntu-k3s-spire,                            installer: k3s-spire }
-  - { suite: features/provider-token-exchange,   environment: ubuntu-k3s-spire, features: [additional-ca], installer: k3s-spire }
-  - { suite: drivers/kubernetes/spire,           environment: ubuntu-k3s-spire,                            installer: k3s-spire-dedicated }
+  - { suite: destructive/kubernetes-spire,       environment: ubuntu-k3s, features: [spire], installer: k3s-spire }
+  - { suite: drivers/kubernetes/spire,           environment: ubuntu-k3s, features: [spire], installer: k3s-spire }
+  - { suite: features/provider-token-exchange,   environment: ubuntu-k3s, features: [spire, additional-ca], installer: k3s-spire }
+  - { suite: drivers/kubernetes/spire,           environment: ubuntu-k3s, features: [spire], installer: k3s-spire-dedicated }
   - { suite: destructive/kubernetes-spire-node-local, environment: ubuntu-k3s, features: [spire-node-local, postgres], installer: k3s-spire-node-local }
   - { suite: destructive/kubernetes-warm-pool,   environment: ubuntu-k3s,                                  installer: k3s-warm-pool }
   - { suite: destructive/kubernetes-warm-pool,   environment: ubuntu-k3s,                                  installer: k3s-warm-pool-shared-supervisor }

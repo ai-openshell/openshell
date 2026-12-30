@@ -380,11 +380,21 @@ in
         features.openbao
         features.autoscaling
       ];
+    # A downstream preset plus an addition resolves like the explicit list.
     assert
-      (resolve {
-        environment = "ubuntu-k3s-spire";
-        additions = [ "additional-ca" ];
-      }) == (select [
+      (library.mkResolver
+        {
+          inherit bases features;
+          environments.identity = {
+            base = "ubuntu-k3s";
+            features = [ "spire" ];
+          };
+        }
+        {
+          environment = "identity";
+          additions = [ "additional-ca" ];
+        }
+      ) == (select [
         "spire"
         "additional-ca"
       ]);

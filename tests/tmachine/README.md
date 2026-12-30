@@ -24,15 +24,14 @@ A test VM uses a read-only distro disk and up to two writable qcow2 overlays:
 
 An environment can supply default features. Append others at invocation time
 with `--feature` on `setup`, `install`, `test` or an ad hoc runner `run`.
-These requests compose the same layers, images and hooks:
+For example, add SPIRE and a test CA to the base:
 
 ```shell
-nix run .#tmachine -- setup ubuntu-k3s-spire --feature additional-ca
 nix run .#tmachine -- setup ubuntu-k3s --feature spire --feature additional-ca
 ```
 
-In `ci-matrix.yaml`, use `environment: ubuntu-k3s-spire` and
-`features: [additional-ca]`. The runner passes `ubuntu-k3s-spire+additional-ca`
+In `ci-matrix.yaml`, use `environment: ubuntu-k3s` and
+`features: [spire, additional-ca]`. The runner passes `ubuntu-k3s+spire+additional-ca`
 to CI and uses that spelling for exact row and unsupported-test lookup.
 Defaults come first. Order matters; applying a feature twice, including through
 a composite feature, fails. Resolve all features before first boot. K3s imports
@@ -278,8 +277,8 @@ Use the environment selected in `tests/suites/ci-matrix.yaml`. Each environment 
 | `ubuntu-k3s+envoy+app-listener-tls` | Listener TLS, Envoy Gateway and GatewayClass | Both `k3s-service-router-envoy` variants |
 | `ubuntu-k3s+corporate-proxy` | Node proxy, cluster DNS, credentials and CA | `k3s-corporate-proxy` |
 | `ubuntu-k3s+openbao` | OpenBao with persistent storage, static unseal and Kubernetes auth | `k3s-credentials-vault` |
-| `ubuntu-k3s-spire` | SPIRE server, agents, CSI driver and Broker Service | `k3s-spire`, `k3s-spire-dedicated` |
-| `ubuntu-k3s-spire+additional-ca` | SPIRE and the test CA for HTTPS token refresh at `host.openshell.internal` | `k3s-spire` for `features/provider-token-exchange` |
+| `ubuntu-k3s+spire` | SPIRE server, agents, CSI driver and Broker Service | `k3s-spire`, `k3s-spire-dedicated` |
+| `ubuntu-k3s+spire+additional-ca` | SPIRE and the test CA for HTTPS token refresh at `host.openshell.internal` | `k3s-spire` for `features/provider-token-exchange` |
 | `ubuntu-k3s+spire-node-local+postgres` | SPIRE without the Broker Service, plus PostgreSQL | `k3s-spire-node-local` |
 | `ubuntu-k3s+autoscaling+postgres` | PostgreSQL, KEDA, Prometheus and scrape policy | `k3s-autoscaling` |
 
