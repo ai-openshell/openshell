@@ -19,7 +19,7 @@ ITEM = {
 PROFILE = {
     "login": "dev",
     "name": None,
-    "company": None,
+    "company": "Private affiliation",
     "is_pr": False,
     "author_association": "MEMBER",
     "counts_excluding_this_item": None,
@@ -72,19 +72,11 @@ class TestRun(unittest.TestCase):
         )
         self.assertEqual(len({e["id"] for e in self.events}), 3)
         self.assertEqual({e["ordering_key"] for e in self.events}, {"issue:Widget#8"})
-        self.assertEqual(
-            len(
-                {
-                    v["triage_id"]
-                    for e in self.events
-                    for k, v in e.items()
-                    if k.startswith("issue_")
-                }
-            ),
-            1,
-        )
+        tid = start["issue_triage_requested"]["triage_id"]
+        self.assertEqual(context["issue_contributor_context"]["triage_id"], tid)
+        self.assertEqual(report["issue_triage_report"]["triage_id"], tid)
         self.assertEqual(self.call.call_args_list[1].args[0][-1], REPO)
-        self.assertIn("triage-issue", self.call.call_args.args[1]["prompt"])
+        self.assertNotIn("Private affiliation", str(self.call.call_args.args[1]))
 
     def test_invalid_item(self):
         for changes in (
