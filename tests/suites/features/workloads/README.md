@@ -6,6 +6,7 @@ workload checks that a tool users run actually works.
 
 | Tool | Test | Covers |
 |---|---|---|
+| `litellm` | `litellm::litellm_proxies_a_chat_request` | A client calls LiteLLM on localhost. Only the model whose upstream port the policy allows reaches its fake chat API. |
 | `make` | `make::make_builds_a_c_program` | `make` builds a C program, it runs, and `make -q` finds nothing to rebuild. Skipped in CI until [#4102](https://github.com/ai-openshell/openshell/issues/4102) is fixed (see [`unsupported.yaml`](../../unsupported.yaml)) |
 
 Each tool has its own image, built from `<tool>/` and listed in
