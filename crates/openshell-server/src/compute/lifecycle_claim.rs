@@ -4,6 +4,7 @@
 //! retained between CAS writes, including while a compute driver is busy.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,38 @@ pub(super) enum LifecycleAdmission {
     Existing(Box<Sandbox>),
 }
 
+#[derive(Debug, Default)]
+struct ActiveCalls {
+    count: AtomicUsize,
+    changed: tokio::sync::Notify,
+}
+
+struct ActiveCall<'a>(&'a ActiveCalls);
+
+impl Drop for ActiveCall<'_> {
+    fn drop(&mut self) {
+        self.0.count.fetch_sub(1, Ordering::AcqRel);
+        self.0.changed.notify_one();
+    }
+}
+
+impl ActiveCalls {
+    fn enter(&self) -> ActiveCall<'_> {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        ActiveCall(self)
+    }
+
+    async fn drained(&self) {
+        loop {
+            let changed = self.changed.notified();
+            if self.count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct LifecycleClaim {
     // Dropping the last owner releases the lease. Submitted driver work also
@@ -30,6 +63,7 @@ pub(super) struct LifecycleClaim {
     lost: watch::Sender<bool>,
     released: watch::Receiver<bool>,
     expires: Arc<Mutex<Instant>>,
+    active: Arc<ActiveCalls>,
 }
 
 impl LifecycleClaim {
@@ -66,6 +100,8 @@ impl LifecycleClaim {
         let (released_tx, release_done) = watch::channel(false);
         let expires = Arc::new(Mutex::new(acquired_at + LEASE_TTL));
         let worker_expiry = expires.clone();
+        let active = Arc::new(ActiveCalls::default());
+        let worker_active = active.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -86,6 +122,18 @@ impl LifecycleClaim {
                     }
                 }
             }
+            // Cancelled futures must drop before a peer can claim the lease.
+            // If execution cannot drain, retain the row until TTL expiry.
+            if tokio::time::timeout(CLAIM_IO_TIMEOUT, worker_active.drained())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    "Sandbox lifecycle work did not stop before handoff; retaining lease until expiry"
+                );
+                released_tx.send_replace(true);
+                return;
+            }
             // CAS release cannot delete a successor's claim after takeover.
             let _ = tokio::time::timeout(CLAIM_IO_TIMEOUT, lease.release(guard)).await;
             released_tx.send_replace(true);
@@ -95,6 +143,7 @@ impl LifecycleClaim {
             lost,
             released: release_done,
             expires,
+            active,
         })))
     }
 
@@ -123,6 +172,7 @@ impl LifecycleClaim {
         operation: impl Future<Output = Result<T, Status>>,
     ) -> Result<T, Status> {
         self.ensure_owned()?;
+        let _active = self.active.enter();
         let mut lost = self.lost.subscribe();
         tokio::select! {
             biased;
@@ -421,7 +471,7 @@ mod tests {
             }
             let result = claim
                 .run(async {
-                    polled.store(true, std::sync::atomic::Ordering::SeqCst);
+                    polled.store(true, Ordering::SeqCst);
                     *claim.expires.lock().unwrap() = Instant::now();
                     Ok(())
                 })
@@ -429,11 +479,51 @@ mod tests {
                 .unwrap_err();
             assert!(is_ownership_lost(&result));
             assert_eq!(
-                polled.load(std::sync::atomic::Ordering::SeqCst),
+                polled.load(Ordering::SeqCst),
                 !expire_before_dispatch
             );
             claim.wait_released().await;
         }
+    }
+
+    #[tokio::test]
+    async fn handoff_releases_the_database_claim_only_after_driver_work_drops() {
+        struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let store = store().await;
+        let claim = LifecycleClaim::acquire(lease(&store, "owner", "handoff-order"))
+            .await
+            .unwrap()
+            .unwrap();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = dropped.clone();
+        let owner = claim.clone();
+        let (started, ready) = oneshot::channel();
+        let work = tokio::spawn(async move {
+            owner
+                .run(async move {
+                    let _dropped = Dropped(observed);
+                    started.send(()).unwrap();
+                    std::future::pending::<Result<(), Status>>().await
+                })
+                .await
+        });
+        ready.await.unwrap();
+        claim.stop();
+        claim.wait_released().await;
+        assert!(dropped.load(Ordering::Acquire));
+        assert!(
+            lease(&store, "observer", "handoff-order")
+                .read()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(is_ownership_lost(&work.await.unwrap().unwrap_err()));
     }
 
     #[tokio::test]

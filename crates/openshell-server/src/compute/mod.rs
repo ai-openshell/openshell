@@ -4869,7 +4869,12 @@ impl ComputeRuntime {
 
         let outcomes = futures::stream::iter(sandbox_ids)
             .map(|sandbox_id| async move {
-                let _lifecycle_guard = match self.try_lifecycle_guard(&sandbox_id).await {
+                let acquisition = if self.store.is_single_replica() {
+                    self.lifecycle_guard(&sandbox_id).await.map(Some)
+                } else {
+                    self.try_lifecycle_guard(&sandbox_id).await
+                };
+                let _lifecycle_guard = match acquisition {
                     Ok(Some(guard)) => guard,
                     Ok(None) => return (0usize, 0usize),
                     Err(error) => {
@@ -21124,7 +21129,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_stop_sweep_skips_an_active_lifecycle_gate() {
+    async fn shutdown_stop_sweep_rechecks_intent_after_waiting_for_a_local_gate() {
         let driver = ControlledDriver::new();
         let runtime =
             test_runtime_with_gateway_managed_lifecycle(driver.clone(), "arbitrary").await;
@@ -21133,14 +21138,30 @@ mod tests {
             .put_message(&sandbox_record("sb-1", "sandbox", SandboxPhase::Ready))
             .await
             .unwrap();
-        let _gate = runtime.lifecycle_gates.lock_for("sb-1").await;
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            runtime.stop_persisted_sandboxes_on_shutdown(),
-        )
+        let gate = runtime.lifecycle_gates.gate_for("sb-1");
+        let guard = gate.clone().lock_owned().await;
+        let stopping = runtime.clone();
+        let sweep =
+            tokio::spawn(async move { stopping.stop_persisted_sandboxes_on_shutdown().await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while Arc::strong_count(&gate) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
         .await
-        .unwrap()
         .unwrap();
+        assert!(!sweep.is_finished());
+        runtime
+            .store
+            .put_message(&sandbox_record("sb-1", "sandbox", SandboxPhase::Stopped))
+            .await
+            .unwrap();
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(2), sweep)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(driver.stop_calls(), 0);
     }
 
