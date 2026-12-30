@@ -26,8 +26,10 @@ non-ASCII literal in one of those fields. This boundary does not apply to
 filesystem paths or unrelated policy text. Embedded NUL bytes in network
 selector fields are also unsupported. ASCII wildcards are modeled over the
 runtime match language and can therefore match non-ASCII runtime values. A
-solver string that cannot be decoded and validated exactly produces
-`invalid_witness` rather than counterexample evidence.
+solver string that does not decode to a canonical value is repaired by replacing
+its unusable characters. The repaired request is reported only if it passes the
+same validation and replays against the full containment predicate. Otherwise,
+the result is `invalid_witness` rather than counterexample evidence.
 
 ## Containment API compatibility
 
