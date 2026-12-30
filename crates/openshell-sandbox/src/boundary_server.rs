@@ -5817,10 +5817,6 @@ mod linux {
 
         #[test]
         fn boundary_config_debug_redacts_verification_material() {
-            if !has_non_root_test_identity() {
-                return;
-            }
-
             let verification_key = test_verification_key();
             let config = BoundaryConfig {
                 boundary_id: "sandbox-1".to_string(),
@@ -5837,7 +5833,7 @@ mod linux {
                 },
                 resource_claims: std::collections::BTreeMap::new(),
                 resource_claim_files: std::collections::BTreeMap::new(),
-                workload_identity: test_workload_identity(),
+                workload_identity: configuration_test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
                 protected_ports: Vec::new(),
                 child_env: std::collections::HashMap::new(),
@@ -5962,10 +5958,6 @@ mod linux {
 
         #[test]
         fn generic_identity_claim_allows_runtime_supplementary_groups() {
-            if !has_non_root_test_identity() {
-                return;
-            }
-
             let config = BoundaryConfig {
                 boundary_id: "sandbox-1".to_string(),
                 generation: "generation-1".to_string(),
@@ -5984,7 +5976,7 @@ mod linux {
                     "true".to_string(),
                 )]),
                 resource_claim_files: std::collections::BTreeMap::new(),
-                workload_identity: test_workload_identity(),
+                workload_identity: configuration_test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
                 protected_ports: Vec::new(),
                 child_env: std::collections::HashMap::new(),
@@ -7061,6 +7053,12 @@ mod linux {
                 );
             }
             available
+        }
+
+        // Configuration-only tests do not measure or launch the host process.
+        fn configuration_test_workload_identity() -> ResolvedWorkloadIdentity {
+            ResolvedWorkloadIdentity::new(1000, 1000, vec![], "test".to_string(), "a".repeat(64))
+                .unwrap()
         }
 
         fn test_workload_identity() -> ResolvedWorkloadIdentity {

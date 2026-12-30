@@ -125,6 +125,7 @@ print a skip reason when the UID, GID, or supplementary groups include zero.
 Run them as an unprivileged user to exercise those fixtures. The dedicated warm
 connection and listener lifetime tests always cover IPv4; their IPv6 cases print
 a skip reason when IPv6 loopback is unavailable. Other bind failures still fail.
+Use `cargo test -- --show-output` to see skip messages from passing tests.
 
 ### TCP ports in tests
 
