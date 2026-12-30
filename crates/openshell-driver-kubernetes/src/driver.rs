@@ -5973,10 +5973,11 @@ impl KubernetesComputeDriver {
             )
             .await;
             if desired_running && availability == SandboxRuntimeControlAvailability::Unavailable {
-                // A warm claim whose rejected configuration was repaired can
-                // end its bootstrap before the supervisor refuses the launch.
-                // No workload runs then, and a suspension would hide the
-                // reason. Read after the availability, this cannot miss it.
+                // A warm claim ends its bootstrap while a rejected configuration
+                // waits for a repair, so the supervisor can still refuse the
+                // launch after it. Back in its bootstrap, the sandbox keeps the
+                // reason and is then removed like any create that fails. Read
+                // after the availability, this cannot miss the refusal.
                 let (_, refusal) = sandbox_runtime_supervisor_generation(
                     &self.client,
                     namespace,
@@ -5984,7 +5985,13 @@ impl KubernetesComputeDriver {
                     &object,
                 )
                 .await;
-                if refusal.is_some() {
+                if refusal.is_some() && warm_pool::runs_claimed_generation(&object) {
+                    self.patch_sandbox_runtime_bootstrap(
+                        &lookup_api,
+                        &object,
+                        sandbox_runtime_bootstrap_reopening_patch,
+                    )
+                    .await;
                     continue;
                 }
                 warn!(
@@ -6457,9 +6464,24 @@ impl KubernetesComputeDriver {
         lookup_api: &AgentSandboxApi,
         object: &DynamicObject,
     ) {
-        if !sandbox_runtime_bootstrap_is_ready_to_complete(object) {
-            return;
+        if sandbox_runtime_bootstrap_is_ready_to_complete(object) {
+            self.patch_sandbox_runtime_bootstrap(
+                lookup_api,
+                object,
+                sandbox_runtime_bootstrap_completion_patch,
+            )
+            .await;
         }
+    }
+
+    /// Apply `patch`, given the resource version of `object`, unless the
+    /// Sandbox changed since.
+    async fn patch_sandbox_runtime_bootstrap(
+        &self,
+        lookup_api: &AgentSandboxApi,
+        object: &DynamicObject,
+        patch: fn(&str) -> serde_json::Value,
+    ) {
         let (Some(name), Some(resource_version)) = (
             object.metadata.name.as_deref(),
             object.metadata.resource_version.as_deref(),
@@ -6473,7 +6495,7 @@ impl KubernetesComputeDriver {
             .unwrap_or(&self.config.namespace);
         let api =
             Self::agent_sandbox_api(self.client.clone(), &lookup_api.resource.version, namespace);
-        let patch = sandbox_runtime_bootstrap_completion_patch(resource_version);
+        let patch = patch(resource_version);
         match tokio::time::timeout(
             KUBE_API_TIMEOUT,
             api.api
@@ -6483,11 +6505,11 @@ impl KubernetesComputeDriver {
         {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
-                debug!(sandbox = name, %error, "sandbox-runtime bootstrap completion raced; reconciliation will retry");
+                debug!(sandbox = name, %error, "sandbox-runtime bootstrap update raced; reconciliation will retry");
             }
             Err(_) => warn!(
                 sandbox = name,
-                "timed out completing sandbox-runtime bootstrap"
+                "timed out updating sandbox-runtime bootstrap"
             ),
         }
     }
@@ -6808,6 +6830,19 @@ fn sandbox_runtime_bootstrap_completion_patch(resource_version: &str) -> serde_j
                 ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_SESSION: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_READINESS: "ready",
             }
+        }
+    })
+}
+
+fn sandbox_runtime_bootstrap_reopening_patch(resource_version: &str) -> serde_json::Value {
+    serde_json::json!({
+        "metadata": {
+            "resourceVersion": resource_version,
+            "annotations": sandbox_runtime_bootstrap_claim(
+                "create",
+                SandboxRuntimeBootstrapPhase::Released,
+                None,
+            ),
         }
     })
 }

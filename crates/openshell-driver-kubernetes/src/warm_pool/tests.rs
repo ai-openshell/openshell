@@ -34,6 +34,8 @@ struct State {
     /// Lose the response after committing a write to this collection/resource.
     lose_response: Option<String>,
     fail_read: Option<(String, u16)>,
+    /// Merge this change into a resource once it was read this often.
+    change_after_reads: Option<(String, u8, Value)>,
     replace_pod_on_prepare: bool,
     mutate_pod_on_prepare: bool,
     other_gate: bool,
@@ -151,6 +153,10 @@ impl InstancePlacement for Placement {
             state.retired.insert(route, retirement);
         }
         Box::pin(async move { Ok(!activated) })
+    }
+
+    fn dedicated_claim_started(&self, _: String, _: SandboxSessionId) -> PlacementFuture<bool> {
+        Box::pin(async { Ok(false) })
     }
 
     fn reserve_warm_claim(
@@ -595,7 +601,9 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
                     let Some(object) = state.objects.get(&path) else {
                         return Ok(error(404));
                     };
-                    if !path.starts_with(SECRETS) {
+                    // Only the reaper deletes a claimed Sandbox, as it does a cold one.
+                    let claimed = object["metadata"]["annotations"][claim::CLAIM].is_string();
+                    if !path.starts_with(SECRETS) && !claimed {
                         assert_eq!(body["propagationPolicy"], "Foreground");
                     }
                     if body["preconditions"]
@@ -659,8 +667,16 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
                             200,
                             json!({"apiVersion":"agents.x-k8s.io/v1beta1","kind":"SandboxList","metadata":{},"items":items}),
                         )
-                    } else if let Some(object) = state.objects.get(&path) {
-                        response(200, object.clone())
+                    } else if let Some(object) = state.objects.get(&path).cloned() {
+                        if let Some((changed, reads, change)) = state.change_after_reads.take() {
+                            let reads = reads - u8::from(changed == path);
+                            if reads == 0 {
+                                merge(state.objects.get_mut(&changed).unwrap(), &change);
+                            } else {
+                                state.change_after_reads = Some((changed, reads, change));
+                            }
+                        }
+                        response(200, object)
                     } else {
                         error(404)
                     }
@@ -3276,6 +3292,81 @@ async fn dedicated_warm_claim_refuses_a_spare_that_predates_the_egress_check() {
     let state = state.lock().unwrap();
     assert!(state.activated.is_empty());
     assert!(state.retired.contains_key(&route));
+}
+
+/// A claim with a rejected configuration ends its bootstrap while it waits for
+/// the repair. If the supervisor then refuses the repaired launch, whenever a
+/// reconciliation notices it, the sandbox shows why for as long as any create
+/// that fails, and is removed.
+#[tokio::test]
+async fn a_launch_refused_after_a_configuration_repair_is_cleaned_up_like_a_failed_create() {
+    use openshell_core::driver_utils::NetworkPolicyRefusal;
+    let refusals = NetworkPolicyRefusal::ALL.into_iter();
+    for (refusal, reads) in refusals.flat_map(|refusal| (1..=4).map(move |reads| (refusal, reads)))
+    {
+        let state = Arc::new(Mutex::new(State::default()));
+        let driver = dedicated_fixture(state.clone());
+        let request = request();
+        let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+        let (api, object, record) = claim_object(&driver, &prepared.resource).await;
+        let sandbox = claiming_sandbox(&request, "logical-dedicated");
+        driver
+            .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
+            .await
+            .unwrap();
+        let (_, claimed, _) = claim_object(&driver, &prepared.resource).await;
+        driver
+            .patch_sandbox_runtime_bootstrap(
+                &api,
+                &claimed,
+                sandbox_runtime_bootstrap_completion_patch,
+            )
+            .await;
+        let supervisor = format!("{PODS}/{}", record.names().supervisor_pod);
+        let ready = |status: &str| json!([{"type": "Ready", "status": status}]);
+        let running = json!({"phase": "Running", "conditions": ready("True")});
+        let ended = json!({"status": {
+            "phase": "Failed",
+            "conditions": ready("False"),
+            "containerStatuses": [{
+                "name": "supervisor", "image": "i", "imageID": "", "ready": false,
+                "restartCount": 0,
+                "state": {"terminated": {"exitCode": refusal.exit_status()}}
+            }]
+        }});
+        {
+            let mut state = state.lock().unwrap();
+            state.objects.get_mut(&supervisor).unwrap()["status"] = running;
+            state.change_after_reads = Some((supervisor, reads, ended));
+        }
+
+        for _ in 0..3 {
+            driver.reconcile_sandbox_runtime_resources().await;
+        }
+        let (_, refused, _) = claim_object(&driver, &prepared.resource).await;
+        assert!(sandbox_runtime_should_run(&refused), "{refusal:?} {reads}");
+        assert_eq!(
+            sandbox_runtime_bootstrap_operation(&refused),
+            Some("create")
+        );
+        let (_, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            refused,
+        )
+        .await
+        .unwrap();
+        let conditions = snapshot.status.unwrap().conditions;
+        let ready = conditions.iter().find(|c| c.r#type == "Ready").unwrap();
+        assert_eq!(ready.reason, refusal.reason());
+
+        let path = format!("{SANDBOXES}/{}", prepared.resource.name);
+        state.lock().unwrap().objects.get_mut(&path).unwrap()["metadata"]["annotations"]
+            [ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_STARTED_AT] = json!("0");
+        driver.reconcile_sandbox_runtime_resources().await;
+        assert!(!state.lock().unwrap().objects.contains_key(&path));
+    }
 }
 
 #[tokio::test]
