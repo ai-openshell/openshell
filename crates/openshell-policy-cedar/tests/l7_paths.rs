@@ -909,7 +909,7 @@ fn path_only_websocket_permit_allows_handshake_and_text() {
 }
 
 #[test]
-fn only_errors_from_the_request_transport_fail_evaluation() {
+fn permit_errors_only_fail_evaluation_on_their_own_transport() {
     let overflow = r#"resource.protocol != "" && resource.port * 9223372036854775807 > 0"#;
     let http = plain_http("GET");
     let upgrade = websocket("GET");
@@ -924,6 +924,49 @@ fn only_errors_from_the_request_transport_fail_evaluation() {
         ));
         assert!(engine.evaluate_l7(allowed).unwrap().is_allow());
     }
+}
+
+#[test]
+fn forbid_errors_fail_evaluation_on_both_transports() {
+    let permits = rest_and_websocket("true", "true");
+    for annotations in ["", r#"@path("/**")"#, r#"@path("/ws")"#] {
+        let forbid = http_policy(
+            annotations,
+            "forbid",
+            "resource.port * 9223372036854775807 > 0",
+        );
+        let engine = engine(&format!("{permits}{forbid}"));
+        for request in [
+            plain_http("GET"),
+            websocket("GET"),
+            websocket("WEBSOCKET_TEXT"),
+        ] {
+            assert!(
+                matches!(
+                    engine.evaluate_l7(&request),
+                    Err(CedarEngineError::Evaluation { .. })
+                ),
+                "{annotations}: {request:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn audit_rest_permit_cannot_authorize_an_enforced_websocket_upgrade() {
+    let rest = http_policy(
+        r#"@path("/**") @enforcement("audit")"#,
+        "permit",
+        r#"context.method == "GET""#,
+    );
+    let ws = http_policy(
+        r#"@path("/ws") @protocol("websocket")"#,
+        "permit",
+        r#"context.method == "WEBSOCKET_TEXT""#,
+    );
+    let engine = engine(&format!("{rest}{ws}"));
+    assert!(engine.evaluate_l7(&plain_http("GET")).unwrap().is_allow());
+    assert!(!engine.evaluate_l7(&websocket("GET")).unwrap().is_allow());
 }
 
 #[test]

@@ -282,10 +282,10 @@ Its Lean specification and proofs are in `ai-openshell/cedar-spec`.
   YAML audit-endpoint semantics. Enforcement is computed per inspected path:
   a path whose deciding policies are all audit gets `enforcement: audit` in
   its L7 config, so the relay logs and forwards denials as it does for YAML.
-  Audit policies decide requests like enforced ones, on every path of their
-  endpoint, as YAML applies the rules of every matching endpoint while the
-  selected endpoint's enforcement decides whether a denial blocks; an audit
-  path beside enforced policies is reported as a warning.
+  Audit and enforced permits share the same transport and GraphQL restrictions.
+  Matching forbids apply across transports. The selected path's mode determines
+  whether a denial blocks the request. OpenShell warns about audit paths beside
+  enforced policies.
   `@enforcement("staged")` marks a policy that never changes a path's mode
   and never decides: `CedarEngine` decides with the deciding policies (all
   but staged), and reports a staged decision only when adding the staged
