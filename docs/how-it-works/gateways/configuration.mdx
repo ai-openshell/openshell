@@ -1816,6 +1816,16 @@ instead of `service_name`. Use the opt-in umbrella chart
 `deploy/helm/openshell-sandboxd` to deploy the DaemonSet, headless Service,
 `EndpointSlice` RBAC, and gateway configuration together.
 
+A guest that reaches a supervisor replica other than its owner is redirected
+to the owner's Pod IP, and the node's guest fence drops any address that is not
+listed. With more than one supervisor replica, list each replica's
+`<pod-ip>:<runtime-port>` after the `ClusterIP` in `supervisor_endpoints`. Every
+`openshell-sandboxd` node must allow exactly the same list, which the umbrella
+chart renders from `supervisor.clusterIP` and `supervisor.memberEndpoints`.
+Replica Pod IPs change when a replica is rescheduled, so update both lists
+together. When `host_gateway_ip` is set, guests reach `host.openshell.internal`
+at that address, as Pod sandboxes do.
+
 #### Experimental warm capacity
 
 Warm pooling is disabled by default. Set `warm_pool.enabled = true` on every
