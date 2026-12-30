@@ -127,7 +127,7 @@ def run(
     trusted_actors,
     executor=None,
     force=False,
-    dry_run=False,
+    dry_run=True,
     config=None,
     timeout=DEFAULT_TIMEOUT_SECONDS,
     max_rounds=4,
@@ -205,6 +205,7 @@ def run(
                     report = helper.apply(
                         snapshot,
                         proposal,
+                        authorize_current=True,
                         api=api,
                         trusted_actors=trusted_actors,
                         executor=executor,
@@ -292,7 +293,14 @@ def main(argv=None, *, api=None):
         action="store_true",
         help="Human override of unchanged detection only",
     )
-    parser.add_argument("--dry-run", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", dest="dry_run", action="store_true", default=True)
+    mode.add_argument(
+        "--apply",
+        dest="dry_run",
+        action="store_false",
+        help="Authorize a fresh classification and its writes in this run",
+    )
     parser.add_argument("--model", help="Override the manifest classifier model")
     parser.add_argument(
         "--budget-cents",

@@ -31,6 +31,8 @@ class ClassifierTests(unittest.TestCase):
                 {
                     "PATH": directory + ":" + os.environ["PATH"],
                     "CLAUDE_CODE_OAUTH_TOKEN": "fixture",
+                    "NODE_EXTRA_CA_CERTS": "/fixture/node.pem",
+                    "SSL_CERT_FILE": "/fixture/ssl.pem",
                     "GH_TOKEN": "must-not-leak",
                     "GITHUB_TOKEN": "must-not-leak",
                 },
@@ -54,6 +56,8 @@ class ClassifierTests(unittest.TestCase):
         result = self.execute("""import json, os, sys
 assert os.environ["CLAUDE_CODE_OAUTH_TOKEN"] == "fixture"
 assert "--bare" not in sys.argv
+assert os.environ["NODE_EXTRA_CA_CERTS"] == "/fixture/node.pem"
+assert os.environ["SSL_CERT_FILE"] == "/fixture/ssl.pem"
 assert "GH_TOKEN" not in os.environ
 assert "GITHUB_TOKEN" not in os.environ
 assert json.load(sys.stdin) == {"body": "untrusted"}

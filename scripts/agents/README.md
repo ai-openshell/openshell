@@ -101,7 +101,9 @@ Manifest paths support these prefixes:
 14. Reuse or initialize refresh-backed provider credentials when declared by
      the manifest.
 15. Run `openshell sandbox create` from the resulting image reference, with the
-    runtime entrypoint persisted as the detached canonical main process.
+    runtime entrypoint as the canonical main process. Labeler runs wait in
+    the foreground for a terminal report and then release their per-run
+    credential providers. Other launches detach.
 16. Mark the sandbox ephemeral unless `--keep` was supplied, allowing the
     gateway to delete it after the canonical process exits.
 17. Apply manifest-declared settings to the new sandbox. The launcher never

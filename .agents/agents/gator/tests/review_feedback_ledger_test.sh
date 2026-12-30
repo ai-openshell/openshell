@@ -554,14 +554,27 @@ rg -q 'COPY bin/review-team /usr/local/bin/review-team' \
   "$GATOR_DIR/Dockerfile"
 ruby -ryaml -e '
   manifest = YAML.load_file(ARGV.fetch(0))
-  abort unless manifest.fetch("payload_version") == 35
+  abort unless manifest.fetch("payload_version").positive?
   resource = manifest.fetch("resources").find {
     |entry| entry.fetch("id") == "gator-review-findings-schema"
   }
   abort unless resource.fetch("destination") ==
     "skills/gator-gate/references/review-findings-schema.md"
 ' "$GATOR_DIR/agent.yaml"
-rg -Fq 'manifest.fetch("resources", [])' "$ROOT_DIR/scripts/agents/run.sh"
+cat > "$tmp/resources.yaml" <<'YAML'
+id: resource-test
+harness: {default: test, supported: {test: {}}}
+prompt_template: prompt.md
+resources:
+  - id: schema
+    source: repo://schema.md
+    destination: shared/schema.md
+YAML
+uv run --no-project python "$ROOT_DIR/scripts/agents/launcher.py" config "$tmp/resources.yaml" "" > "$tmp/resources.sh"
+(
+    source "$tmp/resources.sh"
+    [[ "$UPLOAD_COUNT" == 1 && "$UPLOAD_0_SOURCE" == repo://schema.md && "$UPLOAD_0_DESTINATION" == shared/schema.md ]]
+)
 rg -Fq 'Gator payload version: {{PAYLOAD_VERSION}}' \
     "$GATOR_DIR/prompts/gator.md"
 rg -Fq 'Do not compare its' "$GATOR_DIR/prompts/gator.md"

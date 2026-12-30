@@ -284,8 +284,46 @@ def repository_digest(repository):
     raise ValueError("push did not produce a matching repository digest")
 
 
+def wait_labeler(command):
+    """Keep credentials alive through the foreground command and require a report."""
+    try:
+        completed = subprocess.run(
+            command, stdout=subprocess.PIPE, timeout=600, check=False
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(
+            "Labeler timed out. Check the sandbox before retrying."
+        ) from exc
+    sys.stdout.buffer.write(completed.stdout)
+    sys.stdout.buffer.flush()
+    lines = completed.stdout.splitlines()
+    marker = b"OPENSHELL_AGENT_RESULT "
+    for i in range(len(lines) - 1, 0, -1):
+        if not lines[i].startswith(marker):
+            continue
+        result = json.loads(lines[i][len(marker) :])
+        report = json.loads(lines[i - 1])
+        reason = report["status"]
+        if result.get("reason") != reason:
+            break
+        if result["status"] == "blocked":
+            return 2
+        if result["status"] == "complete" and reason in {
+            "preview",
+            "applied",
+            "unchanged",
+            "no-op",
+            "skipped",
+        }:
+            return completed.returncode
+        return 1
+    raise ValueError("Missing or inconsistent terminal labeler report")
+
+
 def main():
     command, *args = sys.argv[1:]
+    if command == "wait-labeler":
+        sys.exit(wait_labeler(args))
     if command == "config":
         manifest_config(*args)
     elif command == "profile-file":

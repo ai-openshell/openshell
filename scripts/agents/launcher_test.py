@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +14,30 @@ import launcher
 
 
 class LauncherTests(unittest.TestCase):
+    def test_labeler_terminal_status(self):
+        for reason, status, code in (
+            ("held", "blocked", 2),
+            ("partial", "terminal_failure", 1),
+            ("error", "terminal_failure", 1),
+        ):
+            command = [
+                sys.executable,
+                launcher.__file__,
+                "wait-labeler",
+                "printf",
+                "%s\n",
+                json.dumps({"status": reason}),
+                "OPENSHELL_AGENT_RESULT "
+                + json.dumps({"status": status, "reason": reason}),
+            ]
+            result = subprocess.run(
+                command, capture_output=True, text=True, check=False
+            )
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertEqual(
+                json.loads(result.stdout.splitlines()[0])["status"], reason
+            )
+
     def test_repository_option_matches_the_entire_pattern(self):
         spec = {"pattern": "ai-openshell/[a-z0-9-]+"}
         launcher.validate_option("repo", spec, "ai-openshell/sdk-go")

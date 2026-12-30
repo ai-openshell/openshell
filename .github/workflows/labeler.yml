@@ -14,7 +14,7 @@ on:
       dry_run:
         description: Print exact mutations without applying labels
         type: boolean
-        default: false
+        default: true
   workflow_call:
     inputs:
       item:
@@ -25,7 +25,7 @@ on:
         required: true
       dry_run:
         type: boolean
-        default: false
+        default: true
     secrets:
       OPENSHELL_OIDC_CLIENT_SECRET:
         required: true
@@ -43,30 +43,44 @@ concurrency:
   cancel-in-progress: false
 jobs:
   label:
+    if: github.repository == 'ai-openshell/openshell' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      GH_TOKEN: ${{ github.token }}
-      GITHUB_TOKEN: ${{ github.token }}
       OPENSHELL_WORKSPACE: factory
-      OPENSHELL_OIDC_CLIENT_SECRET: ${{ secrets.OPENSHELL_OIDC_CLIENT_SECRET }}
     steps:
+      - name: Verify approved labeler release
+        env:
+          IMAGE: ${{ inputs.image }}
+          DIGEST: ${{ vars.LABELER_IMAGE_DIGEST }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] &&
+            [[ "$IMAGE" == "quay.io/ai-openshell/factory/labeler@$DIGEST" ]] ||
+            { echo "Unapproved labeler image" >&2; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-labeler-gateway
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENSHELL_OIDC_CLIENT_SECRET: ${{ secrets.OPENSHELL_OIDC_CLIENT_SECRET }}
         with:
           version: ${{ vars.LABELER_CLI_VERSION }}
           issuer: ${{ vars.TOOLS_OIDC_ISSUER }}
       - name: Launch labeler
         env:
+          GH_TOKEN: ${{ github.token }}
           ITEM: ${{ inputs.item }}
           IMAGE: ${{ inputs.image }}
           DRY_RUN: ${{ inputs.dry_run }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
-          args=()
-          if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
+          # The report includes untrusted issue text.
+          marker=$(cat /proc/sys/kernel/random/uuid)
+          echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
+          args=(--dry-run)
+          if [[ "$DRY_RUN" == false ]]; then args=(--apply); fi
           .agents/agents/labeler/run.sh "$ITEM" --image "$IMAGE" -- \
             --trusted-actor 'github-actions[bot]' --executor 'github-actions[bot]' "${args[@]}"

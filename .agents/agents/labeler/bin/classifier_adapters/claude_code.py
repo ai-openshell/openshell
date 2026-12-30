@@ -72,7 +72,13 @@ def classify(request, *, timeout):
         raise ValueError("Timeout must be finite and positive")
     environment = {
         key: os.environ[key]
-        for key in ("PATH", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+        for key in (
+            "PATH",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        )
         if key in os.environ
     }
     validate_credentials()

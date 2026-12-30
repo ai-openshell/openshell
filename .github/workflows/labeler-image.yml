@@ -7,6 +7,8 @@ permissions:
   id-token: write
 jobs:
   publish:
+    if: github.repository == 'ai-openshell/openshell' && github.ref == 'refs/heads/main'
+    environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -29,6 +31,6 @@ jobs:
       - name: Build and publish immutable tooling
         run: |
           scripts/agents/run.sh --agent labeler --build-only \
-            --publish-image "quay.io/ai-openshell/labeler:${GITHUB_SHA}"
-          image=$(docker image inspect "quay.io/ai-openshell/labeler:${GITHUB_SHA}" --format '{{index .RepoDigests 0}}')
-          printf 'Launch image: `%s`\n' "$image" >> "$GITHUB_STEP_SUMMARY"
+            --publish-image "quay.io/ai-openshell/factory/labeler:${GITHUB_SHA}"
+          image=$(docker image inspect "quay.io/ai-openshell/factory/labeler:${GITHUB_SHA}" --format '{{index .RepoDigests 0}}')
+          printf 'Launch image: %s\n' "$image" >> "$GITHUB_STEP_SUMMARY"

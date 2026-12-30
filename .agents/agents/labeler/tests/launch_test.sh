@@ -12,15 +12,33 @@ printf '%s\n' "$*" >> "$TEST_CALLS"
 case "$*" in
     *'gateway info --output json') echo '{"compute_drivers":[{"name":"kubernetes"}]}' ;;
     *'provider get'*) exit 1 ;;
-    *'sandbox create'*) printf '%s\n' "$@" > "$TEST_LAUNCH" ;;
-    *'profile '*|*'provider create'*) ;;
+    *'sandbox create'*)
+        printf '%s\n' "$@" > "$TEST_LAUNCH"
+        if [[ -n "${BARRIER:-}" ]]; then
+            touch "$BARRIER/$IDENTITY"
+            for _ in {1..200}; do
+                [[ -f "$BARRIER/api" && -f "$BARRIER/oauth" ]] && break
+                sleep 0.05
+            done
+            [[ -f "$BARRIER/api" && -f "$BARRIER/oauth" ]]
+        fi
+        sleep 0.1
+        echo '{"status":"preview","commands":["gh api graphql"]}'
+        echo 'OPENSHELL_AGENT_RESULT {"status":"complete","reason":"preview"}'
+        ;;
+    *'provider create'*)
+        if [[ "$*" == *'--credential GITHUB_TOKEN'* ]]; then
+            [[ "$GITHUB_TOKEN" == "fixture-${IDENTITY:-token}" ]]
+        fi
+        ;;
+    *'profile import'*|*'provider delete'*) ;;
     *) exit 90 ;;
 esac
 STUB
 cat > "$tmp/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 [[ "$*" == 'auth token' ]] || exit 90
-printf 'fixture-token'
+printf 'fixture-%s' "${IDENTITY:-token}"
 STUB
 cat > "$tmp/bin/ruby" <<'STUB'
 #!/usr/bin/env bash
@@ -30,13 +48,23 @@ STUB
 chmod +x "$tmp/bin/"*
 export PATH="$tmp/bin:$PATH" TEST_CALLS="$tmp/calls" TEST_LAUNCH="$tmp/launch"
 image="quay.io/example/labeler@sha256:$(printf 'a%.0s' {1..64})"
-for auth in api oauth; do
-    : > "$TEST_CALLS"
+export BARRIER="$tmp"
+launch() {
+    local auth="$1"
+    export IDENTITY="$auth" TEST_CALLS="$tmp/$auth.calls" TEST_LAUNCH="$tmp/$auth.launch"
     unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
     if [[ "$auth" == api ]]; then export ANTHROPIC_API_KEY=fixture-key;
     else export CLAUDE_CODE_OAUTH_TOKEN=fixture-oauth; fi
     bash "$ROOT_DIR/.agents/agents/labeler/run.sh" 5406 --gateway override --image "$image" -- \
-        --trusted-actor maintainer --dry-run > "$tmp/output" 2>&1 || { cat "$tmp/output"; exit 1; }
+        --trusted-actor maintainer --dry-run > "$tmp/$auth.out" 2>&1 || { cat "$tmp/$auth.out"; exit 1; }
+    grep -Fq 'gh api graphql' "$tmp/$auth.out"
+    if grep -Fxq -- '--detach' "$TEST_LAUNCH"; then exit 1; fi
+    for profile in github-labeler claude-labeler; do
+        name=$(awk -v profile="$profile" '$0 ~ ("^" profile "-") {print}' "$TEST_LAUNCH")
+        [[ -n "$name" ]]
+        grep -Fq "provider create --name $name --type $profile " "$TEST_CALLS"
+        grep -Fq "provider delete $name" "$TEST_CALLS"
+    done
     grep -Fq -- '--gateway override sandbox create' "$TEST_CALLS"
     grep -Fxq 'OPENSHELL_AGENT_RUN_MODE=once' "$TEST_LAUNCH"
     grep -Fq -- '--trusted-actor' "$TEST_LAUNCH"
@@ -47,6 +75,16 @@ for auth in api oauth; do
         grep -Fq -- '--credential CLAUDE_CODE_OAUTH_TOKEN' "$TEST_CALLS"
         if grep -Fq -- '--credential ANTHROPIC_API_KEY' "$TEST_CALLS"; then exit 1; fi
     fi
+}
+launch api &
+api_pid=$!
+launch oauth &
+oauth_pid=$!
+wait "$api_pid"
+wait "$oauth_pid"
+unset BARRIER
+for profile in github-labeler claude-labeler; do
+    [[ "$(grep -h "^$profile-" "$tmp/"*.launch | sort -u | wc -l)" -eq 2 ]]
 done
 unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
 : > "$TEST_CALLS"
@@ -60,3 +98,15 @@ export ANTHROPIC_API_KEY=fixture-key
 bash "$ROOT_DIR/scripts/agents/run.sh" --agent "$tmp/agent" --gateway override --image "$image" '[]' > "$tmp/output" 2>&1 || { cat "$tmp/output"; exit 1; }
 uv run --no-project python -c 'import json, sys; from pathlib import Path; line=next(line for line in Path(sys.argv[1]).read_text().splitlines() if line.startswith("OPENSHELL_AGENT_CLASSIFIER_CONFIG=")); assert json.loads(line.split("=",1)[1])["model"] == "claude-sonnet-4-20250514"' "$TEST_LAUNCH"
 echo 'ok - manifest classifier settings reach a prebuilt sandbox at runtime'
+
+
+# Exercise the workflow guard before gateway setup for both dispatch modes.
+guard=$(yq -r '.jobs.label.steps[0].run' "$ROOT_DIR/.github/workflows/labeler.yml")
+export DIGEST="${image##*@}"
+approved="quay.io/ai-openshell/factory/labeler@$DIGEST"
+IMAGE="$approved" bash -e -c "$guard"
+for mode in true false; do
+    for rejected in "$image" "${approved%a}b"; do
+        if DRY_RUN="$mode" IMAGE="$rejected" bash -e -c "$guard" 2>/dev/null; then exit 1; fi
+    done
+done

@@ -57,6 +57,7 @@ class RunnerTests(unittest.TestCase):
     def run_item(self, **options):
         defaults = {
             "api": self.api,
+            "dry_run": False,
             "trusted_actors": {"maintainer"},
             "executor": "maintainer",
             "config": AgentConfig("claude-code", "claude-sonnet-4-5-20250929"),
@@ -187,7 +188,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_cli_emits_runtime_result(self):
         with (
-            patch.object(runner, "run", return_value={"status": "unchanged"}),
+            patch.object(runner, "run", return_value={"status": "unchanged"}) as invoke,
             patch("sys.stdout", new_callable=io.StringIO) as output,
         ):
             code = runner.main(
@@ -202,6 +203,7 @@ class RunnerTests(unittest.TestCase):
                 ],
                 api=self.api,
             )
+        self.assertTrue(invoke.call_args.kwargs["dry_run"])
         self.assertEqual(code, 0)
         self.assertEqual(
             json.loads(

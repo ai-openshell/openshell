@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 id: labeler
-payload_version: 2
+payload_version: 3
 display_name: Labeler
 sandbox:
   name_prefix: lbl

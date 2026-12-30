@@ -303,11 +303,15 @@ import_provider_profile() {
     local profile_file="$2"
     local import_output current_profile resource_version update_dir update_file
 
-    openshell_cmd profile delete "$profile_id" >/dev/null 2>&1 || true
+    if [[ "$AGENT_ID" != labeler ]]; then
+        openshell_cmd profile delete "$profile_id" >/dev/null 2>&1 || true
+    fi
     if import_output="$(openshell_cmd profile import --file "$profile_file" 2>&1)"; then
         return 0
     fi
     if [[ "$import_output" == *"already exists"* ]]; then
+        # Installed labeler profiles are shared policy, never launch-specific state.
+        if [[ "$AGENT_ID" == labeler ]]; then return 0; fi
         if ! current_profile="$(openshell_cmd profile export \
             --output json "$profile_id")"; then
             echo "failed to export existing provider profile: $profile_id" >&2
@@ -360,7 +364,12 @@ resolve_source_value() {
 
     case "$kind" in
         host_command)
-            bash -lc "$command_value"
+            if [[ "$AGENT_ID" == labeler ]]; then
+                # Resolve credentials with the invoking job's PATH and environment.
+                bash -c "$command_value"
+            else
+                bash -lc "$command_value"
+            fi
             ;;
         file_json)
             local expanded_path
@@ -473,6 +482,11 @@ configure_provider_refresh() {
 
 GATEWAY="${GATEWAY_OVERRIDE:-${GATOR_GATEWAY:-$GATEWAY_DEFAULT}}"
 SANDBOX_NAME="${SANDBOX_NAME_OVERRIDE:-${GATOR_SANDBOX_NAME:-$SANDBOX_NAME_PREFIX-$(date +%Y%m%d%H%M%S)}}"
+if [[ "$AGENT_ID" == labeler ]]; then
+    run_id="$(uv run --no-project python -c 'import secrets; print(secrets.token_hex(7))')"
+    SANDBOX_NAME="${SANDBOX_NAME_OVERRIDE:-lbl-$run_id}"
+    [[ "${RUN_MODE_OVERRIDE:-$RUNTIME_MODE}" == once ]] || fail "labeler requires one-shot mode"
+fi
 # Match the gateway's MAX_ROUTABLE_NAME_LEN: workspace, sandbox, and service
 # segments must fit together in one DNS label. Check before any build or writes.
 [[ ${#SANDBOX_NAME} -le 19 ]] || fail "invalid sandbox name '$SANDBOX_NAME': maximum length is 19 characters"
@@ -514,7 +528,16 @@ PAYLOAD_IMAGE_DIR="/etc/openshell/agent-payload"
 cleanup_payload() {
     rm -rf "$PAYLOAD_PARENT"
 }
-trap 'cleanup_config; cleanup_payload' EXIT
+temporary_providers=()
+cleanup_launch() {
+    local provider
+    for provider in ${temporary_providers[@]+"${temporary_providers[@]}"}; do
+        openshell_cmd provider delete "$provider" >/dev/null || log "warning: could not delete provider $provider"
+    done
+    cleanup_config
+    cleanup_payload
+}
+trap cleanup_launch EXIT
 
 log "Preparing $AGENT_DISPLAY_NAME with harness '$HARNESS' in '$RUN_MODE' mode on gateway '$GATEWAY'."
 for option in ${OPTION_ENV_ARGS[@]+"${OPTION_ENV_ARGS[@]}"}; do
@@ -690,7 +713,11 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
             ;;
     esac
 
-    if [[ "${!refresh_enabled_var}" == "true" ]] && provider_exists "$provider_name"; then
+    if [[ "$AGENT_ID" == labeler ]]; then
+        provider_name="$provider_name-$run_id"
+        openshell_cmd provider create --name "$provider_name" --type "$profile_id" "${provider_credential_args[@]}" >/dev/null
+        temporary_providers+=("$provider_name")
+    elif [[ "${!refresh_enabled_var}" == "true" ]] && provider_exists "$provider_name"; then
         if [[ "$reset" == 1 ]]; then
             log "Resetting refresh-owned provider credential '$provider_name/${!refresh_key_var}'."
             openshell_cmd provider refresh delete "$provider_name" \
@@ -746,8 +773,10 @@ SANDBOX_CREATE_CMD=(
     "${PROVIDER_ARGS[@]}"
     --no-auto-providers
     --no-tty
-    --detach
 )
+if [[ "$AGENT_ID" != labeler ]]; then
+    SANDBOX_CREATE_CMD+=(--detach)
+fi
 
 if [[ "$KEEP_SANDBOX" != "1" ]]; then
     SANDBOX_CREATE_CMD+=(--no-keep)
@@ -760,7 +789,11 @@ SANDBOX_CREATE_CMD+=(
 )
 
 run_agent_sandbox() {
-    "${SANDBOX_CREATE_CMD[@]}"
+    if [[ "$AGENT_ID" == labeler ]]; then
+        launcher_data wait-labeler "${SANDBOX_CREATE_CMD[@]}"
+    else
+        "${SANDBOX_CREATE_CMD[@]}"
+    fi
 }
 
 log "Launching $AGENT_DISPLAY_NAME sandbox '$SANDBOX_NAME' on gateway '$GATEWAY'."

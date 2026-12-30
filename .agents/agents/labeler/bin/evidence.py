@@ -301,6 +301,8 @@ def _semantic(kind, value):
         for key in fields.get(kind, value)
         if key in value
     }
+    if linked and value.get("expanded") is False:
+        result["expanded"] = False
     if linked and "labels" in value:
         result["labels"] = copy.deepcopy(value["labels"])
     for key in ("user", "actor"):
@@ -550,6 +552,12 @@ def _linked_issues(repository, number, api):
             # Native references may be cross-repository: record identity, but
             # never treat them as accepted-work authorization for this repository.
             source, linked_number = _identity(source, linked_number)
+            if source.casefold() != repository.casefold():
+                found.append(
+                    {"repository": source, "number": linked_number, "expanded": False}
+                )
+                continue
+            source = repository
             issue = api(f"repos/{source}/issues/{linked_number}")
             if "pull_request" in issue:
                 raise ValueError("Closing issue reference resolved to a pull request")

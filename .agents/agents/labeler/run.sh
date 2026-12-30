@@ -5,7 +5,7 @@ AGENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$AGENT_DIR/../../.." && pwd)"
 if [[ $# -eq 0 || "$1" == --help ]]; then
     echo 'Usage: labeler/run.sh <issue-or-PR> [launcher options] [-- runner options]'
-    echo 'Runner options include --trusted-actor LOGIN (required), --executor LOGIN, --dry-run, --force.'
+    echo 'Runner options include --trusted-actor LOGIN (required), --executor LOGIN, --dry-run (default), --apply, --force.'
     exit 0
 fi
 item="$1"

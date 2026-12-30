@@ -13,9 +13,10 @@ Return the complete content-derived classification. Existing labels are reconcil
 
 For the sandboxed end-to-end path, use
 `.agents/agents/labeler/run.sh <number-or-URL>` with the identity and image
-configuration in the [runner setup](../../README.md). One run classifies and
-applies labels. Add `--dry-run` after the launcher/runner `--` separator to print
-exact planned commands without applying labels.
+configuration in the [runner setup](../../README.md). The default is a preview.
+Only pass `--apply` after the launcher/runner `--` separator for an explicitly
+authorized fresh plan. To apply a confirmed preview, use the helper with
+`--expected-preview` as described in the result contract.
 
 Use the [commands and result contract](references/result-contract.md) to prepare evidence, preview labels and apply changes.
 

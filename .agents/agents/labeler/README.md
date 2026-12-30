@@ -16,21 +16,24 @@ before running. Configure trusted actor logins independently of item content.
 
 ```shell
 export OPENSHELL_WORKSPACE=factory
-.agents/agents/labeler/run.sh 5406 --image quay.io/ai-openshell/labeler@sha256:DIGEST -- \
-  --trusted-actor "$label_actor" --executor "$label_actor"
+.agents/agents/labeler/run.sh 5406 --image quay.io/ai-openshell/factory/labeler@sha256:DIGEST -- \
+  --trusted-actor "$label_actor" --executor "$label_actor" --dry-run
 ```
 
 Replace `DIGEST` with the published 64-character digest. `--gateway` overrides
 the default `tools` gateway; the workspace defaults to `factory`. Kubernetes
-requires `--image` or `--publish-image quay.io/ORGANIZATION/labeler:TAG`.
+requires `--image` or `--publish-image quay.io/ai-openshell/factory/labeler:TAG`.
 Manual callers and agents use this same entry point and the caller's `gh auth token`.
 Launcher options precede `--`; runner options follow it. `run.py --help` lists
 runner options. `--repo` defaults to `ai-openshell/openshell`.
 
-Add `--dry-run` after `--` to classify and print the exact phased `gh api` commands,
+Preview is the default. Use `--dry-run` after `--` to classify and print the exact phased `gh api` commands,
 including stdin JSON, without applying labels. The commands describe the planned
 writes; normal application verifies additions before attempting removals. Never
-blindly replay dry-run commands: run again to recheck current facts.
+replay dry-run commands. For a human-confirmed plan use the
+[saved preview procedure](skills/label-issue/references/result-contract.md).
+The helper requires either `--expected-preview` or explicit `--authorize-current`.
+Pass `--apply` instead of `--dry-run` only to authorize a fresh plan in this run.
 `--force` bypasses unchanged detection only. Budget cents are divided across up
 to `--max-rounds` independent calls (default four), with one shared deadline.
 The manifest selects the classifier independently of the deterministic runtime:
@@ -59,15 +62,20 @@ Publish the tooling image with the **Publish labeler image** workflow or:
 
 ```shell
 scripts/agents/run.sh --agent labeler --build-only \
-  --publish-image quay.io/ORGANIZATION/labeler:TAG
+  --publish-image quay.io/ai-openshell/factory/labeler:TAG
 ```
 
 The shared launcher stages immutable runtime tooling into the image and publishes
-it. Use the resulting digest with **Label one item**, which supports manual
+it. After verifying the release workflow on main, an administrator records the
+approved `sha256:…` in the repository variable `LABELER_IMAGE_DIGEST`.
+**Label one item** accepts only that digest in `quay.io/ai-openshell/factory/labeler`
+on main. It defaults to preview and supports manual
 dispatch and reusable workflow calls. Both launch `.agents/agents/labeler/run.sh`.
 The job token needs `issues: write` and `pull-requests: write`; its executor is
 `github-actions[bot]`. Labels applied by `GITHUB_TOKEN` do not trigger other
-workflows' `labeled` events. Automatic acceptance dispatch remains in #5276.
+workflows' `labeled` events. Review Readiness explicitly signals factory discovery on acceptance,
+including drafts, even if later reviewer routing fails. The factory polls every
+ten minutes to recover missed signals and deduplicates by label event ID.
 
 Deployment prerequisites:
 
@@ -76,7 +84,8 @@ Deployment prerequisites:
   app. Confirm app-only tokens, without user/email claims, can access `factory`.
 - Set repository variables `TOOLS_OIDC_ISSUER` and `LABELER_CLI_VERSION` (a release
   tag with the required launcher APIs). Configure the selected adapter's credential secrets.
-- Grant the image publisher Quay robot access and let `tools` pull from Quay.
+- Grant `ai-openshell+openshell_release` write access to
+  `ai-openshell/factory/labeler` on Quay and allow the tools gateway to pull it.
 - Create the selected classifier provider in `factory` through the launcher. The workspace
   must permit profile imports and provider creation.
 - Later, create a dedicated labeler GitHub App and installation, delivered by a
@@ -88,6 +97,10 @@ Deployment prerequisites:
 shared supervisor. Dry runs also print commands. `--human` adds a concise stderr
 summary. Direct runs require a fresh `--output` directory, which retains evidence,
 proposals, execution status, and applied/preview reports. Keep it private.
+The launcher waits up to ten minutes for the report and terminal status.
+A blocked run exits 2. A partial write, failure or missing report fails the job.
+Provider instances are unique to each launch and removed on exit. Shared
+profiles remain installed. Check the sandbox before retrying after a timeout.
 Sandbox runs retain artifacts under `/sandbox/labeler-run-*`; use `--keep` to
 retain the sandbox, artifacts and supervisor state.
 
