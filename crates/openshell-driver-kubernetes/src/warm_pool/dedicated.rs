@@ -88,6 +88,12 @@ pub(in crate::driver) fn configure_dedicated_pod(
     let spec = pod.spec.as_mut().expect("supervisor spec");
     let container = &mut spec.containers[0];
     let health_port = if port == 5502 { 5503 } else { 5502 };
+    // A warm supervisor learns its workload Pod UID from the claim's
+    // registration, not from a bootstrap Secret it never mounts.
+    container
+        .env
+        .get_or_insert_default()
+        .retain(|var| var.name != openshell_core::sandbox_env::ISOLATION_INSTANCE_UID);
     container
         .env
         .get_or_insert_default()
