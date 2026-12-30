@@ -5452,6 +5452,8 @@ dependencies = [
  "opentelemetry-proto",
  "prost",
  "prost-types",
+ "rand 0.10.2",
+ "russh",
  "rustix 1.1.6",
  "rustls",
  "serde",
@@ -5467,6 +5469,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-types",
+ "tower",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -5478,6 +5481,7 @@ name = "openshell-supervisor-control"
 version = "0.0.0"
 dependencies = [
  "openshell-core",
+ "openshell-isolation-interface",
  "openshell-otel",
  "openshell-sandbox-backend",
  "prost",
