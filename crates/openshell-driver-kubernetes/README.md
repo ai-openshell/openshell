@@ -165,10 +165,10 @@ is not claimed.
 
 A pass is evidence for the tested path. It does not show that no other policy
 opens egress to addresses outside the cluster, and it is wrong if something else,
-such as a node firewall, blocks 5505 but not 5504. The driver validates both
-policies right before it releases the Pods, but it does not watch them. Whoever
-can edit them can also open workload egress after the check, which does not
-repeat.
+such as a node firewall, blocks 5505 but not 5504. The driver restores or
+validates both policies right before it releases the Pods or activates a warm
+claim, but it does not watch them. Whoever can edit them can also open workload
+egress after the check, which does not repeat.
 
 With `verify_network_policy = false`, the driver creates neither policy and
 starts supervisors without the argument. It logs a warning when it starts, and
