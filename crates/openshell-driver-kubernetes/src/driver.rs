@@ -7925,7 +7925,8 @@ enum SandboxRuntimeControlAvailability {
 }
 
 fn sandbox_runtime_control_availability_from_pod(pod: &Pod) -> SandboxRuntimeControlAvailability {
-    if pod.metadata.deletion_timestamp.is_some() {
+    // A service mesh proxy can keep the Pod running after the supervisor ended.
+    if pod.metadata.deletion_timestamp.is_some() || supervisor_refusal(pod).is_some() {
         return SandboxRuntimeControlAvailability::Unavailable;
     }
     let status = pod.status.as_ref();

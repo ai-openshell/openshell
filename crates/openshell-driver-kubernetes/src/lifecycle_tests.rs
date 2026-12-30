@@ -668,46 +668,55 @@ mod lifecycle_reconciliation {
         const SANDBOX: &str =
             "/apis/agents.x-k8s.io/v1beta1/namespaces/openshell/sandboxes/sandbox-cr";
         let version = SANDBOX_VERSION_V1BETA1;
-        let mut object = restarted_snapshot(version);
-        let annotations = object["metadata"]["annotations"].as_object_mut().unwrap();
-        annotations.remove(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING);
-        for (key, uid) in [
-            (ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID, "workload-uid"),
-            (ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID, "supervisor-uid"),
-        ] {
-            annotations.insert(key.to_string(), serde_json::json!(uid));
+        // A service mesh proxy can keep the supervisor Pod running.
+        for pod_phase in ["Failed", "Running"] {
+            let mut object = restarted_snapshot(version);
+            let annotations = object["metadata"]["annotations"].as_object_mut().unwrap();
+            annotations.remove(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING);
+            for (key, uid) in [
+                (ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID, "workload-uid"),
+                (ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID, "supervisor-uid"),
+            ] {
+                annotations.insert(key.to_string(), serde_json::json!(uid));
+            }
+            let found = |body| kube_test_response(http::StatusCode::OK, body);
+            let mut supervisor = ended_supervisor_pod_json(EGRESS_PROBE_ARGUMENT, 79);
+            supervisor["status"]["phase"] = serde_json::json!(pod_phase);
+            let mut dependencies = released_restart_dependencies();
+            // The availability reads the fence and the boundary Service again.
+            let availability = dependencies.split_off(5);
+            dependencies.truncate(4);
+            let patched = found(object.clone());
+            let mut steps = vec![listed(version, object.clone()), refreshed(version, object)];
+            steps.extend(dependencies);
+            steps.push((
+                http::Method::GET,
+                "/api/v1/namespaces/openshell/pods/sandbox-cr",
+                found(serde_json::json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "sandbox-cr", "uid": "workload-uid"}
+                })),
+            ));
+            // Its generation, its presence, its availability, and its refusal.
+            for _ in 0..4 {
+                steps.push((http::Method::GET, SUPERVISOR, found(supervisor.clone())));
+            }
+            steps.extend(availability);
+            steps.push((http::Method::PATCH, SANDBOX, patched));
+            let (driver, steps, bodies) = path_matched_driver(steps);
+            driver.sandbox_api_version.set(version).unwrap();
+            driver.reconcile_sandbox_runtime_resources().await;
+            assert!(steps.lock().unwrap().is_empty());
+            let annotations = &bodies.lock().unwrap()[0]["metadata"]["annotations"];
+            assert_eq!(
+                annotations[ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING],
+                "true"
+            );
+            assert_eq!(
+                annotations[ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION],
+                "restart"
+            );
         }
-        let found = |body| kube_test_response(http::StatusCode::OK, body);
-        let refused = || found(ended_supervisor_pod_json(EGRESS_PROBE_ARGUMENT, 79));
-        let mut dependencies = released_restart_dependencies();
-        // The availability reads the fence and the boundary Service again.
-        let availability = dependencies.split_off(5);
-        dependencies.truncate(4);
-        let patched = found(object.clone());
-        let mut steps = vec![listed(version, object.clone()), refreshed(version, object)];
-        steps.extend(dependencies);
-        steps.push((
-            http::Method::GET,
-            "/api/v1/namespaces/openshell/pods/sandbox-cr",
-            found(serde_json::json!({
-                "apiVersion": "v1", "kind": "Pod",
-                "metadata": {"name": "sandbox-cr", "uid": "workload-uid"}
-            })),
-        ));
-        // Its generation, its presence, its availability, and its refusal.
-        steps.extend((0..4).map(|_| (http::Method::GET, SUPERVISOR, refused())));
-        steps.extend(availability);
-        steps.push((http::Method::PATCH, SANDBOX, patched));
-        let (driver, steps, bodies) = path_matched_driver(steps);
-        driver.sandbox_api_version.set(version).unwrap();
-        driver.reconcile_sandbox_runtime_resources().await;
-        assert!(steps.lock().unwrap().is_empty());
-        let annotations = &bodies.lock().unwrap()[0]["metadata"]["annotations"];
-        assert_eq!(annotations[ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING], "true");
-        assert_eq!(
-            annotations[ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION],
-            "restart"
-        );
     }
 
     #[tokio::test]
