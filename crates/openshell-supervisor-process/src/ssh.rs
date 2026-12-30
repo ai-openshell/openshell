@@ -1455,7 +1455,14 @@ impl SshHandler {
                 if let Some(task) = stderr_task {
                     let _ = task.await;
                 }
-                exec_exit_status_or_log(output_status.await, &sandbox_id, channel.number())
+                let status = output_status.await.unwrap_or_else(|error| {
+                    Err(
+                        openshell_isolation_interface::contract::BackendError::Terminated(format!(
+                            "exec output completion channel closed: {error}"
+                        )),
+                    )
+                });
+                exec_exit_status_or_log(status, &sandbox_id, channel.number())
             } else {
                 let status = exec_exit_status_or_log(
                     exec.process.wait().await,
@@ -1670,6 +1677,22 @@ mod tests {
         assert!(line.message.contains("exit code 74"));
         assert_eq!(line.fields["sandbox_id"], "sandbox-wait");
         assert!(line.fields["error"].contains("test boundary loss"));
+        assert_eq!(line.fields["channel"], "7");
+        let valid_status = exec_exit_status_or_log(
+            Ok::<_, std::io::Error>(
+                openshell_isolation_interface::contract::BoundaryExitStatus::Exited(74),
+            ),
+            "sandbox-wait",
+            7,
+        );
+        assert_eq!(
+            valid_status,
+            Some(openshell_isolation_interface::contract::BoundaryExitStatus::Exited(74))
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a valid exit 74 is not a stream failure"
+        );
         let (tx, rx_status) = tokio::sync::oneshot::channel();
         drop(tx);
         assert!(exec_exit_status_or_log(rx_status.await, "sandbox-wait", 8).is_none());

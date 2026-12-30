@@ -369,8 +369,9 @@ Startup-event cursors also resume across the database journal's handoff to the s
 ## Exit and Exec Diagnostics
 
 Exit-report and finalization warnings include `sandbox_id` and `instance_id`.
-A permanent gateway rejection stops those retries; transient failures continue
-with backoff. Mediated DNS accept warnings also include `sandbox_id`.
+A permanent gateway rejection stops those retries; transient failures, including
+authentication failures during credential renewal, continue with backoff.
+Finalization starts only after the gateway acknowledges the exit report. Mediated DNS accept warnings also include `sandbox_id`.
 If SSH exec cannot obtain its final status, it logs the underlying wait error
 with the sandbox and channel before returning exit code 74.
 
