@@ -46,7 +46,10 @@ means the remaining evidence cannot fit. A test timeout is reported as
 incomplete evidence. The exact model and provider response must match the
 configured route.
 The reader requires GET access to `/repositories/ID` and its subpaths, public user profiles and
-issue search. The runner uses the skill's submitter script and formats its
+issue search. Contribution history comes from the enrolled repository by ID.
+Search only nominates related issues. The runner reads each candidate by
+repository ID and checks its immutable issue ID before using its title.
+The runner uses the skill's submitter script and formats its
 output separately from the technical assessment. Contributor profile fields
 stay out of the model prompt.
 

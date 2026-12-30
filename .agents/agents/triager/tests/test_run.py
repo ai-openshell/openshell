@@ -62,7 +62,9 @@ class TestRun(unittest.TestCase):
             {"sha": "a" * 40},
             0,
             [[]],
-            [],
+            [{"id": 10, "number": 2}, {"id": 11, "number": 3}],
+            {"id": 99, "number": 2, "title": "other repository"},
+            {"id": 11, "number": 3, "title": "verified"},
             "Technical findings",
         ]
         self.execute()
@@ -80,6 +82,13 @@ class TestRun(unittest.TestCase):
         self.assertEqual(self.call.call_args_list[2].args[0][-2:], [REPO, "9"])
         self.assertEqual(
             self.call.call_args_list[1].args[0][2], "repositories/9/issues/8"
+        )
+        self.assertEqual(
+            self.call.call_args.args[1]["evidence"]["related"],
+            [{"id": 11, "number": 3, "title": "verified"}],
+        )
+        self.assertEqual(
+            self.call.call_args_list[-2].args[0][2], "repositories/9/issues/3"
         )
         self.assertNotIn("Private affiliation", str(self.call.call_args.args[1]))
 

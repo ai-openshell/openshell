@@ -90,7 +90,7 @@ Every issue or PR number you write in chat is a markdown link whose text is `#N`
 bash <this-skill-dir>/scripts/submitter.sh <issue-or-pr-number>
 ```
 
-It prints JSON with the item type (`is_pr`), the author's profile, their association with the repository, and their PR and issue counts in the repo **excluding the item being triaged**. `counts_excluding_this_item` is null when a GitHub search failed or returned a partial result set; write "unavailable" for the PR and issue lines then. Every call it makes is a read-only GET.
+It prints JSON with the item type (`is_pr`), the author's profile, their association with the repository, and their PR and issue counts in the repo **excluding the item being triaged**. `counts_excluding_this_item` is null when the repository issues endpoint failed to return the full contribution history; write "unavailable" for the PR and issue lines then. Every call it makes is a read-only GET.
 
 The scripts and the `gh` searches in this skill need network access with TLS verification. Inside the Claude Code sandbox, `gh` fails with `x509: OSStatus -26276`. When that happens, retry the same read-only command outside the sandbox through the normal approval flow, and tell the user why. If the retry is denied, unavailable or unsuccessful, use the "Script denied or errors" row.
 

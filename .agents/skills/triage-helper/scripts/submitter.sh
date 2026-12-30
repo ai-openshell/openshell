@@ -18,27 +18,15 @@ login=$(jq -r .login <<<"$item")
 
 user=$(gh api "users/$login" --jq '{name, company, location, blog, bio, created_at}')
 
-# Read-only: every call below is an HTTP GET. Fetch the author's issues and PRs
-# and bucket them here, so the item under triage is dropped by number whatever
-# state the search index holds for it. Search serves at most 1000 results and
-# needs a type qualifier. A failed search yields null, not an exit.
-search() {
-  gh api -X GET search/issues --paginate \
-    -f q="repo:$repo author:$login is:$1" -f per_page=100 \
-    --jq '{total_count, incomplete_results,
-           items: [.items[] | {number, state, state_reason,
-                               is_pr: (.pull_request != null),
-                               merged: (.pull_request.merged_at != null)}]}' | jq -s .
-}
-issues=$(search issue) || issues=null
-prs=$(search pr) || prs=null
+# The repository issues endpoint includes PRs. Its pagination links retain
+# the repository ID. Discard partial history if any page fails.
+history=$(gh api -X GET "$root/issues" --paginate \
+  -f creator="$login" -f state=all -f per_page=100 \
+  --jq '[.[] | {number, state, state_reason, is_pr: (.pull_request != null),
+                 merged: (.pull_request.merged_at != null)}]' | jq -s 'add // []') || history=null
 
-jq -n --argjson num "$num" --argjson item "$item" --argjson user "$user" \
-  --argjson issues "$issues" --argjson prs "$prs" '
-  def partial: . == null or any(.incomplete_results) or ([.[].items[]] | length) != .[0].total_count;
-  ([($issues // [])[].items[], ($prs // [])[].items[]]) as $all
-  | (($issues | partial) or ($prs | partial)) as $partial
-  | {
+printf '%s\n' "$history" | jq --argjson num "$num" --argjson item "$item" --argjson user "$user" \
+  ' . as $all | {
       login: $item.login,
       profile_url: "https://github.com/\($item.login)",
       is_pr: $item.is_pr,
@@ -49,8 +37,8 @@ jq -n --argjson num "$num" --argjson item "$item" --argjson user "$user" \
       blog: $user.blog,
       account_created: $user.created_at,
       author_association: $item.association,
-      # null when search returned a partial result set.
-      counts_excluding_this_item: (if $partial then null else
+      # null when contribution history is unavailable.
+      counts_excluding_this_item: (if $all == null then null else
         [$all[] | select(.number != $num)
          | if .is_pr then
              (if .state == "open" then "prs_open"

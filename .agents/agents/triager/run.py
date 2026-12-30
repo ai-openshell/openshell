@@ -281,7 +281,9 @@ def triage(sdk, cfg, repo, number, emit):
                 file=sys.stderr,
                 flush=True,
             )
-            evidence["related"] = run(
+            # Search only nominates candidates. Bind every result to the
+            # enrolled repository and immutable issue ID before using it.
+            candidates = run(
                 [
                     "gh",
                     "api",
@@ -292,9 +294,25 @@ def triage(sdk, cfg, repo, number, emit):
                     f"q=repo:{repo} is:issue in:title "
                     + " ".join(re.findall(r"[a-zA-Z]{4,}", item["title"])[:4]),
                     "--jq",
-                    f"[.items[] | select(.number!={number}) | {{number,title,state}}][:5]",
+                    f"[.items[] | select(.number!={number}) | {{id,number}}][:5]",
                 ]
             )
+            evidence["related"] = []
+            for candidate in candidates:
+                other = candidate["number"]
+                if type(other) is not int or other < 1:
+                    raise ValueError("Invalid related issue number")
+                related = run(
+                    [
+                        "gh",
+                        "api",
+                        f"{root}/issues/{other}",
+                        "--jq",
+                        "{id,number,title,state}",
+                    ]
+                )
+                if related["id"] == candidate["id"] and related["number"] == other:
+                    evidence["related"].append(related)
             report = run(
                 ["/usr/bin/python3", "-I", "-c", (HERE / "assess.py").read_text()],
                 {"prompt": technical_prompt(repo), "evidence": evidence},
