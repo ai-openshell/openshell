@@ -26,6 +26,27 @@ pub const RATE_LIMITED: &str = "RATE_LIMITED";
 
 /// Reason reported when the sandbox is not ready to start the requested work.
 pub const SANDBOX_NOT_READY: &str = "SANDBOX_NOT_READY";
+
+/// The gateway confirmed that a sandbox runtime identity is gone or replaced.
+///
+/// A token-ID mismatch within the same generation and epoch does not qualify:
+/// it may still recover through credential-rotation replay.
+pub const SANDBOX_IDENTITY_RETIRED: &str = "SANDBOX_IDENTITY_RETIRED";
+
+/// Whether the authenticated gateway confirmed durable sandbox identity loss.
+/// Unstructured authentication errors and ordinary renewal failures do not match.
+#[must_use]
+pub fn is_sandbox_identity_retired(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        Code::Unauthenticated | Code::FailedPrecondition
+    ) && decode_details(status).is_some_and(|details| {
+        details.error_info().is_some_and(|info| {
+            info.domain == ERROR_DOMAIN && info.reason == SANDBOX_IDENTITY_RETIRED
+        })
+    })
+}
+
 /// Decode supported details without trusting inconsistent envelopes or delays.
 /// Unknown and malformed details remain available on the original status.
 pub fn decode_details(status: &Status) -> Option<ErrorDetails> {
@@ -180,6 +201,51 @@ mod tests {
             status.details().to_vec().into(),
         );
         assert!(decode_details(&mismatched).is_none());
+    }
+
+    #[test]
+    fn retired_identity_requires_a_consistent_gateway_reason() {
+        for code in [Code::Unauthenticated, Code::FailedPrecondition] {
+            let retired = Status::with_error_details(
+                code,
+                "retired identity",
+                ErrorDetails::with_error_info(
+                    SANDBOX_IDENTITY_RETIRED,
+                    ERROR_DOMAIN,
+                    HashMap::new(),
+                ),
+            );
+            assert!(is_sandbox_identity_retired(&retired));
+            assert!(!is_sandbox_identity_retired(&Status::new(
+                code,
+                "retired identity"
+            )));
+            let wrong_domain = Status::with_error_details(
+                code,
+                "retired identity",
+                ErrorDetails::with_error_info(
+                    SANDBOX_IDENTITY_RETIRED,
+                    "other.example",
+                    HashMap::new(),
+                ),
+            );
+            assert!(!is_sandbox_identity_retired(&wrong_domain));
+            let unknown_reason = Status::with_error_details(
+                code,
+                "retired identity",
+                ErrorDetails::with_error_info("OTHER_REASON", ERROR_DOMAIN, HashMap::new()),
+            );
+            assert!(!is_sandbox_identity_retired(&unknown_reason));
+            let inconsistent =
+                Status::with_details(code, "different message", retired.details().to_vec().into());
+            assert!(!is_sandbox_identity_retired(&inconsistent));
+        }
+        let wrong_code = Status::with_error_details(
+            Code::Unavailable,
+            "retired identity",
+            ErrorDetails::with_error_info(SANDBOX_IDENTITY_RETIRED, ERROR_DOMAIN, HashMap::new()),
+        );
+        assert!(!is_sandbox_identity_retired(&wrong_code));
     }
 
     #[test]

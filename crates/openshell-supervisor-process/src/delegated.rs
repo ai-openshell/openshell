@@ -245,14 +245,15 @@ type ExitNotificationResult = std::result::Result<(), Box<dyn std::error::Error 
 
 fn is_permanent_exit_rejection(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     error.downcast_ref::<tonic::Status>().is_some_and(|status| {
-        matches!(
-            status.code(),
-            tonic::Code::PermissionDenied
-                | tonic::Code::NotFound
-                | tonic::Code::InvalidArgument
-                | tonic::Code::Unimplemented
-                | tonic::Code::OutOfRange
-        )
+        openshell_core::rpc_error::is_sandbox_identity_retired(status)
+            || matches!(
+                status.code(),
+                tonic::Code::PermissionDenied
+                    | tonic::Code::NotFound
+                    | tonic::Code::InvalidArgument
+                    | tonic::Code::Unimplemented
+                    | tonic::Code::OutOfRange
+            )
     })
 }
 
@@ -269,8 +270,8 @@ where
 {
     let mut delay = Duration::from_millis(250);
     loop {
-        // An authentication error alone can be a lost rotation response. Only
-        // explicit instance revocation proves credential recovery cannot help.
+        // An unstructured authentication error can be a lost rotation response.
+        // Stop only on explicit local revocation or a terminal gateway rejection.
         if credentials.is_revoked() {
             return Err(Box::new(tonic::Status::unauthenticated(
                 "sandbox instance gateway credentials were revoked",
@@ -427,6 +428,48 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_identity_retirement_stops_notifications_with_locally_active_credentials() {
+        use openshell_core::rpc_error::{
+            ERROR_DOMAIN, ErrorDetails, SANDBOX_IDENTITY_RETIRED, StatusExt,
+        };
+        use std::sync::atomic::AtomicUsize;
+        let credentials =
+            openshell_core::grpc_client::GatewayCredentials::from_gateway_token("test").unwrap();
+        for operation in ["main-process exit report", "main-process finalization"] {
+            for code in [
+                tonic::Code::Unauthenticated,
+                tonic::Code::FailedPrecondition,
+            ] {
+                let attempts = AtomicUsize::new(0);
+                let result = retry_exit_notification(
+                    "sandbox-replaced",
+                    "instance-old",
+                    operation,
+                    &credentials,
+                    || {
+                        attempts.fetch_add(1, Ordering::Relaxed);
+                        let result: ExitNotificationResult =
+                            Err(Box::new(tonic::Status::with_error_details(
+                                code,
+                                "identity retired",
+                                ErrorDetails::with_error_info(
+                                    SANDBOX_IDENTITY_RETIRED,
+                                    ERROR_DOMAIN,
+                                    std::collections::HashMap::new(),
+                                ),
+                            )));
+                        std::future::ready(result)
+                    },
+                )
+                .await;
+                assert!(result.is_err());
+                assert_eq!(attempts.load(Ordering::Relaxed), 1);
+                assert!(!credentials.is_revoked());
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

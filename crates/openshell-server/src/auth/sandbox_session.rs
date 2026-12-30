@@ -334,6 +334,22 @@ fn reject(reason: AuthFailureReason, status: Status) -> AuthRejection {
     AuthRejection::new(AuthMechanism::SandboxJwt, reason, status)
 }
 
+fn retired_identity(reason: AuthFailureReason, message: &str) -> AuthRejection {
+    use openshell_core::rpc_error::{
+        ERROR_DOMAIN, ErrorDetails, SANDBOX_IDENTITY_RETIRED, StatusExt,
+    };
+    reject(
+        reason,
+        Status::with_error_details(
+            tonic::Code::Unauthenticated,
+            message,
+            ErrorDetails::with_error_info(SANDBOX_IDENTITY_RETIRED, ERROR_DOMAIN, HashMap::new()),
+        ),
+    )
+}
+
+// A token-ID mismatch alone can be a committed rotation whose response was
+// lost. It must not carry the terminal identity-loss reason.
 fn stale_identity() -> AuthRejection {
     reject(
         AuthFailureReason::StaleIdentity,
@@ -356,9 +372,9 @@ async fn load_identity(
             )
         })?
         .ok_or_else(|| {
-            reject(
+            retired_identity(
                 AuthFailureReason::UnknownIdentity,
-                Status::unauthenticated("sandbox identity does not exist"),
+                "sandbox identity does not exist",
             )
         })?;
 
@@ -374,10 +390,21 @@ async fn load_identity(
             | SandboxPhase::Completed
             | SandboxPhase::Error
     ) {
-        return Err(reject(
-            AuthFailureReason::StaleIdentity,
-            Status::failed_precondition("sandbox runtime identity is not active"),
-        ));
+        let message = "sandbox runtime identity is not active";
+        let status = if matches!(
+            phase,
+            SandboxPhase::Stopped | SandboxPhase::Suspended | SandboxPhase::Deleting
+        ) {
+            openshell_core::rpc_error::failed_precondition(
+                openshell_core::rpc_error::SANDBOX_IDENTITY_RETIRED,
+                message,
+            )
+        } else {
+            // Unknown state or an in-progress stop does not prove that this
+            // runtime identity has been retired.
+            Status::failed_precondition(message)
+        };
+        return Err(reject(AuthFailureReason::StaleIdentity, status));
     }
 
     let metadata = sandbox.metadata.as_ref().ok_or_else(|| {
@@ -395,7 +422,10 @@ async fn load_identity(
     if principal.runtime_generation != identity.runtime_generation
         || principal.auth_epoch != identity.auth_epoch
     {
-        return Err(stale_identity());
+        return Err(retired_identity(
+            AuthFailureReason::StaleIdentity,
+            "sandbox runtime generation or credential epoch was replaced",
+        ));
     }
     Ok((sandbox, identity))
 }
@@ -734,6 +764,10 @@ mod tests {
             .expect_err("a different token lineage must be rejected");
         assert_eq!(error.status.code(), tonic::Code::Unauthenticated);
         assert_eq!(error.reason, AuthFailureReason::StaleIdentity);
+        assert!(
+            !openshell_core::rpc_error::is_sandbox_identity_retired(&error.status),
+            "a token-ID mismatch alone may recover through renewal"
+        );
 
         store
             .update_message_cas::<Sandbox, _>("sandbox-a", 0, |sandbox| {
@@ -755,6 +789,9 @@ mod tests {
             .expect_err("old epoch must be revoked on every replica");
         assert_eq!(error.status.code(), tonic::Code::Unauthenticated);
         assert_eq!(error.reason, AuthFailureReason::StaleIdentity);
+        assert!(openshell_core::rpc_error::is_sandbox_identity_retired(
+            &error.status
+        ));
         authorize_persisted(&store, &principal(2, Uuid::from_u128(2)))
             .await
             .expect("new epoch is active");
@@ -770,6 +807,85 @@ mod tests {
             .expect_err("stopped runtime must reject its token");
         assert_eq!(error.status.code(), tonic::Code::FailedPrecondition);
         assert_eq!(error.reason, AuthFailureReason::StaleIdentity);
+        assert!(openshell_core::rpc_error::is_sandbox_identity_retired(
+            &error.status
+        ));
+
+        store.delete("sandbox", "sandbox-a").await.unwrap();
+        let missing = authorize_persisted(&store, &principal(2, Uuid::from_u128(2)))
+            .await
+            .unwrap_err();
+        assert!(openshell_core::rpc_error::is_sandbox_identity_retired(
+            &missing.status
+        ));
+    }
+
+    #[tokio::test]
+    async fn committed_rotation_does_not_retire_the_previous_identity() {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        persist_sandbox(&store, SandboxPhase::Ready).await;
+        let old = principal(1, Uuid::from_u128(1));
+        let sandbox = store
+            .get_message::<Sandbox>("sandbox-a")
+            .await
+            .unwrap()
+            .unwrap();
+        let identity =
+            PersistedSandboxIdentity::read(&sandbox.metadata.unwrap().annotations).unwrap();
+        let request_hash = RefreshRequestHash::from_extension_services(&[]).unwrap();
+        let next = identity
+            .next_gateway_token(request_hash.clone(), 10, 30)
+            .unwrap();
+        rotate_gateway_token(&store, &old, &next).await.unwrap();
+
+        // The first rotation reply and its immediate replay can both be lost.
+        // During backoff, ordinary RPCs using the predecessor are rejected, but
+        // this is not the durable identity loss that stops exit notifications.
+        for _ in 0..2 {
+            let error = authorize_persisted(&store, &old).await.unwrap_err();
+            assert_eq!(error.status.code(), tonic::Code::Unauthenticated);
+            assert!(!openshell_core::rpc_error::is_sandbox_identity_retired(
+                &error.status
+            ));
+            assert!(
+                matches!(authorize_refresh(&store, &old, &request_hash, 11).await.unwrap(),
+                RefreshAuthorization::Replay(ref replay) if replay == &next)
+            );
+        }
+        authorize_persisted(&store, &principal(1, next.gateway_token_id))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn uncertain_runtime_state_does_not_claim_terminal_identity_loss() {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        for phase in [
+            SandboxPhase::Unknown,
+            SandboxPhase::Unspecified,
+            SandboxPhase::Stopping,
+        ] {
+            persist_sandbox(&store, phase).await;
+            let error = authorize_persisted(&store, &principal(1, Uuid::from_u128(1)))
+                .await
+                .unwrap_err();
+            assert_eq!(error.status.code(), tonic::Code::FailedPrecondition);
+            assert!(!openshell_core::rpc_error::is_sandbox_identity_retired(
+                &error.status
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn replacing_runtime_generation_reports_terminal_identity_loss() {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        persist_sandbox(&store, SandboxPhase::Ready).await;
+        let mut old = principal(1, Uuid::from_u128(1));
+        old.runtime_generation = SandboxGenerationId::parse("generation-old").unwrap();
+        let error = authorize_persisted(&store, &old).await.unwrap_err();
+        assert!(openshell_core::rpc_error::is_sandbox_identity_retired(
+            &error.status
+        ));
     }
 
     #[tokio::test]
@@ -837,6 +953,9 @@ mod tests {
             .expect_err("predecessor retry must expire");
         assert_eq!(error.status.code(), tonic::Code::Unauthenticated);
         assert_eq!(error.reason, AuthFailureReason::StaleIdentity);
+        assert!(!openshell_core::rpc_error::is_sandbox_identity_retired(
+            &error.status
+        ));
         authorize_persisted(&store, &principal(1, next.gateway_token_id))
             .await
             .expect("successor gateway token is current");
