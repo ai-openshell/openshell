@@ -40,9 +40,12 @@ uv run --no-project --python "$FACTORY_PYTHON" python .agents/agents/triager/run
 
 The first sandbox needs Bash, Python 3, gh, jq and /usr/bin/curl 8.3 or newer.
 Allow that binary to use the inference provider for the OpenRouter chat
-endpoint. The serialized request, including prompt and evidence, must fit
-within 120,000 bytes.
-The reader requires GET access to the repository, public user profiles and
+endpoint. The runner shortens oversized bodies, comments and source excerpts, flags
+partial evidence and caps the serialized request at 120,000 bytes. Exit 109
+means the remaining evidence cannot fit. A test timeout is reported as
+incomplete evidence. The exact model and provider response must match the
+configured route.
+The reader requires GET access to `/repositories/ID` and its subpaths, public user profiles and
 issue search. The runner uses the skill's submitter script and formats its
 output separately from the technical assessment. Contributor profile fields
 stay out of the model prompt.
@@ -55,6 +58,10 @@ and test evidence through OpenRouter to Azure with fallback disabled.
 Use only material approved for that route. The tool-free model receives the
 assessment criteria from [triage-issue](../../skills/triage-issue/SKILL.md).
 Maintainers decide disposition.
+
+Use a separate deployment and delivery destination per organization.
+TriageBot v1 and the factory expect `issue:repo#number` without the owner.
+The runner rejects mixed-owner configurations to prevent collisions.
 
 After a request event, expect contributor context and a technical report,
 or a failure event if a step fails. Preserve the original event ID when

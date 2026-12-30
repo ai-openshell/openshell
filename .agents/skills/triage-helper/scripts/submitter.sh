@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # Print a JSON profile of an issue or PR author: identity, affiliation, and
 # contribution counts in the repo, excluding the item itself. Read-only.
-# Usage: bash submitter.sh <issue-or-pr-number> [owner/repo]
+# Usage: bash submitter.sh <issue-or-pr-number> [owner/repo] [repository-id]
 set -euo pipefail
 
 num="${1#\#}"
 repo="${2:-ai-openshell/openshell}"
 
-item=$(gh api "repos/$repo/issues/$num" \
+root="repos/$repo"
+if [[ -n "${3:-}" ]]; then
+  [[ "$3" =~ ^[1-9][0-9]*$ ]] || exit 2
+  root="repositories/$3"
+fi
+item=$(gh api "$root/issues/$num" \
   --jq '{login: .user.login, association: .author_association, is_pr: (.pull_request != null)}')
 login=$(jq -r .login <<<"$item")
 

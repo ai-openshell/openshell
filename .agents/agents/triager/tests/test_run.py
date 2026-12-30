@@ -60,6 +60,7 @@ class TestRun(unittest.TestCase):
             ITEM,
             PROFILE,
             {"sha": "a" * 40},
+            0,
             [[]],
             [],
             "Technical findings",
@@ -76,14 +77,17 @@ class TestRun(unittest.TestCase):
         tid = start["issue_triage_requested"]["triage_id"]
         self.assertEqual(context["issue_contributor_context"]["triage_id"], tid)
         self.assertEqual(report["issue_triage_report"]["triage_id"], tid)
-        self.assertEqual(self.call.call_args_list[2].args[0][-1], REPO)
+        self.assertEqual(self.call.call_args_list[2].args[0][-2:], [REPO, "9"])
+        self.assertEqual(
+            self.call.call_args_list[1].args[0][2], "repositories/9/issues/8"
+        )
         self.assertNotIn("Private affiliation", str(self.call.call_args.args[1]))
 
     def test_replaced_repository(self):
         self.call.return_value = META | {"id": 10}
         with self.assertRaises(ValueError):
             self.execute()
-        self.call.assert_called_once_with(["gh", "api", f"repos/{REPO}"])
+        self.call.assert_called_once_with(["gh", "api", "repositories/9"])
         self.assertFalse(self.events)
 
     def test_latest_comments(self):
@@ -94,16 +98,17 @@ class TestRun(unittest.TestCase):
         results = iter(
             [
                 META,
-                ITEM | {"comments": 21},
+                ITEM | {"comments": 20},
                 PROFILE,
                 {"sha": "a" * 40},
+                21,
                 [[]],
                 [],
                 "report",
             ]
         )
 
-        def respond(cmd, data=None):
+        def respond(cmd, _data=None):
             if "/comments?" in cmd[2]:
                 return pages[cmd[2].split("page=")[-1]]
             return next(results)
@@ -137,3 +142,25 @@ class TestRun(unittest.TestCase):
     def test_mismatched_profile(self):
         with self.assertRaises(ValueError):
             run.contributor(ITEM, PROFILE | {"login": "another"})
+
+    def test_profile_injection(self):
+        text = run.contributor(
+            ITEM,
+            PROFILE | {"name": "[click](https://evil)", "company": "@here\n<@U123>"},
+        )
+        self.assertNotIn("https://evil", text)
+        self.assertNotIn("@here", text)
+        self.assertNotIn("<@", text)
+        self.assertIn("[@dev](https://github.com/dev)", text)
+
+    def test_unsafe_sources(self):
+        for path in ("../secret", "/etc/passwd", "directory"):
+            self.call.side_effect = [{"sha": "a" * 40}, []]
+            with self.assertRaises(ValueError):
+                run.inspect_source(
+                    None, {"sources": [path]}, self.call, "repositories/9", "topic/#1"
+                )
+            self.assertIn(
+                "topic%2F%231",
+                self.call.call_args_list[-1 if path != "directory" else -2].args[0][2],
+            )

@@ -16,19 +16,24 @@ for path, text in task["files"].items():
 test = task["test"]
 if test not in task["files"]:
     raise ValueError("Test missing from pinned sources")
-result = subprocess.run(
-    ["bash", test],
-    cwd=root,
-    timeout=75,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
-)
+try:
+    result = subprocess.run(
+        ["bash", test],
+        cwd=root,
+        timeout=75,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    status, output = result.returncode, result.stdout
+except subprocess.TimeoutExpired as exc:
+    status, output = None, exc.stdout or b""
 print(
     json.dumps(
         {
             "command": "bash " + test,
-            "exit_code": result.returncode,
-            "output": result.stdout.decode(errors="replace")[-3000:],
+            "exit_code": status,
+            "timed_out": status is None,
+            "output": output.decode(errors="replace")[-3000:],
         }
     )
 )
