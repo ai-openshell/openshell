@@ -391,17 +391,15 @@ async fn load_identity(
             | SandboxPhase::Error
     ) {
         let message = "sandbox runtime identity is not active";
-        let status = if matches!(
-            phase,
-            SandboxPhase::Stopped | SandboxPhase::Suspended | SandboxPhase::Deleting
-        ) {
+        let status = if matches!(phase, SandboxPhase::Stopped | SandboxPhase::Suspended) {
             openshell_core::rpc_error::failed_precondition(
                 openshell_core::rpc_error::SANDBOX_IDENTITY_RETIRED,
                 message,
             )
         } else {
-            // Unknown state or an in-progress stop does not prove that this
-            // runtime identity has been retired.
+            // Unknown state or an in-progress stop/delete does not prove that
+            // this runtime identity has been retired. Failed deletion can
+            // restore the same identity from its pre-delete snapshot.
             Status::failed_precondition(message)
         };
         return Err(reject(AuthFailureReason::StaleIdentity, status));
@@ -864,6 +862,7 @@ mod tests {
             SandboxPhase::Unknown,
             SandboxPhase::Unspecified,
             SandboxPhase::Stopping,
+            SandboxPhase::Deleting,
         ] {
             persist_sandbox(&store, phase).await;
             let error = authorize_persisted(&store, &principal(1, Uuid::from_u128(1)))
