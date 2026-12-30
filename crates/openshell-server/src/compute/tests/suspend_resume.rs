@@ -401,6 +401,9 @@ async fn gateway_restart_repeats_an_unresolved_resume() {
     );
 
     driver.set_start_outcome(ControlledLifecycleOutcome::Ok);
+    // A restarted process has fresh admission and local lock state.
+    runtime.driver = TracedDriver::new(driver.clone(), "test-driver".into());
+    runtime.lifecycle_gates = Arc::default();
     runtime.start_persisted_sandboxes().await.unwrap();
 
     let requests = driver.start_resume_requests();

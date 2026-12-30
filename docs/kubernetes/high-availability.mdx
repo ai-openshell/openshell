@@ -174,6 +174,18 @@ You do not need session affinity at the ingress or client-facing Service.
 
 ## Failure and Rollout Behavior
 
+Gateways coordinate each sandbox lifecycle operation through a database lease
+with a 30-second TTL, renewed every 10 seconds while the operation runs. Idle
+sandboxes hold no lifecycle lease. A graceful shutdown releases leases so a
+peer can continue the persisted operation; a crashed replica's leases expire.
+Recovery retains the operation's identity and intent. An unresolved driver call
+can remain pending until its outcome can be established safely.
+
+Repeated lifecycle commands observe the active operation. Conflicting commands
+report the sandbox state, such as “sandbox is stopping.” This protection
+requires every replica to support lifecycle leases; it does not apply during a
+rolling upgrade that includes older gateway versions.
+
 When a non-owner gateway pod stops, Kubernetes removes it from ready Service
 endpoints and new requests go to another replica. Existing relays can finish on
 the departing pod within its drain deadline.

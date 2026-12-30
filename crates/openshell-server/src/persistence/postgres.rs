@@ -1127,6 +1127,33 @@ WHERE object_type = $1 AND id = $2 AND resource_version = $3
         Ok(results)
     }
 
+    pub(super) async fn compare_exchange_payload(
+        &self,
+        object_type: &str,
+        id: &str,
+        expected_version: u64,
+        expected_payload: &[u8],
+        replacement: Option<&[u8]>,
+    ) -> PersistenceResult<u64> {
+        let version = i64::try_from(expected_version).unwrap_or(i64::MAX);
+        let row = if let Some(payload) = replacement {
+            sqlx::query(r"UPDATE objects SET payload = $5, updated_at_ms = $6, resource_version = resource_version + 1
+WHERE object_type = $1 AND id = $2 AND resource_version = $3 AND payload = $4
+RETURNING resource_version")
+                .bind(object_type).bind(id).bind(version).bind(expected_payload)
+                .bind(payload).bind(current_time_ms())
+                .fetch_optional(&self.pool).await
+        } else {
+            sqlx::query(r"DELETE FROM objects
+WHERE object_type = $1 AND id = $2 AND resource_version = $3 AND payload = $4
+RETURNING resource_version")
+                .bind(object_type).bind(id).bind(version).bind(expected_payload)
+                .fetch_optional(&self.pool).await
+        }.map_err(|error| map_db_error(&error))?
+            .ok_or(PersistenceError::Conflict { current_resource_version: None })?;
+        Ok(u64::try_from(row.get::<i64, _>("resource_version")).unwrap_or_default())
+    }
+
     pub async fn delete_if(
         &self,
         object_type: &str,

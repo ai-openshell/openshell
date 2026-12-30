@@ -1477,32 +1477,41 @@ pub(crate) async fn run_server(
 
     // Serve the gateway before reconciling persisted sandboxes so restored
     // supervisors can fetch policy and register their sessions.
-    if let Err(err) = state
-        .compute
-        .start_persisted_sandboxes_with_authentication(
-            |sandbox| {
-                let state = state.clone();
-                let sandbox = sandbox.clone();
-                async move {
-                    if state.sandbox_session_jwt_authority.is_none() {
-                        return Ok(Vec::new());
-                    }
-                    let authentication = grpc::mint_persisted_authentication(&state, &sandbox)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    serde_json::to_vec(&authentication)
-                        .map_err(|error| format!("encode launch authentication: {error}"))
+    let recovery = state.compute.start_persisted_sandboxes_with_authentication(
+        |sandbox| {
+            let state = state.clone();
+            let sandbox = sandbox.clone();
+            async move {
+                if state.sandbox_session_jwt_authority.is_none() {
+                    return Ok(Vec::new());
                 }
-            },
-            |_| async { Ok(()) },
-            |_| {},
-        )
-        .await
-    {
-        warn!(error = %err, "Failed to start persisted sandboxes during startup");
-    }
+                let authentication = grpc::mint_persisted_authentication(&state, &sandbox)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                serde_json::to_vec(&authentication)
+                    .map_err(|error| format!("encode launch authentication: {error}"))
+            }
+        },
+        |_| async { Ok(()) },
+        |_| {},
+    );
+    // Startup recovery can own slow driver work too. Keep polling SIGTERM
+    // while restoring so a terminating Pod can relinquish those claims.
+    let shutdown_during_startup = tokio::select! {
+        result = recovery => {
+            if let Err(error) = result {
+                warn!(%error, "Failed to start persisted sandboxes during startup");
+            }
+            false
+        }
+        () = shutdown.as_mut() => true,
+    };
 
-    startup_tx.send_replace(true);
+    if shutdown_during_startup {
+        begin_gateway_shutdown(&state, &shutdown_tx).await;
+    } else {
+        startup_tx.send_replace(true);
+    }
     // Bring children up to their roots now, for changes made while the
     // gateway was down, and then every 30 seconds, for copies a failed or
     // cancelled request or another replica left undone.
@@ -1554,11 +1563,10 @@ pub(crate) async fn run_server(
     provider_profile_sources::spawn_refresh(state.clone());
     provider_refresh::spawn_refresh_worker(state.clone(), Duration::from_mins(1));
 
-    shutdown.await;
-    info!("Shutdown signal received; stopping gateway");
-    state.gateway_shutting_down.store(true, Ordering::Release);
-    state.supervisor_sessions.close_admission();
-    let _ = shutdown_tx.send(true);
+    if !shutdown_during_startup {
+        shutdown.await;
+        begin_gateway_shutdown(&state, &shutdown_tx).await;
+    }
 
     if let Err(err) = listener_task.await {
         warn!(error = %err, "Gateway listener task failed during shutdown");
@@ -1605,6 +1613,16 @@ pub(crate) async fn run_server(
     session_cleanup.map_err(Error::execution)?;
 
     Ok(())
+}
+
+async fn begin_gateway_shutdown(state: &Arc<ServerState>, shutdown: &watch::Sender<bool>) {
+    info!("Shutdown signal received; stopping gateway");
+    state.gateway_shutting_down.store(true, Ordering::Release);
+    state.supervisor_sessions.close_admission();
+    let _ = shutdown.send(true);
+    // Remote compute survives a gateway Pod. Release lifecycle claims before
+    // connection draining. Local drivers retain their stop-on-shutdown sweep.
+    state.compute.prepare_lifecycle_shutdown().await;
 }
 
 /// Serve the metrics endpoint through a dedicated TLS listener.

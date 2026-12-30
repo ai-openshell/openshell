@@ -320,6 +320,15 @@ and monitor readiness externally: the shell-free image's native probe supports
 only Unix sockets. The dedicated readiness socket closes when the
 supervisor session becomes unready, so a stale socket file is not sufficient.
 
+Repeated lifecycle commands observe the sandbox's existing operation. If a
+conflicting command reports that the sandbox is starting, stopping, suspending,
+or deleting, wait for that transition. Gateway replicas coordinate lifecycle
+work through renewable database leases: graceful shutdown releases them and
+unexpected loss expires them after 30 seconds without renewal. All replicas
+must support leases; mixed-version rolling upgrades do not provide this
+protection. An old Kubernetes bootstrap alone is not evidence of failure; check
+its recorded launch failure and gateway provisioning status before intervening.
+
 A `ConfigurationInvalid` readiness condition means startup admission rejected
 the image/effective policy or provider configuration. The supervisor remains
 alive while the workload stays unstarted. Inspect `openshell sandbox get` and

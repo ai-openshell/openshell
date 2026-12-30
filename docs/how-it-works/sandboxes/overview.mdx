@@ -1075,6 +1075,13 @@ commands, transfer files, forward ports, or reach exposed services. Policies,
 provider attachments, settings, service definitions, and persistent workspace
 data remain associated with the sandbox.
 
+Repeating an active start, stop, suspend, or resume observes the existing
+operation. The CLI reports the current transition and waits for its result.
+Repeating a delete acknowledges that deletion is already in progress.
+A conflicting request reports the sandbox state, such as “sandbox is stopping,”
+so wait for that transition before requesting another operation. This behavior
+is the same regardless of which gateway replica receives the request.
+
 Stop and start are idempotent. You can also start a retained `Completed` or
 `Error/MainProcessFailed` sandbox to launch a fresh instance of its canonical
 command. Starting a fresh instance invalidates SSH sessions issued for the

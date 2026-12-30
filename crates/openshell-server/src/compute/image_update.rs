@@ -48,8 +48,8 @@ impl ComputeRuntime {
         update: &openshell_core::proto::UpdateSandboxRequest,
     ) -> Result<Sandbox, Status> {
         let expected_resource_version = update.expected_resource_version;
-        let lifecycle_guard = self.lifecycle_gates.lock_for(sandbox_id).await;
-        let mut sandbox_guard = self.lock_sandbox_for_lifecycle(&lifecycle_guard).await;
+        let lifecycle_guard = self.lifecycle_guard(sandbox_id).await?;
+        let mut sandbox_guard = self.lock_sandbox_for_lifecycle(&lifecycle_guard).await?;
         let current = self
             .store
             .get_message::<Sandbox>(sandbox_id)
@@ -207,7 +207,7 @@ impl ComputeRuntime {
             )
             .await
             .map_err(|_| Status::deadline_exceeded("sandbox update preflight timed out"))??;
-            sandbox_guard = self.lock_sandbox_for_lifecycle(&lifecycle_guard).await;
+            sandbox_guard = self.lock_sandbox_for_lifecycle(&lifecycle_guard).await?;
             // The private intent, selected configuration, and OLD-understood pending
             // operation flag commit in one version-fenced transaction.
             self.store
@@ -430,7 +430,7 @@ impl ComputeRuntime {
         id: &str,
         now: tokio::time::Instant,
     ) -> Result<(), Status> {
-        let Some(_gate) = self.lifecycle_gates.try_lock_for(id) else {
+        let Some(_gate) = self.try_lifecycle_guard(id).await? else {
             return Ok(());
         };
         let deadline = tokio::time::Instant::now() + UPDATE_ATTEMPT_TIMEOUT;
@@ -974,6 +974,7 @@ mod tests {
             .get_sandbox_image_state(original.object_id())
             .await
             .unwrap();
+        crate::compute::tests::wait_lifecycle_released(&runtime, original.object_id()).await;
         runtime
             .recover_one_sandbox_update(original.object_id())
             .await
@@ -998,6 +999,7 @@ mod tests {
         let mut restarted = runtime.clone();
         restarted.update_recovery_backoff = Arc::default();
         driver.set_image_update_error(None);
+        crate::compute::tests::wait_lifecycle_released(&runtime, original.object_id()).await;
         restarted
             .recover_one_sandbox_update(original.object_id())
             .await
@@ -1022,6 +1024,7 @@ mod tests {
             .unwrap_err();
         // The original runtime still remembers the previous operation's delay,
         // but the new operation must be eligible immediately.
+        crate::compute::tests::wait_lifecycle_released(&runtime, original.object_id()).await;
         runtime
             .recover_one_sandbox_update(original.object_id())
             .await
@@ -1033,6 +1036,7 @@ mod tests {
         );
 
         driver.set_image_update_error(None);
+        crate::compute::tests::wait_lifecycle_released(&runtime, original.object_id()).await;
         restarted
             .recover_one_sandbox_update(original.object_id())
             .await

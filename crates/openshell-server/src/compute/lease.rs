@@ -8,8 +8,9 @@
 //! serving gRPC requests regardless of lease ownership.
 //!
 //! The lease payload is a small JSON blob — no protobuf definition needed.
-//! CAS via `put_if` / `delete_if` provides cross-replica safety; the lease
-//! is an optimization to reduce contention, not a correctness mechanism.
+//! CAS compares both the version and a unique acquisition payload so a stale
+//! owner cannot renew or release a recreated lease. The global reconciler lease
+//! reduces contention; separately keyed leases coordinate sandbox lifecycle work.
 
 use crate::persistence::{AtomicWrite, PersistenceError, Store, WriteCondition};
 use openshell_core::time::now_ms;
@@ -52,6 +53,8 @@ pub enum LeaseError {
 struct LeasePayload {
     holder: String,
     acquired_at_ms: i64,
+    #[serde(default)]
+    claim_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -61,12 +64,13 @@ pub struct LeaseRecord {
     pub acquired_at_ms: i64,
     pub resource_version: u64,
     pub updated_at_ms: i64,
+    payload: Vec<u8>,
 }
 
 #[derive(Debug)]
 pub struct LeaseGuard {
     resource_version: u64,
-    acquired_at_ms: i64,
+    payload: Vec<u8>,
 }
 
 impl LeaseGuard {
@@ -79,6 +83,9 @@ pub struct ReconcilerLease {
     store: Arc<Store>,
     replica_id: String,
     ttl: Duration,
+    object_type: &'static str,
+    object_id: String,
+    object_name: String,
 }
 
 impl ReconcilerLease {
@@ -87,11 +94,32 @@ impl ReconcilerLease {
             store,
             replica_id,
             ttl,
+            object_type: LEASE_OBJECT_TYPE,
+            object_id: LEASE_SINGLETON_ID.to_string(),
+            object_name: LEASE_SINGLETON_NAME.to_string(),
+        }
+    }
+
+    /// A separately keyed lease using the same CAS protocol as reconciliation.
+    pub(super) fn for_sandbox(store: Arc<Store>, holder: String, sandbox_id: &str) -> Self {
+        Self {
+            store,
+            replica_id: holder,
+            ttl: LEASE_TTL,
+            object_type: "sandbox_lifecycle_claim",
+            object_id: format!("sandbox-lifecycle:{sandbox_id}"),
+            object_name: format!("sandbox-lifecycle:{sandbox_id}"),
         }
     }
 
     pub fn replica_id(&self) -> &str {
         &self.replica_id
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
     }
 
     /// Attempt to create the lease record. Succeeds only if no lease exists.
@@ -100,6 +128,7 @@ impl ReconcilerLease {
         let payload = LeasePayload {
             holder: self.replica_id.clone(),
             acquired_at_ms,
+            claim_id: uuid::Uuid::new_v4().to_string(),
         };
         let payload_bytes =
             serde_json::to_vec(&payload).map_err(|e| PersistenceError::Encode(e.to_string()))?;
@@ -107,9 +136,9 @@ impl ReconcilerLease {
         match self
             .store
             .put_if(
-                LEASE_OBJECT_TYPE,
-                LEASE_SINGLETON_ID,
-                LEASE_SINGLETON_NAME,
+                self.object_type,
+                &self.object_id,
+                &self.object_name,
                 "",
                 &payload_bytes,
                 None,
@@ -119,7 +148,7 @@ impl ReconcilerLease {
         {
             Ok(result) => Ok(LeaseGuard {
                 resource_version: result.resource_version,
-                acquired_at_ms,
+                payload: payload_bytes,
             }),
             Err(PersistenceError::UniqueViolation { .. }) => Err(LeaseError::AlreadyHeld),
             Err(e) => Err(LeaseError::Store(e)),
@@ -140,26 +169,25 @@ impl ReconcilerLease {
         let payload = LeasePayload {
             holder: self.replica_id.clone(),
             acquired_at_ms,
+            claim_id: uuid::Uuid::new_v4().to_string(),
         };
         let payload_bytes =
             serde_json::to_vec(&payload).map_err(|e| PersistenceError::Encode(e.to_string()))?;
 
         match self
             .store
-            .put_if(
-                LEASE_OBJECT_TYPE,
-                LEASE_SINGLETON_ID,
-                LEASE_SINGLETON_NAME,
-                "",
-                &payload_bytes,
-                None,
-                WriteCondition::MatchResourceVersion(record.resource_version),
+            .compare_exchange_payload(
+                self.object_type,
+                &self.object_id,
+                record.resource_version,
+                &record.payload,
+                Some(&payload_bytes),
             )
             .await
         {
-            Ok(result) => Ok(LeaseGuard {
-                resource_version: result.resource_version,
-                acquired_at_ms,
+            Ok(resource_version) => Ok(LeaseGuard {
+                resource_version,
+                payload: payload_bytes,
             }),
             Err(PersistenceError::Conflict { .. }) => Err(LeaseError::Conflict),
             Err(e) => Err(LeaseError::Store(e)),
@@ -179,32 +207,23 @@ impl ReconcilerLease {
     /// Renew the lease by CAS-writing the same payload to bump
     /// `updated_at_ms` and `resource_version`.
     pub async fn renew(&self, guard: &mut LeaseGuard) -> Result<(), LeaseError> {
-        let payload = LeasePayload {
-            holder: self.replica_id.clone(),
-            acquired_at_ms: guard.acquired_at_ms,
-        };
-        let payload_bytes =
-            serde_json::to_vec(&payload).map_err(|e| PersistenceError::Encode(e.to_string()))?;
-
         match self
             .store
-            .put_if(
-                LEASE_OBJECT_TYPE,
-                LEASE_SINGLETON_ID,
-                LEASE_SINGLETON_NAME,
-                "",
-                &payload_bytes,
-                None,
-                WriteCondition::MatchResourceVersion(guard.resource_version),
+            .compare_exchange_payload(
+                self.object_type,
+                &self.object_id,
+                guard.resource_version,
+                &guard.payload,
+                Some(&guard.payload),
             )
             .await
         {
-            Ok(result) => {
-                guard.resource_version = result.resource_version;
+            Ok(resource_version) => {
+                guard.resource_version = resource_version;
                 Ok(())
             }
             Err(PersistenceError::Conflict { .. }) => Err(LeaseError::Conflict),
-            Err(e) => Err(LeaseError::Store(e)),
+            Err(error) => Err(LeaseError::Store(error)),
         }
     }
 
@@ -213,10 +232,12 @@ impl ReconcilerLease {
     pub async fn release(&self, guard: LeaseGuard) -> Result<(), LeaseError> {
         match self
             .store
-            .delete_if(
-                LEASE_OBJECT_TYPE,
-                LEASE_SINGLETON_ID,
+            .compare_exchange_payload(
+                self.object_type,
+                &self.object_id,
                 guard.resource_version,
+                &guard.payload,
+                None,
             )
             .await
         {
@@ -230,7 +251,7 @@ impl ReconcilerLease {
     pub async fn read(&self) -> Result<Option<LeaseRecord>, LeaseError> {
         let record = self
             .store
-            .get(LEASE_OBJECT_TYPE, LEASE_SINGLETON_ID)
+            .get(self.object_type, &self.object_id)
             .await
             .map_err(LeaseError::Store)?;
         let Some(record) = record else {
@@ -245,6 +266,7 @@ impl ReconcilerLease {
             acquired_at_ms: payload.acquired_at_ms,
             resource_version: record.resource_version,
             updated_at_ms: record.updated_at_ms,
+            payload: record.payload,
         }))
     }
 }

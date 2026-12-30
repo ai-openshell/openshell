@@ -20,6 +20,38 @@ use super::{
 };
 use crate::persistence::PersistenceError;
 
+/// Internal dispatch intent is part of the opaque operation ID. This lets a
+/// successor resume an idempotent START without redispatching an unresolved
+/// CREATE (which can own an uploaded archive) or a compensating STOP.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DriverOperationKind {
+    Create,
+    Start,
+    Stop,
+    Restart,
+}
+
+impl DriverOperationKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+pub(super) fn kind(sandbox: &Sandbox) -> Option<DriverOperationKind> {
+    match operation_id(sandbox)?.split_once(':')?.0 {
+        "create" => Some(DriverOperationKind::Create),
+        "start" => Some(DriverOperationKind::Start),
+        "stop" => Some(DriverOperationKind::Stop),
+        "restart" => Some(DriverOperationKind::Restart),
+        _ => None,
+    }
+}
+
 /// An attempt may contain several recovery operations on the same generation.
 /// Keep the last operation ID after settlement so a delayed callback cannot
 /// adopt a newer operation merely because it has already finished.
@@ -63,14 +95,14 @@ fn same_launch(current: &Sandbox, starting: &Sandbox) -> bool {
 
 /// Called only inside a CAS that has checked the prior operation is settled.
 /// Legacy rows without an attempt retain their existing lifecycle contract.
-pub(super) fn claim_record(sandbox: &mut Sandbox) {
+pub(super) fn claim_record(sandbox: &mut Sandbox, kind: DriverOperationKind) {
     if let Some(record) = sandbox
         .status
         .as_mut()
         .and_then(|status| status.provisioning.as_mut())
     {
         record.driver_operation_pending = true;
-        record.driver_operation_id = uuid::Uuid::new_v4().to_string();
+        record.driver_operation_id = format!("{}:{}", kind.prefix(), uuid::Uuid::new_v4());
     }
 }
 
@@ -130,8 +162,18 @@ impl ComputeRuntime {
         starting: &Sandbox,
         operation: impl Future<Output = Result<T, Status>> + Send + 'static,
     ) -> Result<(T, Box<Sandbox>), ProvisioningOperationError> {
+        self.await_provisioning_operation_kind(starting, DriverOperationKind::Start, operation)
+            .await
+    }
+
+    pub(super) async fn await_provisioning_operation_kind<T: Send + 'static>(
+        &self,
+        starting: &Sandbox,
+        kind: DriverOperationKind,
+        operation: impl Future<Output = Result<T, Status>> + Send + 'static,
+    ) -> Result<(T, Box<Sandbox>), ProvisioningOperationError> {
         let claimed = self
-            .claim_provisioning_operation(starting)
+            .claim_provisioning_operation(starting, kind)
             .await
             .map_err(ProvisioningOperationError::Monitor)?;
         self.await_claimed_provisioning_operation(&claimed, operation)
@@ -148,10 +190,22 @@ impl ComputeRuntime {
         let tracked = sandbox_provisioning_attempt_id(starting).is_some();
         let runtime = self.clone();
         let owned_attempt = starting.clone();
+        let ownership = self.driver.claim_for(starting.object_id());
         // Dropping a JoinHandle detaches its task. Do not abort it on a monitor
         // error or deadline: the remote side may still commit the request.
         let worker = async move {
-            let result = operation.await;
+            // Keep one lease for the entire submitted operation, including
+            // multi-call restart/compensation and durable response settlement.
+            let result = if let Some(claim) = ownership.as_ref() {
+                claim.run(operation).await
+            } else {
+                operation.await
+            };
+            if let Err(status) = &result
+                && super::lifecycle_claim::is_ownership_lost(status)
+            {
+                return Err(ProvisioningOperationError::Unsettled(status.clone()));
+            }
             let settled = if tracked {
                 let settled = runtime
                     .settle_provisioning_operation(&owned_attempt)
@@ -211,7 +265,11 @@ impl ComputeRuntime {
         }
     }
 
-    async fn claim_provisioning_operation(&self, starting: &Sandbox) -> Result<Sandbox, Status> {
+    async fn claim_provisioning_operation(
+        &self,
+        starting: &Sandbox,
+        kind: DriverOperationKind,
+    ) -> Result<Sandbox, Status> {
         let Some(attempt_id) = sandbox_provisioning_attempt_id(starting) else {
             // Legacy rows without an attempt do not gain a synthetic deadline.
             return Ok(starting.clone());
@@ -253,7 +311,7 @@ impl ComputeRuntime {
                 .update_message_cas::<Sandbox, _>(
                     starting.object_id(),
                     sandbox_resource_version(&current),
-                    claim_record,
+                    |sandbox| claim_record(sandbox, kind),
                 )
                 .await
             {

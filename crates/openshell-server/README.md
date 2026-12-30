@@ -848,3 +848,22 @@ sum(rate(openshell_log_forward_records_total{outcome!="sent"}[5m]))
 ### Deprecated gateway history
 
 Only `PushSandboxLogs` ingestion creates compatibility buffers. `openshell_gateway_legacy_log_sandboxes` counts retained sandbox histories and `openshell_gateway_legacy_log_buffer_bytes` reports their encoded record bytes, excluding container and broadcast overhead. `openshell_gateway_legacy_log_records_total{kind}` counts retained log/event appends, and `openshell_gateway_legacy_log_reads_total{operation}` counts history/watch reads. `openshell_gateway_legacy_log_push_streams_total` counts opened ingestion streams. `openshell_gateway_legacy_log_dropped_total{reason}` counts oversize records and batch truncation; `openshell_gateway_legacy_log_evictions_total{reason}` counts whole histories evicted for `capacity` or retired on `upgrade`. These counters have no sandbox labels. Gateway buffers are memory-only; supervisor logging metrics describe the separate supervisor-owned path.
+
+## Sandbox lifecycle ownership
+
+Each sandbox lifecycle operation holds a renewable CAS lease in the shared
+objects table, alongside its process-local gate. Claims use a 30-second TTL
+and renew every 10 seconds without holding a database connection across driver
+I/O. Requests, startup recovery, automatic restarts, configuration updates, and
+cleanup acquire the same keyed claim. Duplicate requests observe the active
+transition; conflicting requests report its sandbox state.
+
+Gateway shutdown closes admission, interrupts local driver calls, and releases
+remote-compute claims before draining connections. Recovery periodically retries
+abandoned transitions, retaining start identity and intent. A crash leaves its
+claim until TTL expiry. Local compute drivers retain their stop-on-shutdown
+behavior. Lease loss never counts as a known driver response: unresolved creates
+retain their pending-operation interlock, including uploaded archive ownership.
+An already-submitted remote call may still complete after ownership changes;
+leases coordinate dispatch but do not provide driver-side fencing. All gateway
+replicas must support claims before this coordination is effective.

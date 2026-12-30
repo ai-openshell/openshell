@@ -523,20 +523,15 @@ mod lifecycle_reconciliation {
                 driver.reconcile_sandbox_runtime_resources().await;
                 assert_eq!(mutations(&requests), vec![], "{version} {operation}");
 
-                // The same claim gone stale makes the same reads and then
-                // writes, so the fresh claim reached the Preparing arm rather
-                // than stopping on an unmodeled request.
+                // An older timestamp does not prove that another gateway
+                // stopped working. It must make the same reads and no writes.
                 let (driver, stale_requests) = other_replica_driver(
                     version,
                     vec![claimed_snapshot(version, operation, stale_claim_started_at_ms())],
                 );
                 driver.reconcile_sandbox_runtime_resources().await;
-                let mut stale_requests = stale_requests.lock().unwrap().clone();
-                let stale_write = stale_requests.pop();
-                assert!(
-                    stale_write.is_some_and(|(method, _)| method != http::Method::GET),
-                    "{version} {operation}"
-                );
+                assert!(mutations(&stale_requests).is_empty(), "{version} {operation}");
+                let stale_requests = stale_requests.lock().unwrap().clone();
                 assert_eq!(
                     *requests.lock().unwrap(),
                     stale_requests,
@@ -569,29 +564,19 @@ mod lifecycle_reconciliation {
         }
     }
 
-    // The same claim, abandoned past the grace period, is reaped: a stale
-    // restart is suspended and a stale create is deleted.
+    // An explicitly recorded create failure can be reclaimed after its display
+    // hold. Restart faults are still handled by namespace-fence enforcement.
     #[tokio::test]
-    async fn reconciliation_reaps_a_stale_bootstrap() {
+    async fn reconciliation_reaps_a_recorded_create_failure() {
         let started_at_ms = stale_claim_started_at_ms();
         for version in [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1] {
-            let sandbox =
-                format!("/apis/agents.x-k8s.io/{version}/namespaces/openshell/sandboxes/sandbox-cr");
-            for (operation, method) in [
-                ("create", http::Method::DELETE),
-                ("restart", http::Method::PATCH),
-            ] {
-                let (driver, requests) = other_replica_driver(
-                    version,
-                    vec![claimed_snapshot(version, operation, started_at_ms)],
-                );
-                driver.reconcile_sandbox_runtime_resources().await;
-                assert_eq!(
-                    mutations(&requests),
-                    vec![(method, sandbox.clone())],
-                    "{version} {operation}"
-                );
-            }
+            let sandbox = format!("/apis/agents.x-k8s.io/{version}/namespaces/openshell/sandboxes/sandbox-cr");
+            let mut failed = claimed_snapshot(version, "create", started_at_ms);
+            failed["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_LAUNCH_FAILURE] = serde_json::json!("launch failed");
+            failed["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_LAUNCH_FAILED_AT] = serde_json::json!(started_at_ms.to_string());
+            let (driver, requests) = other_replica_driver(version, vec![failed]);
+            driver.reconcile_sandbox_runtime_resources().await;
+            assert_eq!(mutations(&requests), vec![(http::Method::DELETE, sandbox)], "{version}");
         }
     }
 
