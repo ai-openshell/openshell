@@ -8594,18 +8594,18 @@ async fn populate_sandbox_snapshot(
         {
             mark_sandbox_not_ready(sandbox, "WorkspaceInitFailed", &message);
         }
-        // Never retry a missing, mismatched or unknown generation by name.
-        if workload_pod_name(obj, name, sandbox) == name && recorded_workload_uid(obj).is_some() {
-            workload_read = Some((workload_generation, workload_pod));
-        }
         // A terminal verdict on the workload Pod wins over the transient
         // downgrade above, so a real eviction is reported even when the
         // downgrade fired first.
         enrich_pod_failed_condition_with_pod_status(
-            &mut sandbox,
+            sandbox,
             controller_ready.as_ref(),
             workload_pod.as_ref(),
         );
+        // Never retry a missing, mismatched or unknown generation by name.
+        if workload_pod_name(obj, name, sandbox) == name && recorded_workload_uid(obj).is_some() {
+            workload_read = Some((workload_generation, workload_pod));
+        }
     }
     if should_check_pod_scheduling(obj, sandbox) {
         let (availability, workload) = match workload_read {
@@ -14758,7 +14758,7 @@ mod tests {
             &driver.client,
             None,
             "openshell",
-            eviction_snapshot_cr(),
+            &eviction_snapshot_cr(),
         )
         .await
         .expect("snapshot");
@@ -14800,7 +14800,7 @@ mod tests {
             &driver.client,
             None,
             "openshell",
-            eviction_snapshot_cr(),
+            &eviction_snapshot_cr(),
         )
         .await
         .expect("snapshot");
@@ -14827,7 +14827,7 @@ mod tests {
             &driver.client,
             None,
             "openshell",
-            eviction_snapshot_cr(),
+            &eviction_snapshot_cr(),
         )
         .await
         .expect("snapshot");
@@ -14858,7 +14858,7 @@ mod tests {
             &driver.client,
             None,
             "openshell",
-            eviction_snapshot_cr_with_conditions(conditions),
+            &eviction_snapshot_cr_with_conditions(conditions),
         )
         .await
         .expect("snapshot");
@@ -14884,7 +14884,7 @@ mod tests {
             &driver.client,
             None,
             "openshell",
-            eviction_snapshot_cr_with_conditions(serde_json::json!([])),
+            &eviction_snapshot_cr_with_conditions(serde_json::json!([])),
         )
         .await
         .expect("snapshot");
@@ -14911,7 +14911,7 @@ mod tests {
             &driver.client,
             None,
             "openshell",
-            launch_failed_eviction_snapshot_cr(),
+            &launch_failed_eviction_snapshot_cr(),
         )
         .await
         .expect("snapshot");
@@ -14948,7 +14948,7 @@ mod tests {
             &driver.client,
             None,
             "openshell",
-            stop_in_progress_eviction_snapshot_cr(),
+            &stop_in_progress_eviction_snapshot_cr(),
         )
         .await
         .expect("snapshot");
