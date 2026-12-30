@@ -861,6 +861,17 @@ transition; conflicting requests report its sandbox state.
 Deletion during provisioning waits for the active CREATE lease before taking
 ownership; it does not require readiness. Admission remains bounded, and an
 unresolved driver operation still blocks destructive cleanup after lease loss.
+An interrupted CREATE clears its exact pending operation only when local
+dispatch evidence proves it was never submitted, including cancellation during
+the remote adapter's admission handshake. Its unused staged archive is then
+reclaimed. A CREATE with an unknown submission outcome retains the interlock
+and archive protection.
+
+Automatic restarts record replacement START intent before dispatch so peers
+replay that stage with the same operation and runtime generation, including
+after readiness, without stopping the replacement. Recovery bounds each
+transition attempt to 10 seconds and retains timed-out transitions for retry.
+Local startup waits for contended claims and rechecks persisted running intent.
 
 Gateway shutdown closes admission, interrupts local driver calls, and releases
 remote-compute claims before draining connections. Recovery periodically retries

@@ -77,6 +77,7 @@ struct StagingEntry {
 pub struct StagedRootfsTar {
     path: PathBuf,
     dir: Option<PathBuf>,
+    dispatch: Option<std::sync::Arc<super::provisioning_operation::DispatchEvidence>>,
 }
 
 impl StagedRootfsTar {
@@ -86,6 +87,7 @@ impl StagedRootfsTar {
 
     /// Hand the directory to the driver, which removes it after staging.
     pub fn disarm(&mut self) {
+        self.dispatch = super::provisioning_operation::DispatchEvidence::current();
         self.dir = None;
     }
 
@@ -121,6 +123,14 @@ impl StagedRootfsTar {
 
 impl Drop for StagedRootfsTar {
     fn drop(&mut self) {
+        if self.dir.is_none()
+            && self
+                .dispatch
+                .as_ref()
+                .is_some_and(|dispatch| !dispatch.may_have_been_submitted())
+        {
+            self.dir = self.path.parent().map(Path::to_path_buf);
+        }
         let Some(dir) = self.dir.take() else {
             return;
         };
@@ -292,6 +302,7 @@ impl RootfsTarStagingRegistry {
         Ok(StagedRootfsTar {
             path: entry.file,
             dir: Some(entry.dir),
+            dispatch: None,
         })
     }
 

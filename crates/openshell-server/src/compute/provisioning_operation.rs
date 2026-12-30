@@ -8,6 +8,10 @@
 //! complete, retrying, or deleting the only record of an unresolved request.
 
 use std::future::Future;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use openshell_core::{ObjectId, proto::Sandbox};
@@ -20,6 +24,42 @@ use super::{
 };
 use crate::persistence::PersistenceError;
 
+/// Evidence local to one owned driver future. Polling an arbitrary driver is
+/// conservatively submission; the remote adapter refines this while awaiting
+/// its read-only admission handshake, before it can send CREATE.
+#[derive(Debug, Default)]
+pub(super) struct DispatchEvidence {
+    polled: AtomicBool,
+    remote_preflight: AtomicBool,
+    remote_submitted: AtomicBool,
+}
+
+tokio::task_local! {
+    static DISPATCH: Arc<DispatchEvidence>;
+}
+
+impl DispatchEvidence {
+    pub(super) fn current() -> Option<Arc<Self>> {
+        DISPATCH.try_with(Arc::clone).ok()
+    }
+
+    pub(super) fn may_have_been_submitted(&self) -> bool {
+        self.polled.load(Ordering::Acquire)
+            && (!self.remote_preflight.load(Ordering::Acquire)
+                || self.remote_submitted.load(Ordering::Acquire))
+    }
+
+    pub(super) fn remote_preflight() {
+        let _ =
+            DISPATCH.try_with(|evidence| evidence.remote_preflight.store(true, Ordering::Release));
+    }
+
+    pub(super) fn remote_submitted() {
+        let _ =
+            DISPATCH.try_with(|evidence| evidence.remote_submitted.store(true, Ordering::Release));
+    }
+}
+
 /// Internal dispatch intent is part of the opaque operation ID. This lets a
 /// successor resume an idempotent START without redispatching an unresolved
 /// CREATE (which can own an uploaded archive) or a compensating STOP.
@@ -29,6 +69,30 @@ pub(super) enum DriverOperationKind {
     Start,
     Stop,
     Restart,
+}
+
+const RESTART_START_OPERATION: &str = "internal.openshell.ai/restart-start-operation";
+
+pub(super) fn restart_start_pending(sandbox: &Sandbox) -> bool {
+    kind(sandbox) == Some(DriverOperationKind::Restart)
+        && provisioning_deadline::driver_operation_pending(sandbox)
+        && sandbox.metadata.as_ref().is_some_and(|metadata| {
+            metadata
+                .annotations
+                .get(RESTART_START_OPERATION)
+                .map(String::as_str)
+                == operation_id(sandbox)
+        })
+}
+
+pub(super) fn mark_restart_start(sandbox: &mut Sandbox) {
+    if let Some(id) = operation_id(sandbox).map(str::to_owned) {
+        sandbox
+            .metadata
+            .get_or_insert_default()
+            .annotations
+            .insert(RESTART_START_OPERATION.into(), id);
+    }
 }
 
 impl DriverOperationKind {
@@ -96,6 +160,9 @@ fn same_launch(current: &Sandbox, starting: &Sandbox) -> bool {
 /// Called only inside a CAS that has checked the prior operation is settled.
 /// Legacy rows without an attempt retain their existing lifecycle contract.
 pub(super) fn claim_record(sandbox: &mut Sandbox, kind: DriverOperationKind) {
+    if let Some(metadata) = sandbox.metadata.as_mut() {
+        metadata.annotations.remove(RESTART_START_OPERATION);
+    }
     if let Some(record) = sandbox
         .status
         .as_mut()
@@ -196,14 +263,33 @@ impl ComputeRuntime {
         let worker = async move {
             // Keep one lease for the entire submitted operation, including
             // multi-call restart/compensation and durable response settlement.
-            let result = if let Some(claim) = ownership.as_ref() {
-                claim.run(operation).await
-            } else {
-                operation.await
-            };
+            let evidence = Arc::new(DispatchEvidence::default());
+            let observed = evidence.clone();
+            let owner = ownership.as_ref();
+            let result = DISPATCH
+                .scope(evidence.clone(), async move {
+                    let operation = async move {
+                        observed.polled.store(true, Ordering::Release);
+                        operation.await
+                    };
+                    if let Some(claim) = owner {
+                        claim.run(operation).await
+                    } else {
+                        operation.await
+                    }
+                })
+                .await;
             if let Err(status) = &result
                 && super::lifecycle_claim::is_ownership_lost(status)
             {
+                if kind(&owned_attempt) == Some(DriverOperationKind::Create)
+                    && !evidence.may_have_been_submitted()
+                {
+                    runtime
+                        .settle_provisioning_operation(&owned_attempt)
+                        .await
+                        .map_err(ProvisioningOperationError::Monitor)?;
+                }
                 return Err(ProvisioningOperationError::Unsettled(status.clone()));
             }
             let settled = if tracked {

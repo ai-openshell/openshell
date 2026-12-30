@@ -173,6 +173,7 @@ struct FakeComputeDriverState {
     image_update_error: Option<tonic::Code>,
     image_validation_error: Option<tonic::Code>,
     image_update_pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
+    capabilities_pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
 }
 
 impl Default for FakeComputeDriver {
@@ -219,6 +220,7 @@ impl FakeComputeDriver {
                 image_update_error: None,
                 image_validation_error: None,
                 image_update_pause: None,
+                capabilities_pause: None,
             })),
         }
     }
@@ -340,6 +342,15 @@ impl FakeComputeDriver {
             task,
             stop: Some(stop),
         })
+    }
+
+    pub fn pause_capabilities(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        self.with_state(|state| {
+            state.capabilities_pause = Some((entered.clone(), release.clone()));
+        });
+        (entered, release)
     }
 
     pub fn pause_image_updates(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>) {
@@ -560,6 +571,11 @@ impl ComputeDriver for FakeComputeDriver {
         &self,
         request: Request<GetCapabilitiesRequest>,
     ) -> Result<Response<GetCapabilitiesResponse>, Status> {
+        let pause = self.with_state(|state| state.capabilities_pause.clone());
+        if let Some((entered, release)) = pause {
+            entered.notify_one();
+            release.acquire().await.unwrap().forget();
+        }
         self.record_traceparent(request.metadata());
         let response = self.with_state(|state| {
             state.calls.push(FakeComputeDriverCall::GetCapabilities);
