@@ -707,7 +707,8 @@ impl KubernetesComputeDriver {
             // An older gateway can have reserved a spare that it prepared
             // without the check. Once activated, such a claim can only be
             // completed.
-            if !checks_workload_egress(&pod)
+            if self.config.verify_network_policy
+                && !checks_workload_egress(&pod)
                 && self
                     .warm_supervision()?
                     .cancel_warm_claim(&record.workspace, &registration.route)

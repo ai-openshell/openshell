@@ -3400,39 +3400,99 @@ async fn dedicated_warm_claim_persists_credentials_without_projecting_or_replaci
 
 #[tokio::test]
 async fn dedicated_warm_claim_needs_the_egress_probe_policies() {
-    let paths = egress_probe_policies("openshell").map(|policy| {
-        let name = policy.metadata.name.unwrap();
-        format!("/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/{name}")
-    });
-    for changed in [false, true] {
+    for (probe, changed) in [(0, false), (0, true), (1, false), (1, true)] {
         let state = Arc::new(Mutex::new(State::default()));
         let mut driver = dedicated_fixture(state.clone());
         driver.config.sandbox_runtime.boundary_port = 5502;
         let request = request();
         let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
         let (api, object, record) = claim_object(&driver, &prepared.resource).await;
-        for path in &paths {
+        let policies = egress_probe_policies(
+            "openshell",
+            &record.names(),
+            &record.physical_id(),
+            OwnerReference::default(),
+        );
+        let name = policies[probe].metadata.name.as_deref().unwrap();
+        let path =
+            format!("/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/{name}");
+        if changed {
             let mut state = state.lock().unwrap();
-            if changed {
-                state.objects.get_mut(path).unwrap()["spec"]["policyTypes"] = json!([]);
-            } else {
-                state.objects.remove(path).unwrap();
-            }
+            state.objects.get_mut(&path).unwrap()["spec"]["policyTypes"] = json!([]);
+        } else {
+            state.lock().unwrap().objects.remove(&path).unwrap();
         }
         let sandbox = claiming_sandbox(&request, "logical-dedicated");
         let claimed = driver
             .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
             .await;
-        let state = state.lock().unwrap();
-        if changed {
-            assert!(matches!(
-                claimed,
-                Err(KubernetesDriverError::Precondition(_))
-            ));
-            assert!(state.activated.is_empty());
+        assert!(claimed.is_err());
+        assert!(state.lock().unwrap().activated.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn turning_the_egress_check_off_removes_it_from_spares() {
+    for dedicated in [true, false] {
+        let state = Arc::new(Mutex::new(State::default()));
+        let mut driver = if dedicated {
+            dedicated_fixture(state.clone())
         } else {
-            assert!(claimed.unwrap());
-            assert!(paths.iter().all(|path| state.objects.contains_key(path)));
+            fixture(state.clone())
+        };
+        let request = request();
+        let pool = pool_config();
+        let checked = driver
+            .warm_pool_fingerprint(&pool, &request.trust)
+            .await
+            .unwrap();
+        driver.config.verify_network_policy = false;
+        // Spares that would still check are replaced.
+        assert_ne!(
+            driver
+                .warm_pool_fingerprint(&pool, &request.trust)
+                .await
+                .unwrap(),
+            checked
+        );
+
+        let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+        assert!(
+            !prepared
+                .registration
+                .runtime_descriptor
+                .resource_claims
+                .contains_key(EGRESS_CHECK_CLAIM)
+        );
+        let (api, object, record) = claim_object(&driver, &prepared.resource).await;
+        let sandbox = claiming_sandbox(&request, "logical-one");
+        assert!(
+            driver
+                .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
+                .await
+                .unwrap()
+        );
+        let (_, mut claimed, _) = claim_object(&driver, &prepared.resource).await;
+        claimed.data["status"] = json!({"conditions": []});
+        let (_, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            driver.shared_supervisor.as_ref(),
+            "openshell",
+            claimed,
+        )
+        .await
+        .unwrap();
+        let conditions = snapshot.status.unwrap().conditions;
+        let verified = conditions
+            .iter()
+            .find(|c| c.r#type == "NetworkPolicyVerified")
+            .unwrap();
+        assert_eq!(verified.status, "False");
+        let state = state.lock().unwrap();
+        assert!(!state.objects.keys().any(|path| path.contains("probe")));
+        if dedicated {
+            let path = format!("{PODS}/{}", record.names().supervisor_pod);
+            assert!(!state.objects[&path].to_string().contains("probe"));
         }
     }
 }

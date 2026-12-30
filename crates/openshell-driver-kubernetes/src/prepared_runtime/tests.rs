@@ -56,6 +56,7 @@ fn spec(
         workload_pod_uid: bootstrap.pod_uid.clone(),
         workload_pod_uid_path: PathBuf::from("/.openshell/pod-identity/uid"),
         supervisor: KubernetesSupervisorClaim::SandboxInstance(route.clone()),
+        checks_egress: true,
         egress_policy_uid: "fence-uid".into(),
         egress_policy_resource_version: "123".into(),
         control_path: KubernetesControlPath::RuntimeInitiatedShared {

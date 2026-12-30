@@ -90,6 +90,26 @@ The check starts with an upgrade to a release that has it:
   you set `networkPolicy.enabled=false` and restrict ingress to them yourself,
   allow both ports over TCP and UDP.
 
+#### Turn off the check
+
+If you can't enable enforcement yet, set `verify_network_policy` to `false` in
+the Helm values:
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    verify_network_policy: false
+```
+
+<Warning>
+Without enforcement, an agent can bypass its supervisor and reach any network
+address. OpenShell network policies then don't protect you.
+</Warning>
+
+The setting applies the next time each sandbox starts. The gateway logs a
+warning at startup, and each sandbox that starts without the check reports the
+condition `NetworkPolicyVerified=False`.
+
 #### Amazon EKS
 
 The Amazon VPC CNI doesn't enforce `NetworkPolicy` until you

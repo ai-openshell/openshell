@@ -29,6 +29,7 @@ impl KubernetesComputeDriver {
                     "service": config.service_name,
                     "namespace": config.service_namespace,
                     "port": config.runtime_port,
+                    "checks_egress": self.config.verify_network_policy,
                 }
             })
         } else {

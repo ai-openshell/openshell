@@ -1795,6 +1795,10 @@ image_pull_secrets             = ["regcred"]
 # Startup windows in seconds; defaults are 300.
 # runtime_bootstrap_grace_seconds = 900
 # sandbox_attach_request_timeout_seconds = 900
+# Start an agent only after its supervisor sees the cluster enforce
+# NetworkPolicy. Defaults to true. If false, agents also start on clusters
+# without enforcement, where they can bypass OpenShell network policy.
+# verify_network_policy = false
 # Defaults to the gateway version; override to pin a specific build.
 # sandbox_runtime_image        = "quay.io/ai-openshell/sandbox:<version>"
 sandbox_runtime_image_pull_policy = "if_not_present"
@@ -1965,8 +1969,10 @@ The Kubernetes driver always creates the workload `NetworkPolicy` before
 releasing a sandbox Pod. Your cluster CNI must enforce ingress and egress
 `NetworkPolicy` in every sandbox namespace; the Kubernetes API does not verify
 enforcement. Supervisors
-[check it](/kubernetes/setup#networkpolicy-enforcement) before each start. Their
-runtime, app listener, and metrics ports can't be 5504 or 5505.
+[check it](/kubernetes/setup#networkpolicy-enforcement) before each start, unless
+`verify_network_policy` is `false`. Their runtime, app listener, and metrics
+ports can't be 5504 or 5505. Only dedicated supervisors with the check off can
+use these ports.
 
 #### Experimental warm capacity
 

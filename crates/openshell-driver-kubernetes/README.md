@@ -129,15 +129,16 @@ The driver passes the supervisor Pod's own IP as `--egress-probe-ip`. After
 boundary confirmation, and for a warm runtime after its claim, the supervisor
 opens ports 5504 and 5505 there, over TCP and UDP. The sandbox runtime, which
 shares the workload's Pod network, then tries both ports until the supervisor
-has an answer. Two namespace-wide policies set up the check. They select only
-supervisors with the label `openshell.ai/egress-probe`, so they change nothing
-for supervisors that an older gateway started:
+has an answer. Two policies set up the check:
 
-- `openshell-sandbox-egress-probe` admits both ports at the supervisors in one
-  rule. An answer from 5504 therefore shows that this policy does not block 5505
-  either.
-- `openshell-sandbox-egress-probe-workloads` lets workloads reach only 5504.
-  Their own egress policy is then all that can block 5505.
+- `openshell-sandbox-egress-probe` admits both ports at the namespace's
+  supervisors in one rule. An answer from 5504 therefore shows that this policy
+  does not block 5505 either. It selects only supervisors with the label
+  `openshell.ai/egress-probe`, so it changes nothing for supervisors that do not
+  run the check.
+- `os-egress-probe-<sandbox-id>` lets one sandbox's workload reach only 5504,
+  and only on its own supervisor. Its egress policy is then all that can block
+  5505. The Sandbox resource owns this policy.
 
 They are two policies because kube-router, the k3s default, applies every rule
 of a policy to each Pod it selects, whatever the direction. One policy that
@@ -168,7 +169,14 @@ such as a node firewall, blocks 5505 but not 5504. The driver validates both
 policies right before it releases the Pods, but it does not watch them. Whoever
 can edit them can also open workload egress after the check, which does not
 repeat.
-It covers the Pod's primary IP family and not workload ingress.
+
+With `verify_network_policy = false`, the driver creates neither policy and
+starts supervisors without the argument. It logs a warning when it starts, and
+the sandboxes carry the condition `NetworkPolicyVerified=False`. The setting
+applies from the next start of each sandbox, and changes the warm pool
+fingerprint, so spares are replaced.
+
+The check covers the Pod's primary IP family and not workload ingress.
 
 Shared supervisors run the same check with these differences:
 
@@ -179,7 +187,9 @@ Shared supervisors run the same check with these differences:
   the sandbox restarts under an older or newer gateway.
 - The driver asks for the check with the resource claim
   `openshell.workload_egress_check`. A generation from an older gateway has
-  neither the claim nor the policy, and its launch is not checked.
+  neither the claim nor the policy, and its launch is not checked. With
+  `verify_network_policy = false`, new generations have neither, and the driver
+  marks the Sandbox with the annotation `openshell.ai/egress-check-skipped`.
 - A host says in its hello that it runs the check. The gateway places launches,
   moves launches that are still in progress, and activates warm spares only on
   such hosts. A workload that already runs can move to any host.
