@@ -41,6 +41,12 @@ Feature requests must also propose a user-facing workflow and describe alternati
 
 The project includes optional [agent skills](#agent-skills) for using OpenShell and contributing to the repository. Use them when they help you, but summarize any useful result in your own words rather than pasting a diagnostic transcript.
 
+### Where to Open an Issue
+
+Report problems with the Docker, Podman, and VM compute drivers, and propose changes to them, in [ai-openshell/desktop](https://github.com/ai-openshell/desktop/issues), where their code lives. Use this repository for OpenShell core, including the Kubernetes driver, gateway, supervisor, and CLI.
+
+If you are not sure which component is responsible, open the issue here. Maintainers can transfer it.
+
 ### When to Open an Issue
 
 - A workflow behaves differently from what you need or reasonably expect.
@@ -96,6 +102,7 @@ Contributor and maintainer skills live in `.agents/skills/`. They are marked int
 | --------------- | ------------------------- | --------------------------------------------------------------------------------------------------- |
 | Contributing    | `create-spike`            | Investigate a problem, produce a structured GitHub issue                                            |
 | Contributing    | `create-rfc`              | Create RFC proposals from the repository template                                                   |
+| Contributing    | `add-e2e-test`            | Add and validate a testkit test, suite or environment                                                |
 | Contributing    | `build-from-issue`        | Plan and implement work from a GitHub issue (maintainer workflow)                                   |
 | Contributing    | `create-github-issue`     | Create well-structured GitHub issues                                                                |
 | Contributing    | `create-security-advisory` | Prepare structured vulnerability reports and authorized private GitHub advisory drafts             |
@@ -106,9 +113,9 @@ Contributor and maintainer skills live in `.agents/skills/`. They are marked int
 | Reviewing       | `fix-security-issue`      | Implement an approved security remediation plan                                                     |
 | Reviewing       | `watch-github-actions`    | Monitor CI pipeline status and logs                                                                 |
 | Reviewing       | `launch-openshell-gator`  | Launch and supervise OpenShell gator agents for issue and PR monitoring                             |
-| Reviewing       | `test-release-canary`     | Dispatch and iterate on the Release Canary workflow that smoke-tests published artifacts            |
 | Maintenance     | `release-openshell`       | Pick the latest qualified prerelease and tag its commit as stable                                   |
 | Triage          | `triage-issue`            | Assess and route community-filed issues                                                  |
+| Triage          | `triage-helper`           | Report an issue or PR submitter's profile and contribution history alongside `triage-issue`        |
 | Triage          | `label-issue`             | Classify accepted issues and PRs, correct labels, and migrate legacy associations                   |
 | Triage          | `review-triage-queue`     | Create a local, read-only queue report from GitHub intake                                           |
 | Triage          | `apply-triage-action`     | Apply, reject, or defer one explicitly selected triage recommendation                               |
@@ -117,7 +124,7 @@ Contributor and maintainer skills live in `.agents/skills/`. They are marked int
 | Platform        | `build-openshell-mxc-windows` | Maintain and validate native x64 and ARM64 MSVC builds and MXC runtime on the `windows` branch |
 | Documentation   | `update-docs-from-commits` | Scan recent commits and draft doc updates for user-facing changes                                  |
 | Maintenance     | `sync-agent-infra`        | Detect and fix drift across agent-first infrastructure files                                        |
-| Maintenance     | `release-captain`         | Run the weekly Monday pre-flight and Tuesday stable release checklist                               |
+| Maintenance     | `release-captain`         | Run the weekly release checklist, including desktop pin bumps and SDK publication                    |
 | Reference       | `sbom`                    | Generate SBOMs and resolve dependency licenses                                                      |
 
 ### Issue Workflow
@@ -132,10 +139,11 @@ Do not file suspected vulnerabilities as public issues. Follow [SECURITY.md](SEC
 
 Accepted work is work the project intends to pursue. Work submitted by a maintainer listed in the merged [MAINTAINERS.md](MAINTAINERS.md), or someone with repository `WRITE`, `MAINTAIN`, or `ADMIN` access, qualifies immediately. Other issues require a maintainer's acceptance, recorded with `state:accepted`.
 
-A PR represents accepted work when either:
+A PR represents accepted work when any of these holds:
 
 - Its author is a maintainer or has repository write access as described above.
 - It closes at least one issue in this repository that has `state:accepted`, and the PR author is that issue's submitter or a current assignee.
+- It carries `state:accepted`. Only accounts with triage access or above can apply labels, so the label records a deliberate decision. Removing the label revokes acceptance.
 
 Use GitHub closing references such as `Closes #123` or `Fixes #123`.
 
@@ -302,9 +310,9 @@ Run these commands in a `windows`-based checkout. To build the full set of
 Windows binaries, including `openshell-gateway.exe`, `openshell.exe`,
 `openshell-supervisor.exe`, and `openshell-windows-sandbox.exe`,
 use the `windows:build:x64` mise task instead of a
-single-crate `cargo build`. It downloads the pinned prebuilt Z3 release by default. A
-full build also compiles crates that use `bindgen` (e.g. the MXC driver on
-Windows), so it requires `libclang.dll`; if LLVM is not on the default search
+single-crate `cargo build`. It downloads the pinned prebuilt Z3 release by default. The
+task looks for `libclang.dll` (installed with the Visual Studio C++ Clang tools)
+and fails if it cannot find it; if LLVM is not on the default search
 path, set `LIBCLANG_PATH` to the directory containing `libclang.dll`:
 
 ```powershell
@@ -315,8 +323,8 @@ mise run --skip-tools windows:build:x64
 For ARM64, use `windows:build:arm64` with ARM64 MSVC components and host-native
 LLVM. Keep the matching `libz3.dll` staged by the build beside the executables.
 See [Windows validation](https://github.com/ai-openshell/openshell/blob/windows/TESTING.md#native-windows-validation)
-for native tests and MXC E2E requirements. Docker is not required for the native
-Windows build or MXC runtime.
+for the native Windows test requirements. Docker is not required for the native
+Windows build.
 
 To use a local x64 Z3 release instead of the prebuilt download, set
 `Z3_LIBRARY_PATH_OVERRIDE` and `Z3_SYS_Z3_HEADER` before running the task:
@@ -344,14 +352,22 @@ For native Windows, use the [Windows build and runtime instructions](WINDOWS.md)
 # One-time trust
 mise trust
 
-# Run a standalone gateway for local development
+# Start the gateway and leave it running
 mise run gateway
+
+# In another terminal
+mise run sandbox
 ```
+
+`mise run gateway` deploys your checkout to a local k3s cluster and forwards
+the gateway to `127.0.0.1:8090`. Ctrl-C stops forwarding. Rerun the task to
+deploy changes, or run `mise run helm:k3s:delete` to remove the cluster.
+See [local setup requirements](.agents/skills/helm-dev-environment/SKILL.md#prerequisites).
 
 The workspace build, check, lint, and test tasks (`build:rust:workspace`,
 `rust:check`, `rust:lint`, `test:rust`) and CI Branch Checks enable the
-`experimental` feature flag. Standalone launchers such as `mise run gateway`
-and direct Cargo builds leave it off unless you pass `--features experimental`;
+`experimental` feature flag. Direct Cargo builds leave it off unless you pass
+`--features experimental`;
 prerelease and stable builds leave it off as well.
 
 Workspace builds select the Cedar runtime member and unify its shared policy
@@ -436,10 +452,9 @@ These are the primary `mise` tasks for day-to-day development:
 
 | Task                 | Purpose                                                 |
 | -------------------- | ------------------------------------------------------- |
-| `mise run gateway`   | Run a standalone gateway for local development          |
+| `mise run gateway`   | Deploy a development gateway to a local k3s cluster     |
 | `mise run sandbox`   | Create or reconnect to the dev sandbox                  |
 | `mise run test`      | Default test suite                                      |
-| `mise run e2e`       | Default end-to-end test lane                            |
 | `mise run ci`        | Full local CI checks (lint, compile/type checks, tests) |
 | `mise run docs`      | Validate Fern docs locally                              |
 | `mise run helm:docs` | Regenerate the Helm chart README                        |
@@ -457,6 +472,7 @@ These are the primary `mise` tasks for day-to-day development:
 | `crates/openshell-policy-cedar-schema/` | Canonical Cedar schema and entity, action, and context names, linked only with the `experimental` feature |
 | `crates/openshell-policy-cedar-adapter/` | Cedar analysis adapted to policy messages for gateway and runtime composition |
 | `crates/openshell-policy-cedar-runtime/` | Cedar implementation of the shared runtime contracts, selected by supervisor composition |
+| `crates/openshell-policy-cedar-analysis/` | Symbolic analysis of Cedar policies with the cvc5 solver, linked only with the gateway `experimental` feature |
 | `crates/openshell-policy-runtime-interface/` | Shared policy decisions, request metadata, snapshots, and staged reload contracts; no engine implementations |
 | `crates/openshell-prover-cli/` | Standalone local policy boundary checker |
 | `proto/`        | Protocol buffer definitions and [public API conventions](proto/README.md) |
@@ -464,7 +480,7 @@ These are the primary `mise` tasks for day-to-day development:
 | `tests/testkit/` | Support library for SDK-driven end-to-end suites |
 | `tests/policy-conformance/` | Policy backend conformance through production networking paths |
 | `tests/suites/` | End-to-end suites, grouped by test family |
-| `tests/tmachine/` | QEMU test machines provisioned with Ansible, and the `Session` API that drives them |
+| `tests/tmachine/` | QEMU test machines built from Nix file-level layers and Layer 2 Ansible installers, and the `Session` API that drives them ([README](tests/tmachine/README.md)) |
 | `tests/runner/` | `openshell-test-runner`: builds a test family for tmachine guests, runs it in a tmachine environment and checks the results |
 | `deploy/`       | Dockerfiles, Helm chart, Kubernetes manifests |
 | `docs/`         | Published Fern docs source, navigation, and content assets |
@@ -513,7 +529,7 @@ See [docs/CONTRIBUTING.mdx](docs/CONTRIBUTING.mdx) for the current docs authorin
 
 ## Stale Issues and Pull Requests
 
-Issues receive `state:stale` after 28 days without activity; pull requests receive it after 14 days. Issues labeled `roadmap`, `lifecycle:frozen`, or `state:frozen` are exempt from stale handling. Both frozen labels are supported while the naming convention is being decided. Issues close after another 14 days without activity; pull requests are not automatically closed. Comment on an item to reset the inactivity timer and remove its stale label.
+Issues receive `state:stale` after 28 days without activity; pull requests receive it after 14 days. Issues and pull requests labeled `roadmap`, `lifecycle:frozen`, or `state:frozen` are exempt from stale marking and automatic closure. Both frozen labels are supported while the naming convention is being decided. Issues and pull requests close after another 14 days without activity. Comment on an item to reset the inactivity timer and remove its stale label.
 
 ## Pull Requests
 
@@ -536,7 +552,7 @@ Authors with `WRITE`, `MAINTAIN`, or `ADMIN` access may open a PR that only fixe
 
 ### Automatic Acceptance Labeling
 
-The existing [review-readiness workflow](.github/workflows/review-readiness.yml) checks [accepted work](#accepted-work) when a PR is opened and adds `state:accepted` if it qualifies. The label event's `intent.rationale` contains JSON with `schema: openshell-acceptance-v1` and a `basis`: `maintainer`, `repository_permission` (with `permission`), or `accepted_issue` (with issue number and author/assignee `relationship`). This includes drafts and PRs awaiting area/topic classification. Reviewer requests still wait until a PR is ready and has an area label.
+The existing [review-readiness workflow](.github/workflows/review-readiness.yml) checks [accepted work](#accepted-work) when a PR is opened and adds `state:accepted` if it qualifies. The label event's `intent.rationale` contains JSON with `schema: openshell-acceptance-v1` and a `basis`: `maintainer`, `repository_permission` (with `permission`), `accepted_issue` (with issue number and author/assignee `relationship`), or `recorded_label`. This includes drafts and PRs awaiting area/topic classification. Reviewer requests still wait until a PR is ready and has an area label.
 
 This is an additive check at creation, not continuous reconciliation: later edits, permission changes, and issue-label or assignment changes do not refresh or remove the PR label. The shared library is read-only; review-readiness applies the label. The label does not replace the issue-acceptance gate or merge approvals.
 
@@ -648,4 +664,4 @@ Only mark a checklist item as complete after you have run and verified it, not a
 
 ## CI
 
-How PR CI runs, the `test:e2e`, `test:e2e-kubernetes`, and `test:e2e:continuity` labels, and commit-signing setup are documented in [CI.md](CI.md).
+How PR CI runs, the `test:e2e` label, and commit-signing setup are documented in [CI.md](CI.md).

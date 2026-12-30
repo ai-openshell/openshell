@@ -170,6 +170,7 @@ impl KubernetesComputeDriver {
         let mut data = sandbox_to_k8s_spec(
             spec,
             &SandboxPodParams {
+                trusted_sidecar: None,
                 default_image: &self.config.default_image,
                 image_pull_policy: self.config.image_pull_policy,
                 image_pull_secrets: &self.generation_image_pull_secret_names(names),
@@ -178,9 +179,17 @@ impl KubernetesComputeDriver {
                 service_account_name: &self.config.service_account_name,
                 sandbox_id: physical_id,
                 enable_user_namespaces: self.config.enable_user_namespaces,
-                workspace_default_storage_size: &self.config.workspace_default_storage_size,
+                workspace_default_storage_size: self
+                    .config
+                    .effective_workspace_default_storage_size(),
+                workspace_volume: self.config.workspace_volume,
+                workspace_max_storage_size: self.config.effective_workspace_max_storage_size(),
+                workspace_request_ephemeral_storage: self
+                    .config
+                    .workspace_request_ephemeral_storage,
                 workspace_storage_class: &self.config.workspace_storage_class,
                 default_runtime_class_name: &self.config.default_runtime_class_name,
+                sandbox_node_selector: &self.config.sandbox_node_selector,
                 sandbox_uid: uid,
                 sandbox_gid: gid,
                 boundary_port: self.config.sandbox_runtime.boundary_port,
@@ -225,19 +234,26 @@ impl KubernetesComputeDriver {
             request.spec.resource_requirements.as_ref(),
         ))
         .map_err(|status| KubernetesDriverError::InvalidArgument(status.message().into()))?;
-        let namespace = self.warm_runtime_namespace(&request.workspace).await?;
-        if self.config.workspace_mode == WorkspaceMode::Managed {
-            self.ensure_namespace(&request.workspace).await?;
-        }
+        let namespace = if self.config.workspace_mode == WorkspaceMode::Managed {
+            self.validate_workspace_namespace(&request.workspace)?;
+            self.ensure_namespace(&request.workspace).await?
+        } else {
+            self.warm_runtime_namespace(&request.workspace).await?
+        };
         let sandbox = Sandbox {
             workspace: request.workspace.clone(),
             spec: Some(request.spec.clone()),
             ..Default::default()
         };
+        if !caller_image_pull_secrets(&sandbox).is_empty() {
+            return Err(KubernetesDriverError::InvalidArgument(
+                "warm pool templates cannot select image-pull Secrets; use gateway-wide image_pull_secrets".into(),
+            ));
+        }
         self.validate_pod_metadata_for_sandbox(&sandbox)
             .map_err(KubernetesDriverError::InvalidArgument)?;
         let identities = self
-            .admit_requested_resources(&sandbox)
+            .admit_requested_resources(&sandbox, &namespace)
             .await
             .map_err(admission_error)?;
         let (uid, gid) = self.warm_namespace_identity(&namespace).await?;
@@ -578,6 +594,14 @@ impl KubernetesComputeDriver {
         self.wait_for_operator_allowlist()
             .await
             .map_err(admission_error)?;
+        if self.config.workspace_mode == WorkspaceMode::Managed
+            && let Some(namespace) = self.find_managed_namespace(workspace).await?
+        {
+            return namespace
+                .metadata
+                .name
+                .ok_or_else(|| invalid("managed namespace has no name"));
+        }
         self.config
             .namespace_for_workspace(workspace, self.operator_allowlist.as_ref())
             .map_err(KubernetesDriverError::Precondition)
@@ -692,6 +716,7 @@ impl KubernetesComputeDriver {
                         host_gateway_ip: self.config.host_gateway_ip.parse().ok(),
                         workload_identity: workload_identity.clone(),
                         child_env: record.child_env.clone().into_iter().collect(),
+                        protected_ports: Vec::new(),
                     }
                     .provision_prepared()
                 },
@@ -950,6 +975,7 @@ fn validate_pod(
         record.uid,
         record.gid,
         &record.names().sandbox_secret,
+        None,
     )
 }
 

@@ -30,6 +30,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 static POSTGRES_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
 
+pub(super) const SERVICE_FALLBACK_HOSTNAME_QUERY: &str = "
+SELECT object_type, id, name, workspace, payload, created_at_ms, updated_at_ms, labels, resource_version
+FROM objects
+WHERE object_type = 'service_endpoint' AND labels ->> 'service-fallback-hostname' = $1
+LIMIT 2";
+
 #[cfg(test)]
 pub(super) fn embedded_migration_sql(version: i64) -> Option<&'static str> {
     POSTGRES_MIGRATOR
@@ -518,6 +524,11 @@ impl PostgresStore {
             lock_usage: Arc::new(LockPoolUsage::new(lock_pool_size)),
             data_lock_slots: Arc::new(Semaphore::new(data_lock_slot_count(max_connections))),
         })
+    }
+
+    /// The data pool and the mutation lock pool.
+    pub(super) fn pools(&self) -> Vec<CredentialPool> {
+        vec![self.pool.clone(), self.lock_pool.clone()]
     }
 
     pub fn max_connections(&self) -> u32 {
@@ -1463,6 +1474,18 @@ WHERE object_type = $1 AND workspace = $2 AND name = $3
         Ok(row.map(row_to_object_record))
     }
 
+    pub(super) async fn find_service_endpoints_by_fallback_hostname(
+        &self,
+        hostname: &str,
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        let rows = sqlx::query(SERVICE_FALLBACK_HOSTNAME_QUERY)
+            .bind(hostname)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|error| map_db_error(&error))?;
+        Ok(rows.into_iter().map(row_to_object_record).collect())
+    }
+
     pub(super) async fn object_stamps(
         &self,
         object_type: &str,
@@ -1727,6 +1750,21 @@ LIMIT $2 OFFSET $3
         after: Option<&ObjectCursor>,
         limit: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
+        let mut sql = Self::object_page_query(object_type, query, after, limit)?;
+        let rows = sql
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_db_error(&e))?;
+        Ok(rows.into_iter().map(row_to_object_record).collect())
+    }
+
+    pub(super) fn object_page_query(
+        object_type: &str,
+        query: ObjectListQuery<'_>,
+        after: Option<&ObjectCursor>,
+        limit: u32,
+    ) -> PersistenceResult<QueryBuilder<Postgres>> {
         use super::parse_label_selector;
 
         let mut sql = QueryBuilder::<Postgres>::new(
@@ -1748,12 +1786,21 @@ LIMIT $2 OFFSET $3
                 workspace,
                 label_selector,
             } => {
-                let labels = serde_json::to_value(parse_label_selector(label_selector)?)
-                    .map_err(|e| PersistenceError::Encode(e.to_string()))?;
-                sql.push(" AND o.workspace = ")
-                    .push_bind(workspace)
-                    .push(" AND o.labels @> ")
-                    .push_bind(labels);
+                let labels = parse_label_selector(label_selector)?;
+                sql.push(" AND o.workspace = ").push_bind(workspace);
+                // Match the sandbox index under generic prepared plans. The
+                // containment predicate below preserves all selector terms.
+                if let Some(sandbox) = labels.get("sandbox") {
+                    sql.push(
+                        " AND jsonb_typeof(o.labels -> 'sandbox') = 'string' \
+                         AND o.labels ->> 'sandbox' = ",
+                    )
+                    .push_bind(sandbox.clone());
+                }
+                sql.push(" AND o.labels @> ").push_bind(
+                    serde_json::to_value(labels)
+                        .map_err(|e| PersistenceError::Encode(e.to_string()))?,
+                );
             }
             ObjectListQuery::AllWorkspacesSelector(label_selector) => {
                 let labels = serde_json::to_value(parse_label_selector(label_selector)?)
@@ -1809,12 +1856,7 @@ LIMIT $2 OFFSET $3
         )
         .push_bind(i64::from(limit));
 
-        let rows = sql
-            .build()
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| map_db_error(&e))?;
-        Ok(rows.into_iter().map(row_to_object_record).collect())
+        Ok(sql)
     }
 
     pub async fn list_with_membership(

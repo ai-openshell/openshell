@@ -17,7 +17,7 @@ Run after adding, removing, or renaming a skill or crate; changing issue or PR c
 
 | Change | Skills to inspect |
 |---|---|
-| Issues, triage, labels, or feature proposals | `create-github-issue`, `triage-issue`, `label-issue`, `review-triage-queue`, `apply-triage-action`, `create-spike`, `build-from-issue` |
+| Issues, triage, labels, or feature proposals | `create-github-issue`, `triage-issue`, `triage-helper`, `label-issue`, `review-triage-queue`, `apply-triage-action`, `create-spike`, `build-from-issue` |
 | PR template or review conventions | `create-github-pr`, `review-github-pr`, `build-from-issue` |
 | Security reports, advisories, assessment, or remediation | `create-security-advisory`, `review-security-issue`, `fix-security-issue` |
 | Published docs workflow | `update-docs-from-commits` |
@@ -26,7 +26,6 @@ Run after adding, removing, or renaming a skill or crate; changing issue or PR c
 | Gateway deployment, Helm, drivers, or health checks | `debug-openshell-cluster`, `helm-dev-environment` |
 | Inference providers or native model endpoints | `debug-inference`, `openshell-cli` |
 | TUI behavior | `tui-development` |
-| Release artifacts or smoke coverage | `test-release-canary` |
 | Release cadence, tagging, or qualification workflows | `release-captain` |
 | Release workflows or publishers | `release-openshell`, `release-captain`; keep the Release workflows table and the manual-trigger rule in `CI.md` current |
 | CI diagnostics | `watch-github-actions` |

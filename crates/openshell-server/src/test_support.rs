@@ -32,10 +32,10 @@ use crate::auth::identity::{Identity, IdentityProvider};
 use crate::auth::principal::{Principal, UserPrincipal};
 use crate::compute::{new_test_runtime, new_test_runtime_for_driver};
 use crate::persistence::Store;
+use crate::record_forwarder::SandboxRecordForwarder;
 use crate::sandbox_index::SandboxIndex;
 use crate::sandbox_watch::SandboxWatchBus;
 use crate::supervisor_session::SupervisorSessionRegistry;
-use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, stream};
 use openshell_core::Config;
 #[cfg(any(unix, windows))]
@@ -92,7 +92,7 @@ pub async fn gateway_service_with_driver(driver_name: &str) -> crate::OpenShellS
         compute,
         SandboxIndex::new(),
         SandboxWatchBus::new(),
-        TracingLogBus::new(),
+        SandboxRecordForwarder::new(),
         Arc::new(SupervisorSessionRegistry::new()),
         None,
     ));
@@ -306,7 +306,6 @@ impl FakeComputeDriver {
         let task = tokio::spawn(async move {
             tonic::transport::Server::builder()
                 .add_service(ComputeDriverServer::new(driver.clone()))
-                .add_service(openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpointsServer::new(driver.clone()))
                 .add_service(openshell_core::proto::compute::v1::compute_driver_configuration_updates_server::ComputeDriverConfigurationUpdatesServer::new(driver.clone()))
                 .serve_with_incoming(UnixIncoming { listener })
                 .await
@@ -733,21 +732,5 @@ impl ComputeDriver for FakeComputeDriver {
         _request: Request<DeleteWorkspaceRequest>,
     ) -> Result<Response<DeleteWorkspaceResponse>, Status> {
         Ok(Response::new(DeleteWorkspaceResponse {}))
-    }
-}
-
-#[tonic::async_trait]
-impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints for FakeComputeDriver {
-    async fn resolve_supervisor_app_endpoint(
-        &self,
-        request: Request<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest>,
-    ) -> Result<
-        Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>,
-        Status,
-    > {
-        self.record_traceparent(request.metadata());
-        Err(Status::unimplemented(
-            "supervisor application endpoint resolution is not supported",
-        ))
     }
 }

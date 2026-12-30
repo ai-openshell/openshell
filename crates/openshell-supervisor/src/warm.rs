@@ -143,32 +143,43 @@ async fn register(
         accepted.send_replace(false);
         match attempt {
             Ok(material) => return Ok(material),
-            Err(status)
-                if matches!(
-                    status.code(),
-                    tonic::Code::Unavailable
-                        | tonic::Code::Cancelled
-                        | tonic::Code::DeadlineExceeded
-                        | tonic::Code::Unauthenticated
-                        | tonic::Code::ResourceExhausted
-                ) =>
-            {
+            Err(status) if registration_retryable(&status) => {
+                // The shorthand log layer keeps only the message, so it names the code.
                 tracing::warn!(
-                    code = ?status.code(),
                     retry_delay_ms = delay.as_millis(),
-                    "Warm supervisor registration interrupted; retrying"
+                    "Warm supervisor registration interrupted; retrying (code={:?})",
+                    status.code()
                 );
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(10));
             }
             Err(status) => {
-                tracing::warn!(code = ?status.code(), "Gateway refused warm supervisor registration");
+                tracing::warn!(
+                    "Gateway refused warm supervisor registration (code={:?})",
+                    status.code()
+                );
                 return Err(miette::miette!(
-                    "gateway refused warm supervisor registration"
+                    "gateway refused warm supervisor registration (code={:?}): {}",
+                    status.code(),
+                    status.message()
                 ));
             }
         }
     }
+}
+
+/// Ambiguous codes are retried only when they are a transport loss, such as a
+/// restarting gateway that dropped the stream before sending its final status.
+/// Anything else the gateway sent is a refusal.
+fn registration_retryable(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::Unavailable
+            | tonic::Code::Cancelled
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::Unauthenticated
+            | tonic::Code::ResourceExhausted
+    ) || openshell_core::transport_errors::is_transport_loss_status(status)
 }
 
 async fn park_until_claim(
@@ -266,9 +277,62 @@ mod tests {
     use openshell_sandbox_backend::runtime_routed::{RouteReply, negotiate_route};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 
+    fn ipv6_unavailable(error: &std::io::Error) -> bool {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+        ) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            matches!(error.raw_os_error(), Some(code) if code == nix::libc::EAFNOSUPPORT || code == nix::libc::EPROTONOSUPPORT)
+        }
+        #[cfg(windows)]
+        {
+            // Winsock WSAEAFNOSUPPORT and WSAEPROTONOSUPPORT, respectively.
+            matches!(error.raw_os_error(), Some(10047 | 10043))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    }
+
+    #[test]
+    fn ipv6_probe_skips_only_unavailable_address_families() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::AddrNotAvailable, ErrorKind::Unsupported] {
+            assert!(ipv6_unavailable(&Error::from(kind)));
+        }
+        for kind in [ErrorKind::AddrInUse, ErrorKind::PermissionDenied] {
+            assert!(!ipv6_unavailable(&Error::from(kind)));
+        }
+        #[cfg(unix)]
+        for code in [nix::libc::EAFNOSUPPORT, nix::libc::EPROTONOSUPPORT] {
+            assert!(ipv6_unavailable(&Error::from_raw_os_error(code)));
+        }
+        #[cfg(windows)]
+        for code in [10047, 10043] {
+            assert!(ipv6_unavailable(&Error::from_raw_os_error(code)));
+        }
+    }
+
     #[tokio::test]
     async fn dedicated_wait_keeps_the_authenticated_connection_until_claim() {
         dedicated_wait(false, "127.0.0.1:0").await;
+    }
+
+    #[tokio::test]
+    async fn dedicated_wait_keeps_the_authenticated_connection_over_ipv6() {
+        match std::net::TcpListener::bind("[::1]:0") {
+            Ok(_) => {}
+            Err(error) if ipv6_unavailable(&error) => {
+                eprintln!("skipping IPv6 dedicated wait: IPv6 loopback is unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("probe IPv6 loopback: {error}"),
+        }
         dedicated_wait(false, "[::1]:0").await;
     }
 
@@ -451,5 +515,32 @@ mod tests {
         std::fs::write(&path, vec![0; MAX_LAUNCH_MATERIAL_BYTES + 1]).unwrap();
         assert!(read_bounded(&path).is_err());
         assert!(read_bounded(root.path()).is_err());
+    }
+
+    #[test]
+    fn registration_retries_transport_loss_but_not_refusals() {
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let retried = [
+            tonic::Status::unknown("protocol error: missing grpc-status trailer"),
+            tonic::Status::from_error(Box::new(reset)),
+            tonic::Status::unavailable("gateway shutting down"),
+            tonic::Status::cancelled("registration cancelled"),
+            tonic::Status::deadline_exceeded("deadline"),
+            tonic::Status::unauthenticated("token expired"),
+            tonic::Status::resource_exhausted("too many registrations"),
+        ];
+        let refused = [
+            tonic::Status::permission_denied("physical supervisor has no current claim"),
+            tonic::Status::failed_precondition("route retired"),
+            tonic::Status::unimplemented("unknown service"),
+            tonic::Status::internal("policy evaluation failed"),
+            tonic::Status::unknown("connection reset"),
+        ];
+        for status in retried {
+            assert!(registration_retryable(&status), "{status:?}");
+        }
+        for status in refused {
+            assert!(!registration_retryable(&status), "{status:?}");
+        }
     }
 }

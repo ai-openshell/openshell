@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Process metrics for shared supervisors.
+//! Process metrics for supervisors.
 
 use std::net::SocketAddr;
 
@@ -42,6 +42,10 @@ const HISTOGRAM_BUCKETS: &[openshell_otel::HistogramBuckets] = &[
         &DISCOVERY_REPORT_BUCKETS_SECONDS,
     ),
     (&LATENCY_HISTOGRAMS, &EGRESS_LATENCY_BUCKETS_SECONDS),
+    (
+        &openshell_supervisor_process::log_store::runtime::LATENCY_METRICS,
+        &EGRESS_LATENCY_BUCKETS_SECONDS,
+    ),
 ];
 
 #[derive(Clone, Copy)]
@@ -71,6 +75,14 @@ impl RemovalReason {
 }
 
 fn describe_and_initialize() {
+    openshell_supervisor_process::log_store::runtime::describe_metrics();
+    describe_gauge!(
+        "openshell_supervisor_sandboxes_managed",
+        Unit::Count,
+        "Distinct admitted sandboxes owned by this replica, including starting/removing instances until release; excludes prepared runtimes."
+    );
+    set_managed_sandboxes(0);
+
     describe_gauge!(
         REGISTERED,
         Unit::Count,
@@ -130,6 +142,12 @@ pub(crate) fn record_install_failure(reason: InstallRejection) {
     counter!(FAILURES, "reason" => reason.metric_label()).increment(1);
 }
 
+pub fn set_managed_sandboxes(count: usize) {
+    #[allow(clippy::cast_precision_loss)]
+    let count = count as f64;
+    gauge!("openshell_supervisor_sandboxes_managed").set(count);
+}
+
 pub(crate) fn change_registered(delta: f64) {
     if delta != 0.0 {
         gauge!(REGISTERED).increment(delta);
@@ -148,12 +166,12 @@ pub struct Exporters {
     otlp: Option<SdkMeterProvider>,
 }
 
-/// Direct OTLP export configuration for a shared supervisor.
+/// Direct OTLP export configuration for a supervisor.
 pub struct OtlpMetricsConfig<'a> {
     pub endpoint: &'a str,
     pub transport: CollectorTransport,
     pub gateway_name: Option<&'a str>,
-    pub instance_id: &'a str,
+    pub instance_id: String,
 }
 
 impl Exporters {
@@ -272,7 +290,7 @@ fn meter_provider(
     let mut attributes = openshell_otel::gateway_resource_attributes(config.gateway_name, None);
     attributes.push(KeyValue::new(
         "service.instance.id",
-        config.instance_id.to_owned(),
+        config.instance_id.clone(),
     ));
     OtlpTarget::new(&OtlpExportConfig {
         endpoint: config.endpoint,
@@ -290,7 +308,7 @@ mod tests {
     use http_body_util::{BodyExt as _, Empty};
     use hyper::client::conn::http1;
     use hyper_util::rt::TokioIo;
-    use openshell_otel_test_support::{OtlpHttpTestServer, OtlpTestServer, ServerTls, TestPki};
+    use openshell_otel_test_support::{OtlpHttpTestServer, OtlpTestCollector, ServerTls, TestPki};
     use opentelemetry_proto::tonic::{
         collector::metrics::v1::ExportMetricsServiceRequest,
         common::v1::any_value,
@@ -336,23 +354,26 @@ mod tests {
                 let tls = openshell_otel::OtlpTls::from_files(Some(&ca), Some(&cert), Some(&key))
                     .unwrap();
 
-                let grpc = OtlpTestServer::start_with_tls(&server_tls).await;
-                let mut http = OtlpHttpTestServer::start_with_tls(&server_tls).await;
-                for (endpoint, protocol) in [
-                    (grpc.endpoint(), openshell_otel::Protocol::Grpc),
-                    (http.endpoint(), openshell_otel::Protocol::HttpProtobuf),
+                for protocol in [
+                    openshell_otel::Protocol::Grpc,
+                    openshell_otel::Protocol::HttpProtobuf,
                 ] {
+                    let collector = OtlpTestCollector::start_with_tls(
+                        &server_tls,
+                        protocol == openshell_otel::Protocol::HttpProtobuf,
+                    )
+                    .await;
                     let provider = meter_provider(&OtlpMetricsConfig {
-                        endpoint,
+                        endpoint: collector.endpoint(),
                         transport: CollectorTransport {
                             protocol,
                             headers: openshell_otel::parse_otlp_headers(
                                 "authorization=Bearer%20metrics",
                             ),
-                            tls: tls.clone(),
+                            tls: tls.clone().into(),
                         },
                         gateway_name: None,
-                        instance_id: "test-member",
+                        instance_id: "test-member".to_owned(),
                     })
                     .unwrap();
                     provider
@@ -366,12 +387,18 @@ mod tests {
                     })
                     .await
                     .unwrap();
+                    match collector {
+                        OtlpTestCollector::Grpc(collector) => {
+                            let received = collector.shutdown().await;
+                            assert_eq!(received.metric_authorizations[0], "Bearer metrics");
+                        }
+                        OtlpTestCollector::Http(mut collector) => {
+                            let request = collector.next_export().await;
+                            assert_eq!(request.headers["authorization"], "Bearer metrics");
+                            assert_eq!(request.path, "/v1/metrics");
+                        }
+                    }
                 }
-                let received = grpc.shutdown().await;
-                assert_eq!(received.metric_authorizations[0], "Bearer metrics");
-                let request = http.next_export().await;
-                assert_eq!(request.headers["authorization"], "Bearer metrics");
-                assert_eq!(request.path, "/v1/metrics");
             })
             .await;
     }
@@ -396,12 +423,23 @@ mod tests {
                             ..CollectorTransport::default()
                         },
                         gateway_name: Some("metrics-test-gateway"),
-                        instance_id: "metrics-test-member",
+                        instance_id: "metrics-test-member".to_owned(),
                     });
                     let exporters = Exporters::start_with_listener(listener, config.as_ref()).unwrap();
 
                     record_install(3, 1);
                     change_registered(3.0);
+                    set_managed_sandboxes(2);
+                    let root = tempfile::tempdir().unwrap();
+                    let (sink, worker) = openshell_supervisor_process::log_store::runtime::LogRuntime::prepare(root.path(), "metrics-log-sandbox").unwrap();
+                    let writer = tokio::spawn(worker.run());
+                    sink.capture(openshell_core::proto::SandboxLogLine {
+                        sandbox_id: "metrics-log-sandbox".into(),
+                        message: "logging uses the supervisor metrics recorder".into(),
+                        ..Default::default()
+                    });
+                    drop(sink);
+                    writer.await.unwrap();
                     let duration = installation_metrics::REPORT_DURATION;
                     ::metrics::histogram!(duration, "operation" => "install", "outcome" => "accepted").record(120.5);
                     ::metrics::histogram!(duration, "operation" => "install", "outcome" => "failed").record(30.5);
@@ -414,7 +452,11 @@ mod tests {
                     if let Some(address) = address {
                         let text = scrape(address).await;
                         assert!(text.contains(&format!("{REGISTERED} 3")));
+                        assert!(text.contains("openshell_supervisor_sandboxes_managed 2\n"));
+                        assert!(text.contains("openshell_supervisor_log_written_records_total{kind=\"log\"} 1"));
+                        assert!(text.contains("# TYPE openshell_supervisor_log_append_duration_seconds histogram"));
                         assert!(text.contains(&format!("{ADDITIONS} 3")));
+                        assert!(text.contains("openshell_supervisor_log_records_total{origin=\"capture\"} 1"));
                         assert!(text.contains(&format!("{REMOVALS}{{reason=\"teardown\"}} 0\n")));
                         assert!(text.contains(&format!("{FAILURES}{{reason=\"invalid_route\"}} 0\n")));
                         assert!(text.contains(&format!("# TYPE {duration} histogram")));
@@ -453,9 +495,18 @@ mod tests {
                             .find(|metric| metric.name == name).unwrap().data.as_ref().unwrap();
                         let Data::Gauge(gauge) = find(REGISTERED) else { panic!("registered gauge") };
                         assert_eq!(gauge.data_points[0].value, Some(Value::AsDouble(3.0)));
+                        let Data::Gauge(managed) = find("openshell_supervisor_sandboxes_managed") else { panic!("managed sandbox gauge") };
+                        assert_eq!(managed.data_points[0].value, Some(Value::AsDouble(2.0)));
+                        let Data::Sum(written) = find("openshell_supervisor_log_written_records_total") else { panic!("live written counter") };
+                        assert_eq!(written.data_points[0].value, Some(Value::AsInt(1)));
+                        let Data::Histogram(appends) = find("openshell_supervisor_log_append_duration_seconds") else { panic!("log append histogram") };
+                        assert_eq!(appends.data_points[0].count, 1);
+                        assert_eq!(appends.data_points[0].explicit_bounds, EGRESS_LATENCY_BUCKETS_SECONDS);
                         let Data::Sum(counter) = find(ADDITIONS) else { panic!("additions counter") };
                         assert!(counter.is_monotonic);
                         assert_eq!(counter.data_points[0].value, Some(Value::AsInt(3)));
+                        let Data::Sum(logs) = find("openshell_supervisor_log_records_total") else { panic!("logging counter") };
+                        assert_eq!(logs.data_points[0].value, Some(Value::AsInt(1)));
                         for (name, series_count) in [(REMOVALS, 4), (FAILURES, 9)] {
                             let Data::Sum(counter) = find(name) else { panic!("{name} counter") };
                             assert_eq!(counter.data_points.len(), series_count);

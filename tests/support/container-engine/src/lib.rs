@@ -16,9 +16,9 @@
 //!
 //! The value is split on whitespace, so it can't hold arguments with spaces.
 //! Under `openshell-test-runner`, every tmachine Docker and Podman base
-//! environment publishes it (`tests/tmachine/ansible/playbooks/docker.yaml`,
-//! `podman-rootful.yaml` and `podman-rootless.yaml`), and the `e2e:oci-image`
-//! tasks set it. A missing variable fails the test; it never skips it.
+//! environment publishes it (`tests/tmachine/runtimes/docker.nix` and
+//! `podman.nix`). A missing variable fails
+//! the test; it never skips it.
 
 mod tar;
 

@@ -28,7 +28,10 @@ use std::path::Path;
 
 mod ambiguity;
 
-pub use ambiguity::{EndpointAmbiguity, find_endpoint_ambiguities};
+pub use ambiguity::{EndpointAmbiguity, find_endpoint_ambiguities, is_http_l7_protocol};
+
+/// Validation message shared by sandbox policies and provider profiles.
+pub const PLAINTEXT_CREDENTIALS_ENDPOINT_ERROR: &str = "allow_plaintext_credentials requires an endpoint that carries HTTP; remove tls: skip and any non-HTTP protocol";
 
 use hickory_proto::rr::Name;
 use miette::{IntoDiagnostic, Result, WrapErr};
@@ -47,11 +50,15 @@ pub use compose::{
     is_provider_rule_name, provider_rule_name, strip_provider_rule_names,
 };
 pub use l7_validate::{
-    L7EndpointFields, L7Protocol, agent_authored_transport_rejection,
-    network_access_preset_from_str, network_access_preset_to_str,
-    network_enforcement_mode_from_str, network_enforcement_mode_to_str, network_tls_mode_from_str,
-    network_tls_mode_to_str, validate_endpoint_mode_values, validate_endpoint_modes,
-    validate_explicit_tcp_additional_fields, validate_l7_endpoint_semantics,
+    GRAPHQL_REGISTRY_EXACT_NAMES_MESSAGE, GRAPHQL_REGISTRY_FIELDS_MESSAGE,
+    GRAPHQL_REGISTRY_OPERATION_NAME_MESSAGE, L7DenyRuleFields, L7EndpointFields, L7Protocol,
+    agent_authored_transport_rejection, graphql_registry_entry_lacks_matcher,
+    graphql_registry_entry_names_are_exact, network_access_preset_from_str,
+    network_access_preset_to_str, network_enforcement_mode_from_str,
+    network_enforcement_mode_to_str, network_tls_mode_from_str, network_tls_mode_to_str,
+    validate_endpoint_mode_values, validate_endpoint_modes,
+    validate_explicit_tcp_additional_fields, validate_l7_deny_rule_matchers,
+    validate_l7_endpoint_semantics,
 };
 pub use merge::{
     L7BinaryScope, L7RuleTarget, PolicyMergeError, PolicyMergeOp, PolicyMergeResult,
@@ -523,7 +530,10 @@ pub fn network_endpoint_to_proto(e: NetworkEndpointDef) -> Result<NetworkEndpoin
         allow_encoded_slash: e.allow_encoded_slash,
         websocket_credential_rewrite: e.websocket_credential_rewrite,
         request_body_credential_rewrite: e.request_body_credential_rewrite,
+        forward_request_id: e.forward_request_id,
+        forward_trace_context: e.forward_trace_context,
         allow_uninspected_credentials: e.allow_uninspected_credentials,
+        allow_plaintext_credentials: e.allow_plaintext_credentials,
         // Provider credential provenance is derived by the
         // gateway and cannot be authored in policy YAML.
         provider_credentialed: false,
@@ -784,7 +794,10 @@ fn endpoint_proto_to_def(e: &NetworkEndpoint) -> Result<NetworkEndpointDef> {
         allow_encoded_slash: e.allow_encoded_slash,
         websocket_credential_rewrite: e.websocket_credential_rewrite,
         request_body_credential_rewrite: e.request_body_credential_rewrite,
+        forward_request_id: e.forward_request_id,
+        forward_trace_context: e.forward_trace_context,
         allow_uninspected_credentials: e.allow_uninspected_credentials,
+        allow_plaintext_credentials: e.allow_plaintext_credentials,
         persisted_queries: e.persisted_queries.clone(),
         graphql_persisted_queries: e
             .graphql_persisted_queries
@@ -1272,6 +1285,7 @@ pub fn restrictive_default_policy() -> SandboxPolicy {
                 "/dev/urandom".into(),
                 "/etc".into(),
                 "/var/log".into(),
+                "/sys/fs/cgroup".into(),
             ],
             read_write: vec!["/tmp".into(), "/dev/null".into()],
         }),
@@ -1913,14 +1927,11 @@ fn validate_sandbox_policy_with_mcp_presence(
                     });
                 }
             }
-            if ep.host.contains('*') && (ep.host.starts_with("*.") || ep.host.starts_with("**.")) {
-                let label_count = ep.host.split('.').count();
-                if label_count <= 2 {
-                    violations.push(PolicyViolation::TldWildcard {
-                        policy_name: name.clone(),
-                        host: ep.host.clone(),
-                    });
-                }
+            if is_tld_wildcard(&ep.host) {
+                violations.push(PolicyViolation::TldWildcard {
+                    policy_name: name.clone(),
+                    host: ep.host.clone(),
+                });
             }
             if host_wildcard_shape_invalid(&ep.host) {
                 violations.push(PolicyViolation::InvalidHostWildcard {
@@ -1979,6 +1990,22 @@ fn validate_sandbox_policy_with_mcp_presence(
                     .unwrap_or(false),
             };
             let mut l7_errors = validate_l7_endpoint_semantics(&fields);
+            if !is_http_l7_protocol(&ep.protocol) {
+                for (field, enabled) in [
+                    ("forward_request_id", ep.forward_request_id),
+                    ("forward_trace_context", ep.forward_trace_context),
+                ] {
+                    if enabled {
+                        l7_errors.push(format!("{field} requires an inspected HTTP protocol"));
+                    }
+                }
+            }
+            if ep.allow_plaintext_credentials
+                && (network_tls_mode_to_str(ep.tls) == Some("skip")
+                    || !(ep.protocol.is_empty() || is_http_l7_protocol(&ep.protocol)))
+            {
+                l7_errors.push(PLAINTEXT_CREDENTIALS_ENDPOINT_ERROR.to_string());
+            }
             l7_errors.extend(validate_endpoint_mode_values(
                 ep.tls,
                 ep.enforcement,
@@ -2030,42 +2057,88 @@ fn validate_sandbox_policy_with_mcp_presence(
                     ep.persisted_queries
                 ));
             }
-            if ep.protocol == "sql" && enforcement == "enforce" {
+            if ep.protocol.eq_ignore_ascii_case("sql") && enforcement == "enforce" {
                 l7_errors.push(
                     "SQL enforcement requires full SQL parsing; use enforcement: audit".to_string(),
                 );
             }
-            if ep.protocol == "graphql" {
+            // Deny-rule matcher completeness. This is the validator the
+            // CLI's offline `openshell policy lint`, the gateway gRPC path and
+            // the supervisor all run, so a policy that lints clean here is a
+            // policy the supervisor will load.
+            for (rule_index, rule) in ep.deny_rules.iter().enumerate() {
+                for violation in validate_l7_deny_rule_matchers(&L7DenyRuleFields {
+                    protocol: &ep.protocol,
+                    method: &rule.method,
+                    path: &rule.path,
+                    has_query: !rule.query.is_empty(),
+                    operation_type: &rule.operation_type,
+                    operation_name: &rule.operation_name,
+                    has_fields: !rule.fields.is_empty(),
+                }) {
+                    let field = violation.field;
+                    let message = violation.message;
+                    l7_errors.push(format!("deny_rules[{rule_index}]{field}: {message}"));
+                }
+            }
+            if ep.protocol.eq_ignore_ascii_case("graphql") {
                 for (rule_index, rule) in ep.rules.iter().enumerate() {
                     let operation_type = rule
                         .allow
                         .as_ref()
                         .map(|allow| allow.operation_type.as_str())
                         .unwrap_or_default();
-                    if !matches!(operation_type, "query" | "mutation" | "subscription") {
+                    if !matches!(operation_type, "query" | "mutation" | "subscription" | "*") {
                         l7_errors.push(format!(
-                            "rules[{rule_index}].allow.operation_type must be query, mutation, or subscription"
+                            "rules[{rule_index}].allow.operation_type must be query, mutation, subscription, or *"
                         ));
                     }
                 }
-                for (rule_index, rule) in ep.deny_rules.iter().enumerate() {
-                    if !matches!(
-                        rule.operation_type.as_str(),
-                        "query" | "mutation" | "subscription"
-                    ) {
-                        l7_errors.push(format!(
-                            "deny_rules[{rule_index}].operation_type must be query, mutation, or subscription"
-                        ));
-                    }
+            }
+            // The registry is validated wherever it is authored, not only on
+            // `graphql`: a `websocket` endpoint carries GraphQL operation
+            // policy too, and the supervisor checks it for any protocol.
+            let deny_selects_fields = ep.deny_rules.iter().any(|rule| !rule.fields.is_empty());
+            let deny_selects_name = ep
+                .deny_rules
+                .iter()
+                .any(|rule| !rule.operation_name.is_empty());
+            let mut registry: Vec<_> = ep.graphql_persisted_queries.iter().collect();
+            registry.sort_by_key(|(key, _)| *key);
+            for (key, operation) in registry {
+                if !matches!(
+                    operation.operation_type.as_str(),
+                    "query" | "mutation" | "subscription"
+                ) {
+                    l7_errors.push(format!(
+                        "graphql_persisted_queries[{key}].operation_type must be query, mutation, or subscription"
+                    ));
                 }
-                for (key, operation) in &ep.graphql_persisted_queries {
-                    if !matches!(
-                        operation.operation_type.as_str(),
-                        "query" | "mutation" | "subscription"
-                    ) {
-                        l7_errors.push(format!(
-                            "graphql_persisted_queries[{key}].operation_type must be query, mutation, or subscription"
-                        ));
+                for (lacks_matcher, message) in [
+                    (
+                        !graphql_registry_entry_names_are_exact(
+                            &operation.operation_name,
+                            operation.fields.iter().map(String::as_str),
+                        ),
+                        GRAPHQL_REGISTRY_EXACT_NAMES_MESSAGE,
+                    ),
+                    (
+                        graphql_registry_entry_lacks_matcher(
+                            deny_selects_fields,
+                            !operation.fields.is_empty(),
+                        ),
+                        GRAPHQL_REGISTRY_FIELDS_MESSAGE,
+                    ),
+                    (
+                        graphql_registry_entry_lacks_matcher(
+                            deny_selects_name,
+                            !operation.operation_name.is_empty(),
+                        ),
+                        GRAPHQL_REGISTRY_OPERATION_NAME_MESSAGE,
+                    ),
+                ] {
+                    if lacks_matcher {
+                        l7_errors.push(format!("graphql_persisted_queries[{key}]: {message}"));
                     }
                 }
             }
@@ -2152,10 +2225,13 @@ fn endpoint_setting_rejected_fields(
         deny_rules,
         allowed_ips,
         advisor_proposed,
+        forward_request_id,
+        forward_trace_context,
         // Credential settings, which attached providers supply.
         websocket_credential_rewrite,
         request_body_credential_rewrite,
         allow_uninspected_credentials,
+        allow_plaintext_credentials,
         credential_signing,
         signing_service,
         signing_region,
@@ -2208,6 +2284,16 @@ fn endpoint_setting_rejected_fields(
             RejectedSettingField::Access,
         ),
         (
+            "forward_request_id",
+            *forward_request_id,
+            RejectedSettingField::Access,
+        ),
+        (
+            "forward_trace_context",
+            *forward_trace_context,
+            RejectedSettingField::Access,
+        ),
+        (
             "websocket_credential_rewrite",
             *websocket_credential_rewrite,
             RejectedSettingField::Credential,
@@ -2220,6 +2306,11 @@ fn endpoint_setting_rejected_fields(
         (
             "allow_uninspected_credentials",
             *allow_uninspected_credentials,
+            RejectedSettingField::Credential,
+        ),
+        (
+            "allow_plaintext_credentials",
+            *allow_plaintext_credentials,
             RejectedSettingField::Credential,
         ),
         (
@@ -2397,6 +2488,13 @@ fn validate_endpoint_settings(settings: &[NetworkEndpoint]) -> Vec<PolicyViolati
         }));
     }
     violations
+}
+
+/// A well-formed wildcard host with at most two labels, such as `*.com`,
+/// `api*.com`, or `example.*`, is too broad. The sandbox runtime rejects
+/// these, so the gateway must too.
+fn is_tld_wildcard(host: &str) -> bool {
+    host.contains('*') && !host_wildcard_shape_invalid(host) && host.split('.').count() <= 2
 }
 
 fn host_wildcard_shape_invalid(host: &str) -> bool {
@@ -2793,7 +2891,10 @@ fn truncate_for_display(s: &str) -> String {
 ///
 /// Re-exported from `openshell-core` so existing call sites
 /// (`openshell_policy::normalize_path`) keep resolving.
-pub use openshell_policy_schema::normalize_path;
+pub use openshell_policy_schema::{
+    EMPTY_GRAPHQL_FIELDS_MESSAGE, MAX_DIAGNOSTIC_PATH_BYTES, bound_diagnostic_path,
+    first_empty_graphql_fields, graphql_operation_rule_has_empty_fields, normalize_path,
+};
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -3750,6 +3851,18 @@ network_policies:
         assert!(
             fs.read_only.iter().any(|p| p == "/usr"),
             "read_only should contain /usr"
+        );
+        assert!(
+            fs.read_only.iter().any(|p| p == "/sys/fs/cgroup"),
+            "read_only should contain /sys/fs/cgroup for container quota discovery"
+        );
+        assert!(
+            !fs.read_only.iter().any(|p| p == "/sys"),
+            "read_only must not expose the entire /sys tree"
+        );
+        assert!(
+            !fs.read_write.iter().any(|p| p == "/sys/fs/cgroup"),
+            "read_write must not contain /sys/fs/cgroup"
         );
         assert!(
             !fs.read_write.iter().any(|p| p == "/sandbox"),
@@ -5505,6 +5618,33 @@ network_policies:
     }
 
     #[test]
+    fn validate_rejects_partial_label_tld_wildcards() {
+        for host in ["api*.com", "*foo.com", "example.*"] {
+            let mut policy = restrictive_default_policy();
+            policy.network_policies.insert(
+                "bad".into(),
+                NetworkPolicyRule {
+                    name: "bad-rule".into(),
+                    endpoints: vec![NetworkEndpoint {
+                        host: host.into(),
+                        port: 443,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+
+            let violations = validate_sandbox_policy(&policy).unwrap_err();
+            assert!(
+                violations
+                    .iter()
+                    .any(|v| matches!(v, PolicyViolation::TldWildcard { .. })),
+                "expected TLD wildcard {host:?} to be rejected, got {violations:?}"
+            );
+        }
+    }
+
+    #[test]
     fn validate_rejects_all_host_star_wildcards() {
         for host in ["*", "**"] {
             let mut policy = restrictive_default_policy();
@@ -6157,6 +6297,109 @@ network_policies:
         );
     }
 
+    fn deny_rule_policy_yaml(protocol: &str, deny_rule: &str) -> String {
+        format!(
+            r"
+version: 1
+network_policies:
+  test:
+    name: test
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: {protocol}
+        access: full
+        enforcement: enforce
+        deny_rules:
+          - {deny_rule}
+    binaries:
+      - path: /usr/bin/curl
+"
+        )
+    }
+
+    fn lint_errors(protocol: &str, deny_rule: &str) -> Vec<String> {
+        let yaml = deny_rule_policy_yaml(protocol, deny_rule);
+        let policy = parse_sandbox_policy(&yaml).expect("fixture parses");
+        validate_and_canonicalize_authored_policy(policy)
+            .err()
+            .unwrap_or_default()
+    }
+
+    /// This is the validator behind the CLI's offline `openshell policy lint`,
+    /// the gateway gRPC path and the supervisor, so a policy that passes here
+    /// is a policy the supervisor will load.
+    #[test]
+    fn offline_lint_rejects_incomplete_rest_and_websocket_deny_rules() {
+        for (protocol, deny_rule, missing) in [
+            ("rest", r#"path: "/admin/**""#, "method"),
+            ("rest", "method: DELETE", "path"),
+            ("websocket", r#"path: "/admin/**""#, "method"),
+            ("websocket", "method: WEBSOCKET_TEXT", "path"),
+            // An ignored GraphQL selector leaves a rest rule with no transport
+            // matcher at all.
+            ("rest", "operation_type: mutation", "method"),
+            // `fields: []` selects no field. Protobuf cannot represent the
+            // empty key, so the YAML and protobuf loaders must agree that this
+            // rule is still a transport rule.
+            ("rest", "{ path: \"/admin/**\", fields: [] }", "method"),
+        ] {
+            let errors = lint_errors(protocol, deny_rule);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains(&format!("deny_rules[0].{missing}"))
+                        && e.contains("required")),
+                "{protocol} deny rule `{deny_rule}` must be rejected for missing {missing}: {errors:?}"
+            );
+        }
+    }
+
+    /// Controls: a complete rule, the any-value spellings the error message
+    /// recommends, and a GraphQL operation rule all stay accepted.
+    #[test]
+    fn offline_lint_accepts_complete_deny_rules() {
+        for (protocol, deny_rule) in [
+            ("rest", r#"{ method: DELETE, path: "/admin/**" }"#),
+            ("rest", r#"{ method: "*", path: "**" }"#),
+            (
+                "websocket",
+                r#"{ method: WEBSOCKET_TEXT, path: "/admin/**" }"#,
+            ),
+            ("graphql", "operation_type: mutation"),
+            ("websocket", "operation_type: mutation"),
+        ] {
+            let errors = lint_errors(protocol, deny_rule);
+            assert!(
+                !errors.iter().any(|e| e.contains("deny_rules[0]")),
+                "{protocol} deny rule `{deny_rule}` must be accepted: {errors:?}"
+            );
+        }
+    }
+
+    /// A rule that carries both transport matchers and operation selectors
+    /// means one thing to the transport deny head and another to the GraphQL
+    /// operation head, so the author must write the two blocks as two rules.
+    #[test]
+    fn offline_lint_rejects_mixed_graphql_deny_rules() {
+        for (protocol, deny_rule) in [
+            (
+                "graphql",
+                r#"{ method: POST, path: "/graphql", operation_type: mutation }"#,
+            ),
+            (
+                "websocket",
+                r#"{ method: WEBSOCKET_TEXT, path: "/graphql", operation_type: mutation }"#,
+            ),
+        ] {
+            let errors = lint_errors(protocol, deny_rule);
+            assert!(
+                errors.iter().any(|e| e.contains("must not combine")),
+                "{protocol} mixed deny rule `{deny_rule}` must be rejected: {errors:?}"
+            );
+        }
+    }
+
     #[test]
     fn parse_deny_rules_from_yaml() {
         let yaml = r#"
@@ -6501,6 +6744,40 @@ network_policies:
     }
 
     #[test]
+    fn validate_sql_enforcement_ignores_protocol_case() {
+        for protocol in ["sql", "SQL", "Sql"] {
+            let yaml = format!(
+                "version: 1\nnetwork_policies:\n  db:\n    endpoints:\n      - {{ host: db.example.com, port: 5432, protocol: {protocol}, enforcement: enforce, access: full }}\n"
+            );
+            let policy = parse_sandbox_policy(&yaml).unwrap();
+            let errors = validate_sandbox_policy(&policy)
+                .expect_err("SQL endpoints cannot use enforce mode");
+            assert!(
+                format!("{errors:?}").contains("SQL enforcement requires full SQL parsing"),
+                "protocol {protocol}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_graphql_operation_type_ignores_protocol_case() {
+        for protocol in ["graphql", "GRAPHQL", "GraphQL"] {
+            let yaml = format!(
+                "version: 1\nnetwork_policies:\n  api:\n    endpoints:\n      - host: api.example.com\n        port: 443\n        protocol: {protocol}\n        rules:\n          - allow: {{ operation_type: bogus }}\n"
+            );
+            let policy = parse_sandbox_policy(&yaml).unwrap();
+            let errors = validate_sandbox_policy(&policy)
+                .expect_err("GraphQL rules need a known operation type");
+            assert!(
+                format!("{errors:?}").contains(
+                    "rules[0].allow.operation_type must be query, mutation, subscription, or *"
+                ),
+                "protocol {protocol}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn round_trip_preserves_websocket_credential_rewrite() {
         let yaml = r"
 version: 1
@@ -6525,6 +6802,109 @@ network_policies:
         assert_eq!(ep.protocol, "websocket");
         assert!(ep.websocket_credential_rewrite);
         assert!(yaml_out.contains("websocket_credential_rewrite: true"));
+    }
+
+    #[test]
+    fn upstream_correlation_requires_inspection() {
+        for protocol in ["", "tcp"] {
+            for field in ["forward_request_id", "forward_trace_context"] {
+                let policy = parse_sandbox_policy(&format!(
+                    r#"
+version: 1
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: example.com
+        port: 443
+        protocol: "{protocol}"
+        {field}: true
+"#
+                ))
+                .unwrap();
+                let errors = validate_sandbox_policy(&policy).unwrap_err();
+                assert!(
+                    errors.iter().any(|error| error.to_string().contains(field)),
+                    "{errors:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plaintext_credentials_opt_in_is_limited_to_http_endpoints() {
+        let policy = |settings: &str| {
+            parse_sandbox_policy(&format!(
+                r"
+version: 1
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: example.com
+        port: 8080
+        allow_plaintext_credentials: true
+{settings}"
+            ))
+            .unwrap()
+        };
+
+        let l4 = policy("");
+        assert!(validate_sandbox_policy(&l4).is_ok());
+        let rendered = serialize_sandbox_policy(&l4).unwrap();
+        assert!(rendered.contains("allow_plaintext_credentials: true"));
+        let reparsed = parse_sandbox_policy(&rendered).unwrap();
+        assert!(reparsed.network_policies["api"].endpoints[0].allow_plaintext_credentials);
+
+        for protocol in ["rest", "graphql", "json-rpc", "mcp", "websocket"] {
+            let inspected = policy(&format!("        protocol: {protocol}\n"));
+            let errors = validate_sandbox_policy(&inspected)
+                .err()
+                .unwrap_or_default();
+            assert!(
+                !errors
+                    .iter()
+                    .any(|error| error.to_string().contains("allow_plaintext_credentials")),
+                "{protocol}: {errors:?}"
+            );
+        }
+
+        for settings in [
+            "        protocol: tcp\n",
+            "        protocol: sql\n",
+            "        protocol: gopher\n",
+            "        tls: skip\n",
+            "        protocol: rest\n        access: full\n        tls: skip\n",
+        ] {
+            let errors = validate_sandbox_policy(&policy(settings)).unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.to_string().contains("allow_plaintext_credentials")),
+                "{settings}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round_trip_upstream_correlation() {
+        let yaml = r"
+version: 1
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: example.com
+        port: 443
+        protocol: rest
+        access: full
+        forward_request_id: true
+        forward_trace_context: true
+";
+        let parsed = parse_sandbox_policy(yaml).unwrap();
+        let rendered = serialize_sandbox_policy(&parsed).unwrap();
+        assert!(rendered.contains("forward_request_id: true"));
+        assert!(rendered.contains("forward_trace_context: true"));
     }
 
     #[test]
@@ -6599,6 +6979,7 @@ network_policies:
         assert!(!ep.websocket_credential_rewrite);
         assert!(!ep.request_body_credential_rewrite);
         assert!(!ep.allow_uninspected_credentials);
+        assert!(!ep.allow_plaintext_credentials);
         assert!(!ep.provider_credentialed);
     }
 

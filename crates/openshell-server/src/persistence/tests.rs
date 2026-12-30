@@ -88,6 +88,179 @@ async fn postgres_object_stamps_are_batched_and_scoped() {
     schema.drop_schema().await;
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL; run mise run test:rust:postgres"]
+async fn postgres_sandbox_service_selector_uses_label_index() {
+    use sqlx::Connection;
+
+    let schema = super::test_postgres::TestSchema::create("service_labels").await;
+    let store = schema.connect_store().await;
+    let mut connection = sqlx::PgConnection::connect(schema.url()).await.unwrap();
+    // Two endpoints per sandbox, with the same sandbox names in both workspaces.
+    sqlx::query(
+        r"
+INSERT INTO objects (object_type, id, name, workspace, payload, created_at_ms, updated_at_ms, labels)
+SELECT 'service_endpoint', 'endpoint-' || i, 'endpoint-' || i,
+       CASE WHEN i % 2 = 0 THEN 'team-a' ELSE 'team-b' END,
+       decode(repeat('ab', 256), 'hex'), i, i,
+       jsonb_build_object('sandbox', 'sandbox-' || (i / 4))
+FROM generate_series(0, 7999) AS i
+",
+    )
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    sqlx::query("VACUUM ANALYZE objects")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+
+    let query = ObjectListQuery::WorkspaceSelector {
+        workspace: "team-a",
+        label_selector: "sandbox=sandbox-1000",
+    };
+    let first = store
+        .list_object_page("service_endpoint", query, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(first.records.len(), 1);
+    assert_eq!(first.records[0].id, "endpoint-4000");
+    let second = store
+        .list_object_page(
+            "service_endpoint",
+            query,
+            Some(first.next_cursor.as_ref().unwrap()),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.records.len(), 1);
+    assert_eq!(second.records[0].id, "endpoint-4002");
+    assert!(second.next_cursor.is_none());
+    let additional_filter = store
+        .list_object_page(
+            "service_endpoint",
+            ObjectListQuery::WorkspaceSelector {
+                workspace: "team-a",
+                label_selector: "sandbox=sandbox-1000,other=absent",
+            },
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(additional_filter.records.is_empty());
+
+    // SQLx reuses prepared statements: the index must work for generic plans,
+    // where the object type and JSON selector are parameters rather than constants.
+    sqlx::query("SET plan_cache_mode = force_generic_plan")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    let builder =
+        super::postgres::PostgresStore::object_page_query("service_endpoint", query, None, 1025)
+            .unwrap();
+    // The SQL comes only from the production builder; values remain parameters.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "PREPARE sandbox_services AS {}",
+        builder.sql().as_str()
+    )))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    let plan: serde_json::Value = sqlx::query_scalar(
+        r#"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+EXECUTE sandbox_services('service_endpoint', 'team-a', 'sandbox-1000', '{"sandbox":"sandbox-1000"}', 1025)"#,
+    )
+    .fetch_one(&mut connection)
+    .await
+    .unwrap();
+    let root = &plan[0]["Plan"];
+    assert_eq!(root["Actual Rows"], 2);
+    let mut nodes = vec![root];
+    let mut indexed = false;
+    while let Some(node) = nodes.pop() {
+        indexed |= node["Index Name"] == "objects_sandbox_page_idx";
+        if let Some(children) = node["Plans"].as_array() {
+            nodes.extend(children);
+        }
+    }
+    assert!(indexed, "sandbox selector must use the label index: {plan}");
+    assert!(
+        root["Shared Hit Blocks"].as_u64().unwrap() + root["Shared Read Blocks"].as_u64().unwrap()
+            < 128,
+        "fetching two endpoints must not scan the workspace: {plan}"
+    );
+
+    connection.close().await.unwrap();
+    store.close().await;
+    schema.drop_schema().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL"]
+async fn postgres_fallback_hostname_lookup_uses_its_index() {
+    use sqlx::Connection;
+
+    let schema = super::test_postgres::TestSchema::create("fallback_index").await;
+    let store = schema.connect_store().await;
+    let mut connection = sqlx::PgConnection::connect(schema.url()).await.unwrap();
+    sqlx::raw_sql(
+        r"
+INSERT INTO objects (object_type, id, name, workspace, payload, created_at_ms, updated_at_ms, labels)
+SELECT 'service_endpoint', 'endpoint-' || i, 'endpoint-' || i, 'default',
+       decode(repeat('ab', 256), 'hex'), i, i,
+       jsonb_build_object('service-fallback-hostname', 'route-' || i)
+FROM generate_series(0, 7999) AS i;
+ANALYZE objects;
+SET plan_cache_mode = force_generic_plan;
+",
+    )
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "PREPARE fallback_route AS {}",
+        super::postgres::SERVICE_FALLBACK_HOSTNAME_QUERY
+    )))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    let plan: serde_json::Value = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE fallback_route('route-4000')",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .unwrap();
+    let root = &plan[0]["Plan"];
+    assert_eq!(root["Actual Rows"], 1);
+    assert_eq!(
+        root["Plans"][0]["Index Name"], "objects_service_fallback_hostname_idx",
+        "{plan}"
+    );
+    assert!(
+        root["Shared Hit Blocks"].as_u64().unwrap() + root["Shared Read Blocks"].as_u64().unwrap()
+            < 16,
+        "{plan}"
+    );
+    let collision = store
+        .put_if(
+            "service_endpoint",
+            "collision",
+            "collision",
+            "other-workspace",
+            b"",
+            Some(r#"{"service-fallback-hostname":"route-4000"}"#),
+            super::WriteCondition::MustCreate,
+        )
+        .await
+        .unwrap_err();
+    assert!(collision.is_unique_violation_on(crate::service_routing::FALLBACK_HOSTNAME_INDEX));
+    connection.close().await.unwrap();
+    store.close().await;
+    schema.drop_schema().await;
+}
+
 /// A failed store call must be visible as a failure in the trace, not as a
 /// span that merely happened to return nothing.
 #[tokio::test]
@@ -185,7 +358,7 @@ async fn store_spans_record_what_they_touched_as_attributes() {
         .await;
     let by_name = traced.span_with("store.get_by_name", "object.name", "my-sandbox");
     assert_eq!(
-        test_exporter::attribute(&by_name, "object_type").as_deref(),
+        openshell_otel_test_support::span_attribute(&by_name, "object_type").as_deref(),
         Some("sandbox"),
         "the span records which type it queried"
     );
@@ -242,6 +415,109 @@ async fn sqlite_connect_runs_embedded_migrations() {
 
     let records = store.list("sandbox", "default", 10, 0).await.unwrap();
     assert!(records.is_empty());
+}
+
+#[test]
+fn embedded_migration_versions_are_unique() {
+    for (backend, migrator) in [
+        ("postgres", sqlx::migrate!("./migrations/postgres")),
+        ("sqlite", sqlx::migrate!("./migrations/sqlite")),
+    ] {
+        let mut versions = std::collections::HashSet::new();
+        for migration in migrator.iter() {
+            assert!(
+                versions.insert(migration.version),
+                "{backend} has duplicate migration version {}",
+                migration.version
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL"]
+async fn postgres_provisioning_journal_migrates_fresh_and_main_schemas() {
+    for upgrade in [false, true] {
+        let schema = super::test_postgres::TestSchema::create("journal_migration").await;
+        let pool = sqlx::PgPool::connect(schema.url()).await.unwrap();
+        let sandbox = Sandbox {
+            metadata: Some(ProtoObjectMeta {
+                id: "migration-sandbox".into(),
+                name: "migration-sandbox".into(),
+                workspace: "default".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        if upgrade {
+            // Main already owns PostgreSQL version 13. Seed its schema and
+            // migration checksums before connecting the logging gateway.
+            sqlx::migrate!("./migrations/postgres")
+                .run_to(13, &pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO objects (object_type, id, name, workspace, payload, created_at_ms, updated_at_ms) VALUES ('sandbox', 'migration-sandbox', 'migration-sandbox', 'default', $1, 0, 0)")
+                .bind(sandbox.encode_to_vec())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let store = schema.connect_store().await;
+        let versions: Vec<i64> = sqlx::query_scalar(
+            "SELECT version FROM _sqlx_migrations WHERE version IN (13, 14) AND success ORDER BY version",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(versions, [13, 14]);
+        let index: Option<String> =
+            sqlx::query_scalar("SELECT to_regclass('objects_service_fallback_hostname_idx')::text")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            index.as_deref(),
+            Some("objects_service_fallback_hostname_idx")
+        );
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sandbox_provisioning_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(events, 0);
+        if upgrade {
+            let retained = store
+                .get_message::<Sandbox>("migration-sandbox")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(retained.metadata.unwrap().name, "migration-sandbox");
+        } else {
+            store.put_message(&sandbox).await.unwrap();
+        }
+        assert!(
+            store
+                .journal_provisioning_event(
+                    "migration-sandbox",
+                    &openshell_core::proto::PlatformEvent {
+                        reason: "Scheduled".into(),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .provisioning_events("migration-sandbox")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        store.close().await;
+        pool.close().await;
+        schema.drop_schema().await;
+    }
 }
 
 #[tokio::test]
@@ -3189,9 +3465,9 @@ async fn store_operations_export_spans_with_parents() {
             )
         });
 
-    test_exporter::assert_has_parent(child);
+    openshell_otel_test_support::assert_has_parent(child);
     assert_eq!(
-        test_exporter::attribute(child, "object_type").as_deref(),
+        openshell_otel_test_support::span_attribute(child, "object_type").as_deref(),
         Some("sandbox"),
         "the store span records what it queried"
     );

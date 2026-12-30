@@ -6,6 +6,8 @@
 //! The relay parses only client-to-server frames. Server-to-client bytes stay
 //! raw passthrough so inspection and rewriting cannot expose response payloads.
 
+use crate::l7::graphql::wire::{self, Shape, WS_FIELDS};
+use crate::l7::json_keys::json_fields;
 use crate::l7::relay::{L7EvalContext, evaluate_l7_in_scope};
 use crate::l7::{EnforcementMode, L7Decision, L7RequestInfo};
 use crate::metrics::{Outcome, Scope, Stage, Timer};
@@ -626,6 +628,7 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut fragments = FragmentState::None;
+    let mut binary_decision = None;
     let mut close_seen = false;
     loop {
         let assembly = match &fragments {
@@ -824,6 +827,16 @@ where
                         WebSocketTerminationCause::PolicyDenial,
                         miette!("websocket binary frame denied for credentialed endpoint"),
                     ));
+                }
+                if let Some(inspector) = &options.inspector {
+                    check_binary_message(
+                        host,
+                        port,
+                        options.policy_name,
+                        inspector,
+                        &mut binary_decision,
+                    )?;
+                    ensure_generation_current(host, port, options)?;
                 }
                 let initial_size = usize::try_from(frame.payload_len).unwrap_or(usize::MAX);
                 let coverage = options
@@ -1405,6 +1418,75 @@ fn emit_uninspected_credential_denial(host: &str, port: u16, policy_name: &str, 
     crate::l7::emit_uninspected_credential_finding(host, policy_name, surface);
 }
 
+fn check_binary_message(
+    host: &str,
+    port: u16,
+    policy_name: &str,
+    inspector: &InspectionOptions<'_>,
+    cached: &mut Option<(String, L7Decision)>,
+) -> WebSocketRelayResult<()> {
+    // The grant depends only on the upgrade and the tunnel's pinned policy.
+    let (target, decision) = if let Some(entry) = cached {
+        entry
+    } else {
+        // The forward proxy retains the raw path for credential binding.
+        // Match the same redacted GET target that authorized the upgrade.
+        let target = openshell_core::secrets::redact_target_for_policy(&inspector.target)
+            .map_err(|error| terminate(WebSocketTerminationCause::PolicyDenial, miette!(error)))?;
+        let upgrade = L7RequestInfo {
+            is_websocket: true,
+            action: "GET".into(),
+            target,
+            query_params: inspector.query_params.clone(),
+            graphql: None,
+            jsonrpc: None,
+        };
+        let policies = inspector
+            .engine
+            .websocket_upgrade_only_policies(&inspector.ctx.policy_context(), &upgrade)
+            .map_err(|error| {
+                let cause = if error.is::<crate::policy_types::StalePolicyGeneration>() {
+                    WebSocketTerminationCause::PolicyReload
+                } else {
+                    WebSocketTerminationCause::PolicyDenial
+                };
+                terminate(cause, error)
+            })?;
+        let decision = if policies.is_empty() {
+            L7Decision::allow(Vec::new())
+        } else {
+            L7Decision::deny(
+                "WebSocket read-only access permits the upgrade only",
+                policies,
+            )
+        };
+        cached.insert((upgrade.target, decision))
+    };
+    if decision.allowed {
+        return Ok(());
+    }
+    let enforce = inspector.enforcement == EnforcementMode::Enforce;
+    emit_websocket_l7_event(
+        host,
+        port,
+        websocket_rule(policy_name, Some(decision))
+            .with_policy_generation(inspector.engine.captured_generation()),
+        Some(decision),
+        "WEBSOCKET_BINARY",
+        target,
+        if enforce { "deny" } else { "audit" },
+        &decision.reason,
+        None,
+    );
+    if enforce {
+        return Err(terminate(
+            WebSocketTerminationCause::PolicyDenial,
+            miette!("websocket binary message denied by policy"),
+        ));
+    }
+    Ok(())
+}
+
 fn inspect_websocket_text_message(
     host: &str,
     port: u16,
@@ -1417,6 +1499,7 @@ fn inspect_websocket_text_message(
     }
 
     let request_info = L7RequestInfo {
+        is_websocket: true,
         action: "WEBSOCKET_TEXT".to_string(),
         target: inspector.target.clone(),
         query_params: inspector.query_params.clone(),
@@ -1442,7 +1525,8 @@ fn inspect_websocket_text_message(
         websocket_rule(policy_name, Some(&l7_decision))
             .with_policy_generation(inspector.engine.captured_generation()),
         Some(&l7_decision),
-        &request_info,
+        &request_info.action,
+        &request_info.target,
         decision,
         &l7_decision.reason,
         None,
@@ -1465,19 +1549,13 @@ fn inspect_graphql_websocket_message(
 ) -> WebSocketRelayResult<()> {
     match classify_graphql_websocket_message(text) {
         GraphqlWebSocketMessage::Control { message_type } => {
-            let request_info = L7RequestInfo {
-                action: "WEBSOCKET_CONTROL".to_string(),
-                target: inspector.target.clone(),
-                query_params: inspector.query_params.clone(),
-                graphql: None,
-                jsonrpc: None,
-            };
             emit_websocket_l7_event(
                 host,
                 port,
                 websocket_rule(policy_name, None),
                 None,
-                &request_info,
+                "WEBSOCKET_CONTROL",
+                &inspector.target,
                 "allow",
                 &format!("GraphQL WebSocket control message {message_type}"),
                 None,
@@ -1489,6 +1567,7 @@ fn inspect_graphql_websocket_message(
             graphql,
         } => {
             let request_info = L7RequestInfo {
+                is_websocket: true,
                 action: "WEBSOCKET_TEXT".to_string(),
                 target: inspector.target.clone(),
                 query_params: inspector.query_params.clone(),
@@ -1530,7 +1609,8 @@ fn inspect_graphql_websocket_message(
                         .with_policy_generation(inspector.engine.captured_generation())
                 },
                 Some(&l7_decision),
-                &request_info,
+                &request_info.action,
+                &request_info.target,
                 decision,
                 &reason,
                 Some(&graphql),
@@ -1558,51 +1638,49 @@ enum GraphqlWebSocketMessage {
 }
 
 fn classify_graphql_websocket_message(text: &str) -> GraphqlWebSocketMessage {
-    let value = match serde_json::from_str::<serde_json::Value>(text) {
+    let value = match wire::decode(text.as_bytes(), Shape::WebSocket) {
         Ok(value) => value,
         Err(err) => {
-            return GraphqlWebSocketMessage::Operation {
-                message_type: "unknown".to_string(),
-                graphql: graphql_error(format!(
-                    "GraphQL WebSocket message is not valid JSON: {err}"
-                )),
-            };
+            return invalid_graphql_message(
+                "unknown",
+                format!("invalid GraphQL WebSocket message: {err}"),
+            );
         }
     };
     let Some(obj) = value.as_object() else {
-        return GraphqlWebSocketMessage::Operation {
-            message_type: "unknown".to_string(),
-            graphql: graphql_error("GraphQL WebSocket message must be a JSON object"),
-        };
+        return invalid_graphql_message(
+            "unknown",
+            "GraphQL WebSocket message must be a JSON object",
+        );
     };
-    let Some(message_type) = obj.get("type").and_then(serde_json::Value::as_str) else {
-        return GraphqlWebSocketMessage::Operation {
-            message_type: "unknown".to_string(),
-            graphql: graphql_error("GraphQL WebSocket message missing string type"),
-        };
+    let [message_type, id, payload] = match json_fields(obj, WS_FIELDS) {
+        Ok(fields) => fields,
+        Err(name) => {
+            return invalid_graphql_message(
+                "unknown",
+                format!("noncanonical alias for GraphQL WebSocket field {name:?}"),
+            );
+        }
     };
-
+    let Some(message_type) = message_type.and_then(serde_json::Value::as_str) else {
+        return invalid_graphql_message("unknown", "GraphQL WebSocket message missing string type");
+    };
     match message_type {
-        "subscribe" | "start" => {
-            if obj
-                .get("id")
+        kind if wire::is_websocket_operation(kind) => {
+            if id
                 .and_then(serde_json::Value::as_str)
                 .is_none_or(str::is_empty)
             {
-                return GraphqlWebSocketMessage::Operation {
-                    message_type: message_type.to_string(),
-                    graphql: graphql_error(
-                        "GraphQL WebSocket operation message missing non-empty id",
-                    ),
-                };
+                return invalid_graphql_message(
+                    message_type,
+                    "GraphQL WebSocket operation message missing non-empty id",
+                );
             }
-            let Some(payload) = obj.get("payload").filter(|value| value.is_object()) else {
-                return GraphqlWebSocketMessage::Operation {
-                    message_type: message_type.to_string(),
-                    graphql: graphql_error(
-                        "GraphQL WebSocket operation message missing object payload",
-                    ),
-                };
+            let Some(payload) = payload.filter(|value| value.is_object()) else {
+                return invalid_graphql_message(
+                    message_type,
+                    "GraphQL WebSocket operation message missing object payload",
+                );
             };
             GraphqlWebSocketMessage::Operation {
                 message_type: message_type.to_string(),
@@ -1614,19 +1692,23 @@ fn classify_graphql_websocket_message(text: &str) -> GraphqlWebSocketMessage {
                 message_type: message_type.to_string(),
             }
         }
-        _ => GraphqlWebSocketMessage::Operation {
-            message_type: message_type.to_string(),
-            graphql: graphql_error(format!(
-                "unsupported GraphQL WebSocket client message type {message_type:?}"
-            )),
-        },
+        _ => invalid_graphql_message(
+            message_type,
+            format!("unsupported GraphQL WebSocket client message type {message_type:?}"),
+        ),
     }
 }
 
-fn graphql_error(message: impl Into<String>) -> crate::l7::graphql::GraphqlRequestInfo {
-    crate::l7::graphql::GraphqlRequestInfo {
-        operations: Vec::new(),
-        error: Some(message.into()),
+fn invalid_graphql_message(
+    message_type: &str,
+    detail: impl Into<String>,
+) -> GraphqlWebSocketMessage {
+    GraphqlWebSocketMessage::Operation {
+        message_type: message_type.to_string(),
+        graphql: crate::l7::graphql::GraphqlRequestInfo {
+            operations: Vec::new(),
+            error: Some(detail.into()),
+        },
     }
 }
 
@@ -2104,7 +2186,8 @@ fn emit_websocket_l7_event(
     port: u16,
     rule: FirewallRule,
     l7_decision: Option<&L7Decision>,
-    request_info: &L7RequestInfo,
+    action: &str,
+    target: &str,
     decision: &str,
     reason: &str,
     graphql: Option<&crate::l7::graphql::GraphqlRequestInfo>,
@@ -2135,8 +2218,7 @@ fn emit_websocket_l7_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .firewall_rule_value(rule);
     let event = builder.message(format!(
-        "WEBSOCKET_L7_REQUEST {decision} {} {host}:{port}{}{} reason={reason}",
-        request_info.action, request_info.target, summary
+        "WEBSOCKET_L7_REQUEST {decision} {action} {host}:{port}{target}{summary} reason={reason}"
     ));
     let event = match l7_decision {
         Some(l7_decision) => event
@@ -2335,7 +2417,7 @@ network_policies:
             r#"{"type":"connection_init"}"#.to_string(),
         ];
 
-        let capture = crate::test_support::request_tracing::RequestTracing::new(None);
+        let capture = crate::test_support::request_tracing::request_tracing(None);
         tracing::subscriber::with_default(capture.subscriber(), || {
             for message in &messages {
                 inspect_websocket_text_message(
@@ -3206,9 +3288,26 @@ network_policies:
     async fn run_client_to_server_with_graphql_policy(
         input: Vec<u8>,
         resolver: Option<&SecretResolver>,
+        enforcement: EnforcementMode,
     ) -> Result<Vec<u8>> {
-        let engine = OpaEngine::from_strings(TEST_POLICY, GRAPHQL_WS_POLICY)
-            .expect("GraphQL WebSocket policy should load");
+        run_client_to_server_with_policy(
+            input,
+            resolver,
+            enforcement,
+            GRAPHQL_WS_POLICY,
+            "/graphql",
+        )
+        .await
+    }
+
+    async fn run_client_to_server_with_policy(
+        input: Vec<u8>,
+        resolver: Option<&SecretResolver>,
+        enforcement: EnforcementMode,
+        policy: &str,
+        target: &str,
+    ) -> Result<Vec<u8>> {
+        let engine = OpaEngine::from_strings(TEST_POLICY, policy).expect("WebSocket policy");
         let network_input = NetworkInput {
             host: "realtime.graphql.test".into(),
             port: 443,
@@ -3217,12 +3316,12 @@ network_policies:
             ancestors: vec![],
             cmdline_paths: vec![],
         };
-        let generation = engine
-            .evaluate_network_action_with_generation(&network_input)
-            .expect("network action should evaluate")
-            .1;
+        let authorization = engine
+            .authorize_egress(&network_input)
+            .expect("network policy");
+        let config = crate::l7::parse_l7_config(&authorization.endpoint_configs[0]).unwrap();
         let tunnel_engine = engine
-            .clone_engine_for_tunnel(generation)
+            .clone_engine_for_tunnel(authorization.generation)
             .expect("tunnel engine");
         let ctx = L7EvalContext {
             host: "realtime.graphql.test".into(),
@@ -3246,14 +3345,14 @@ network_policies:
             resolver,
             generation_guard: Some(tunnel_engine.generation_guard()),
             provider_credentials: None,
-            target: "/graphql",
+            target,
             inspector: Some(InspectionOptions {
                 engine: &tunnel_engine,
                 ctx: &ctx,
-                enforcement: EnforcementMode::Enforce,
-                target: "/graphql".to_string(),
+                enforcement,
+                target: target.into(),
                 query_params: HashMap::new(),
-                graphql_policy: true,
+                graphql_policy: config.websocket_graphql_policy,
             }),
             compression: WebSocketCompression::None,
             middleware_session: None,
@@ -3272,9 +3371,14 @@ network_policies:
 
         let mut output = Vec::new();
         upstream_read.read_to_end(&mut output).await.unwrap();
-        result
-            .map(|_| output)
-            .map_err(|termination| termination.error)
+        if let Err(termination) = result {
+            assert!(
+                output.is_empty(),
+                "rejected WebSocket frame reached upstream"
+            );
+            return Err(termination.error);
+        }
+        Ok(output)
     }
 
     async fn run_client_to_server_compressed(input: Vec<u8>) -> Result<Vec<u8>> {
@@ -3582,6 +3686,121 @@ network_policies:
             "later work must have waited behind the saturated budget"
         );
         drop(clients);
+    }
+
+    #[track_caller]
+    fn graphql_websocket_rejection(text: &str) -> String {
+        let GraphqlWebSocketMessage::Operation { graphql, .. } =
+            classify_graphql_websocket_message(text)
+        else {
+            panic!("classified a rejected message as control: {text}");
+        };
+        assert!(graphql.operations.is_empty(), "{text}: {graphql:?}");
+        graphql
+            .error
+            .unwrap_or_else(|| panic!("accepted malformed GraphQL message: {text}"))
+    }
+
+    #[test]
+    fn graphql_websocket_rejects_duplicate_control_and_operation_selectors() {
+        for text in [
+            r#"{"type":"subscribe","t\u0079pe":"ping","id":"1","payload":{"query":"mutation { mark }"}}"#,
+            r#"{"type":"subscribe","id":null,"id":"1","payload":{"query":"{ viewer }"}}"#,
+            r#"{"payload":{"query":"mutation { mark }"},"payload":{"query":"{ viewer }"},"type":"start","id":"1"}"#,
+            r#"{"payload":{"query":"mutation { mark }","query":null,"id":"A"},"id":"1","type":"subscribe"}"#,
+            r#"{"type":"start","id":"1","payload":{"id":"A","extensions":{"persistedQuery":{"SHA256HASH":"B"}},"extensions":{}}}"#,
+        ] {
+            assert!(
+                graphql_websocket_rejection(text).contains("duplicate GraphQL"),
+                "{text}"
+            );
+        }
+        for control in [
+            r#"{"payload":{"query":1,"query":2,"extensions":{},"extensions":{}},"type":"ping"}"#,
+            r#"{"type":"connection_init","payload":{"query":1,"query":2}}"#,
+        ] {
+            assert!(matches!(
+                classify_graphql_websocket_message(control),
+                GraphqlWebSocketMessage::Control { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn ghsa_l7_graphql_websocket_rejects_wrapper_aliases() {
+        for (text, field) in [
+            (
+                r#"{"type":"connection_init","Type":"subscribe","id":"1","payload":{"query":"mutation { deleteAll }"}}"#,
+                "type",
+            ),
+            (r#"{"Type":"connection_init","payload":{}}"#, "type"),
+            (
+                r#"{"type":"connection_init","Payload":{"query":"mutation { deleteAll }"}}"#,
+                "payload",
+            ),
+            (
+                r#"{"type":"subscribe","id":"1","payload":{"query":"{ viewer }"},"Payload":{"query":"mutation { deleteAll }"}}"#,
+                "payload",
+            ),
+            (
+                r#"{"type":"subscribe","id":"1","ID":"2","payload":{"query":"{ viewer }"}}"#,
+                "id",
+            ),
+            (
+                r#"{"type":"connection_init","\u0054ype":"subscribe"}"#,
+                "type",
+            ),
+        ] {
+            assert_eq!(
+                graphql_websocket_rejection(text),
+                format!("noncanonical alias for GraphQL WebSocket field {field:?}"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn ghsa_l7_graphql_websocket_rejects_ambiguous_operation_payloads() {
+        for message_type in ["subscribe", "start"] {
+            for (payload, reason) in [
+                (
+                    r#"{"query":"{ viewer }","Query":"mutation { deleteAll }"}"#,
+                    "noncanonical alias",
+                ),
+                (
+                    r#"{"query":"query Read { viewer }","OperationName":"Read"}"#,
+                    "noncanonical alias",
+                ),
+                (
+                    r#"{"query":"{ viewer }","extensions":{"perſistedQuery":{"sha256Hash":"other"}}}"#,
+                    "noncanonical alias",
+                ),
+                (r#"{"id":"A","documentId":"B"}"#, "must not be combined"),
+                (r#"{"query":"{ viewer }","id":"B"}"#, "must not be combined"),
+            ] {
+                let text = format!(r#"{{"type":"{message_type}","id":"1","payload":{payload}}}"#);
+                let error = graphql_websocket_rejection(&text);
+                assert!(error.contains(reason), "{text}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn ghsa_l7_graphql_websocket_preserves_opaque_payloads() {
+        let control = r#"{"type":"connection_init","payload":{"type":"data","Type":"data","Query":"data","extenſions":{},"progressTo\u212aen":1}}"#;
+        assert!(matches!(
+            classify_graphql_websocket_message(control),
+            GraphqlWebSocketMessage::Control { .. }
+        ));
+        let operation = r#"{"\u0074ype":"subscribe","id":"1","payload":{"\u0071uery":"{ viewer }","variables":{"query":"one","Query":"two","extenſions":{}},"extensions":{"vendor":{"PersistedQuery":"data"}}}}"#;
+        let GraphqlWebSocketMessage::Operation { graphql, .. } =
+            classify_graphql_websocket_message(operation)
+        else {
+            panic!("expected a GraphQL operation: {operation}");
+        };
+        assert!(graphql.error.is_none(), "{graphql:?}");
+        assert_eq!(graphql.operations.len(), 1);
+        assert_eq!(graphql.operations[0].fields, ["viewer"]);
     }
 
     #[test]
@@ -5447,13 +5666,55 @@ network_policies:
     }
 
     #[tokio::test]
+    async fn ghsa_l7_graphql_websocket_aliases_never_reach_upstream() {
+        let cases = [
+            (
+                r#"{"type":"subscribe","id":"1","payload":{"query":"subscription NewMessages { messageAdded }"}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"connection_init","payload":{"type":"data","Type":"data","query":"one","Query":"two","extenſions":{}}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"connection_init","Type":"subscribe","id":"1","payload":{"query":"query Admin { adminAuditLog }"}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"subscribe","id":"1","payload":{"query":"subscription NewMessages { messageAdded }","Query":"query Admin { adminAuditLog }"}}"#,
+                false,
+            ),
+        ];
+        for enforcement in [EnforcementMode::Enforce, EnforcementMode::Audit] {
+            for (payload, allowed) in cases {
+                let frame = masked_frame(true, OPCODE_TEXT, payload.as_bytes());
+                let result =
+                    run_client_to_server_with_graphql_policy(frame.clone(), None, enforcement)
+                        .await;
+                if allowed {
+                    assert_eq!(result.unwrap(), frame, "{enforcement:?}: {payload}");
+                } else {
+                    let error = result.expect_err("protocol alias must be rejected");
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("websocket GraphQL message denied"),
+                        "{enforcement:?}: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn graphql_websocket_policy_allows_subscription_operation() {
         let payload = r#"{"type":"subscribe","id":"1","payload":{"query":"subscription NewMessages { messageAdded }"}}"#;
         let frame = masked_frame(true, OPCODE_TEXT, payload.as_bytes());
 
-        let output = run_client_to_server_with_graphql_policy(frame.clone(), None)
-            .await
-            .expect("allowed subscription should relay");
+        let output =
+            run_client_to_server_with_graphql_policy(frame.clone(), None, EnforcementMode::Enforce)
+                .await
+                .expect("allowed subscription should relay");
 
         assert_eq!(output, frame);
         assert_eq!(decode_masked_text_frame(&output), payload);
@@ -5465,7 +5726,7 @@ network_policies:
             r#"{"type":"subscribe","id":"1","payload":{"query":"query Admin { adminAuditLog }"}}"#;
         let frame = masked_frame(true, OPCODE_TEXT, payload.as_bytes());
 
-        let err = run_client_to_server_with_graphql_policy(frame, None)
+        let err = run_client_to_server_with_graphql_policy(frame, None, EnforcementMode::Enforce)
             .await
             .expect_err("unlisted field should be denied");
 
@@ -5484,9 +5745,13 @@ network_policies:
         );
         let frame = masked_frame(true, OPCODE_TEXT, payload.as_bytes());
 
-        let output = run_client_to_server_with_graphql_policy(frame, Some(&resolver))
-            .await
-            .expect("control message should relay after credential rewrite");
+        let output = run_client_to_server_with_graphql_policy(
+            frame,
+            Some(&resolver),
+            EnforcementMode::Enforce,
+        )
+        .await
+        .expect("control message should relay after credential rewrite");
 
         let rewritten = decode_masked_text_frame(&output);
         assert_eq!(
@@ -5646,6 +5911,82 @@ network_policies:
     }
 
     #[tokio::test]
+    async fn read_only_websocket_closes_before_forwarding_a_single_binary_frame() {
+        // A broader read-write REST endpoint admits the same GET, but it does
+        // not serve WebSocket traffic, so it must not lift the limit.
+        for fallback in [
+            "",
+            "- {host: feed.test, port: 443, path: /**, protocol: rest, access: read-write, enforcement: enforce}",
+        ] {
+            read_only_websocket_refuses_binary(fallback).await;
+        }
+    }
+
+    async fn read_only_websocket_refuses_binary(fallback: &str) {
+        let policy = format!(
+            "
+network_policies:
+  feed:
+    endpoints:
+      - {{host: feed.test, port: 443, path: /feed, protocol: websocket, access: read-only, enforcement: enforce}}
+      {fallback}
+    binaries: [{{path: /usr/bin/node}}]
+"
+        );
+        let engine = OpaEngine::from_strings(TEST_POLICY, &policy).expect("WebSocket policy");
+        let tunnel = engine
+            .clone_engine_for_tunnel(engine.current_generation())
+            .expect("tunnel engine");
+        let ctx = L7EvalContext {
+            host: "feed.test".into(),
+            port: 443,
+            policy_name: "feed".into(),
+            binary_path: "/usr/bin/node".into(),
+            ..Default::default()
+        };
+        let options = RelayOptions {
+            policy_name: &ctx.policy_name,
+            generation_guard: Some(tunnel.generation_guard()),
+            inspector: Some(InspectionOptions {
+                engine: &tunnel,
+                ctx: &ctx,
+                enforcement: EnforcementMode::Enforce,
+                target: "/feed".into(),
+                query_params: HashMap::new(),
+                graphql_policy: false,
+            }),
+            ..relay_options_with_budget(WebSocketAssemblyBudget::default())
+        };
+        let (mut client, mut relay_client) = tokio::io::duplex(128);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(128);
+        client
+            .write_all(&masked_frame(true, OPCODE_BINARY, b"data"))
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+
+        relay_with_options(
+            &mut relay_client,
+            &mut relay_upstream,
+            Vec::new(),
+            &ctx.host,
+            ctx.port,
+            options,
+        )
+        .await
+        .expect_err("read-only access must reject the binary message");
+
+        assert_eq!(
+            read_one_frame(&mut client).await,
+            unmasked_frame(OPCODE_CLOSE, &1008u16.to_be_bytes())
+        );
+        let close = read_one_frame(&mut upstream).await;
+        assert_eq!(close[0] & 0x0f, OPCODE_CLOSE);
+        assert_eq!(decode_masked_payload(&close), 1008u16.to_be_bytes());
+        assert_eq!(upstream.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn binary_frame_passes_through_unchanged() {
         let frame = masked_frame(true, OPCODE_BINARY, &[0, 1, 2, 3, 255]);
 
@@ -5654,6 +5995,76 @@ network_policies:
             .expect("binary frame should pass through");
 
         assert_eq!(output, frame);
+    }
+
+    #[tokio::test]
+    async fn binary_messages_use_the_presets_that_granted_the_upgrade() {
+        use tracing::instrument::WithSubscriber as _;
+
+        let _lock = openshell_otel_test_support::tracing_test_lock().await;
+        let capture = crate::test_support::request_tracing::request_tracing(None);
+        let primary =
+            "{host: realtime.graphql.test, port: 443, protocol: websocket, access: read-only}";
+        let placeholder = "/items/openshell:resolve:env:v9_TEST";
+        for (target, path, readonly_only) in [
+            ("/graphql", "/graphql", false),
+            ("/graphql", "/elsewhere", true),
+            (placeholder, placeholder, true),
+        ] {
+            let explicit = format!(
+                "{{host: realtime.graphql.test, port: 443, protocol: websocket, rules: [{{allow: {{method: GET, path: {path}}}}}]}}"
+            );
+            for (first, second) in [(primary, explicit.as_str()), (explicit.as_str(), primary)] {
+                let policy = format!(
+                    "
+network_policies:
+  graphql_ws:
+    endpoints: [{first}, {second}]
+    binaries: [{{path: /usr/bin/node}}]
+"
+                );
+                let frames = [
+                    masked_frame(false, OPCODE_BINARY, b"one"),
+                    masked_frame(true, OPCODE_CONTINUATION, b"two"),
+                ]
+                .concat();
+                for mode in [EnforcementMode::Enforce, EnforcementMode::Audit] {
+                    let result = run_client_to_server_with_policy(
+                        frames.clone(),
+                        None,
+                        mode,
+                        &policy,
+                        target,
+                    )
+                    .with_subscriber(capture.subscriber())
+                    .await;
+                    if readonly_only && mode == EnforcementMode::Enforce {
+                        let err =
+                            result.expect_err("read-only grant must refuse the first fragment");
+                        assert!(err.to_string().contains("binary message denied by policy"));
+                    } else {
+                        assert_eq!(result.unwrap(), frames);
+                    }
+                }
+            }
+        }
+        let decisions: Vec<_> = capture
+            .events
+            .json_events()
+            .into_iter()
+            .filter_map(|record| {
+                let message = record["message"].as_str()?;
+                if !message.contains(" WEBSOCKET_BINARY ") {
+                    return None;
+                }
+                assert_eq!(record["firewall_rule"]["name"], "graphql_ws");
+                assert!(record["firewall_rule"]["version"].is_string());
+                assert!(!message.contains(placeholder));
+                Some(message.split_whitespace().nth(1).unwrap().to_owned())
+            })
+            .collect();
+        capture.shutdown();
+        assert_eq!(decisions, ["deny", "audit"].repeat(4));
     }
 
     #[tokio::test]

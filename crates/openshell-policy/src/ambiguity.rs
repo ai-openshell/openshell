@@ -62,9 +62,10 @@ struct EndpointRef<'a> {
 /// remaining metadata, which must remain at least as restrictive.
 #[must_use]
 pub fn find_endpoint_ambiguities(policy: &SandboxPolicy) -> Vec<EndpointAmbiguity> {
-    let endpoints = policy
-        .network_policies
-        .iter()
+    let mut rules = policy.network_policies.iter().collect::<Vec<_>>();
+    rules.sort_by_key(|(key, _)| *key);
+    let endpoints = rules
+        .into_iter()
         .flat_map(|(key, rule)| {
             let policy_name = if rule.name.is_empty() {
                 key.as_str()
@@ -225,7 +226,7 @@ fn is_l7_protocol(protocol: &str) -> bool {
     !protocol.is_empty() && !is_explicit_tcp(protocol)
 }
 
-fn is_http_l7_protocol(protocol: &str) -> bool {
+pub fn is_http_l7_protocol(protocol: &str) -> bool {
     protocol.eq_ignore_ascii_case("rest")
         || protocol.eq_ignore_ascii_case("graphql")
         || protocol.eq_ignore_ascii_case("json-rpc")
@@ -412,6 +413,18 @@ fn request_pipeline_conflicts(left: &NetworkEndpoint, right: &NetworkEndpoint) -
         "allow_encoded_slash",
         &left.allow_encoded_slash,
         &right.allow_encoded_slash,
+    );
+    push_conflict(
+        &mut conflicts,
+        "forward_request_id",
+        &left.forward_request_id,
+        &right.forward_request_id,
+    );
+    push_conflict(
+        &mut conflicts,
+        "forward_trace_context",
+        &left.forward_trace_context,
+        &right.forward_trace_context,
     );
     conflicts.extend(credential_transform_conflicts(left, right));
     conflicts.extend(parser_option_conflicts(left, right));
@@ -1166,6 +1179,44 @@ mod tests {
     }
 
     #[test]
+    fn conflicts_are_reported_in_policy_key_order() {
+        let line = |left: &str, right: &str, values: &str| {
+            format!(
+                "network policies '{left}' endpoint[0] (example.com:443) and '{right}' endpoint[0] (example.com:443) overlap on port(s) 443 with conflicting metadata: tls={values}"
+            )
+        };
+        let expected = vec![
+            line("alpha", "beta", "0 vs 1"),
+            line("beta", "gamma", "1 vs 0"),
+            line("beta", "zeta", "1 vs 0"),
+        ];
+        // Each map gets its own random hasher, so build a fresh one per pass.
+        for _ in 0..32 {
+            let mut policy = SandboxPolicy::default();
+            for key in ["zeta", "beta", "gamma", "alpha"] {
+                let mut endpoint = endpoint("example.com", 443);
+                if key == "beta" {
+                    endpoint.tls = NetworkTlsMode::Skip as i32;
+                }
+                policy.network_policies.insert(
+                    key.to_string(),
+                    NetworkPolicyRule {
+                        name: key.to_string(),
+                        endpoints: vec![endpoint],
+                        ..Default::default()
+                    },
+                );
+            }
+
+            let rendered = find_endpoint_ambiguities(&policy)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            assert_eq!(rendered, expected);
+        }
+    }
+
+    #[test]
     fn exact_wildcard_tls_conflict_is_rejected() {
         let mut left = endpoint("*.example.com", 443);
         left.tls = NetworkTlsMode::Skip as i32;
@@ -1195,6 +1246,23 @@ mod tests {
                 .iter()
                 .any(|field| field.contains("allowed_ips"))
         );
+    }
+
+    #[test]
+    fn identical_routes_must_agree_on_upstream_correlation() {
+        let mut left = endpoint("api.example.com", 443);
+        left.protocol = "rest".into();
+        let mut right = left.clone();
+        right.forward_request_id = true;
+        right.forward_trace_context = true;
+        let ambiguities = find_endpoint_ambiguities(&policy_with(left, right));
+        for flag in ["forward_request_id", "forward_trace_context"] {
+            assert!(
+                ambiguities
+                    .iter()
+                    .any(|a| a.conflicts.iter().any(|field| field.contains(flag)))
+            );
+        }
     }
 
     #[test]

@@ -36,6 +36,7 @@ use http::StatusCode;
 use miette::{IntoDiagnostic, Result};
 use openshell_core::activity::{ActivitySender, try_record_activity};
 use openshell_core::denial::DenialEvent;
+use openshell_core::endpoint_path::RouteMiss;
 use openshell_core::endpoint_status::{
     EndpointObservationContext, EndpointObservationSender, EndpointResult,
 };
@@ -3064,6 +3065,18 @@ async fn handle_mediated_connection(
     }
 
     if policy_local_transparent {
+        // policy.local and openshell.local share one address; only the Host
+        // header tells them apart, and it is checked on every request.
+        // The switch first: with child sandboxes off, no header is read.
+        if let Some(ctx) = crate::gateway_mcp_door::open(policy_local_ctx.as_ref())
+            && method != "CONNECT"
+            && target.starts_with('/')
+            && crate::gateway_mcp_door::request_host(&buf[..used])
+                .is_some_and(|host| crate::gateway_mcp_door::is_door_host(&host))
+        {
+            return crate::gateway_mcp_door::handle(ctx, method, target, &buf[..used], &mut client)
+                .await;
+        }
         if !valid_policy_local_request(method, target, request) {
             respond(&mut client, b"HTTP/1.1 400 Bad Request\r\n\r\n").await?;
             return Ok(());
@@ -3109,6 +3122,11 @@ async fn handle_mediated_connection(
     let (raw_host, port) = parse_target(target)?;
     let host = normalize_host(&raw_host);
     let (host_lc, raw_host_lc) = (host.to_ascii_lowercase(), raw_host.to_ascii_lowercase());
+    if crate::gateway_mcp_door::is_door_host(&host_lc)
+        && crate::gateway_mcp_door::open(policy_local_ctx.as_ref()).is_some()
+    {
+        return crate::gateway_mcp_door::refuse_not_plain_http(&mut client, method).await;
+    }
     let workload_addr = socket_addrs.map_or_else(
         || SocketAddr::from(([0, 0, 0, 0], 0)),
         |(workload, _)| workload,
@@ -3456,6 +3474,7 @@ async fn handle_mediated_connection(
             endpoint_observation: endpoint_observation_tx,
         },
     );
+    ctx.allow_plaintext_credentials = credential_guard.allow_plaintext_credentials;
 
     // Gate a `tls: skip` tunnel before `200 Connection Established`, so a
     // denial is a plain 403. Policy validation rejects fail-closed middleware
@@ -3588,7 +3607,6 @@ async fn handle_mediated_connection(
     if tunnel_protocol == TunnelProtocol::Tls {
         // TLS detected — terminate unconditionally.
         if let Some(ref tls) = tls_state {
-            ctx.request_default_port = Some(443);
             // Complete the client handshake before observing the upstream
             // connection. A malformed client handshake provides no evidence
             // of an endpoint network failure.
@@ -3623,6 +3641,7 @@ async fn handle_mediated_connection(
                     return Err(error);
                 }
             };
+            ctx.request_default_port = Some(443);
             let tls_result = async {
                 let Some(relay_context) =
                     relay::prepare_http_relay(l7_route, &network_engine, &decision, &ctx)
@@ -4502,14 +4521,18 @@ fn query_l7_route_snapshot(
     })
 }
 
-fn select_l7_config_for_path<'a>(
+fn select_l7_config_for_request<'a>(
     configs: &'a [L7ConfigSnapshot],
     path: &str,
-) -> Option<&'a L7ConfigSnapshot> {
-    configs
-        .iter()
-        .filter(|snapshot| snapshot.config.matches_path(path))
-        .max_by_key(|snapshot| snapshot.config.path_specificity())
+    is_websocket: bool,
+) -> Result<&'a L7ConfigSnapshot, RouteMiss> {
+    openshell_core::endpoint_path::select_http_route(
+        configs,
+        path,
+        is_websocket,
+        |s| &s.config.path,
+        |s| s.config.protocol == crate::l7::L7Protocol::Websocket,
+    )
 }
 
 /// Begin a pre-path observation only when an authority identifies one tool server endpoint.
@@ -4572,13 +4595,23 @@ fn query_endpoint_credential_guard(
         cmdline_paths: decision.cmdline_paths.clone(),
     };
     let values = engine.endpoint_credential_guards(&input)?;
-    let credentialed: Vec<_> = values
+    let guards: Vec<_> = values
         .iter()
         .map(crate::l7::parse_endpoint_credential_guard)
+        .collect();
+    let credentialed: Vec<_> = guards
+        .iter()
+        .copied()
         .filter(|guard| guard.provider_credentialed)
         .collect();
     if credentialed.is_empty() {
-        return Ok(crate::l7::EndpointCredentialGuard::default());
+        // Credentials from a provider without endpoints carry no provenance
+        // marker, so every endpoint that authorizes the route must opt in.
+        return Ok(crate::l7::EndpointCredentialGuard {
+            allow_plaintext_credentials: !guards.is_empty()
+                && guards.iter().all(|guard| guard.allow_plaintext_credentials),
+            ..Default::default()
+        });
     }
 
     Ok(crate::l7::EndpointCredentialGuard {
@@ -4586,6 +4619,9 @@ fn query_endpoint_credential_guard(
         allow_uninspected_credentials: credentialed
             .iter()
             .all(|guard| guard.allow_uninspected_credentials),
+        allow_plaintext_credentials: credentialed
+            .iter()
+            .all(|guard| guard.allow_plaintext_credentials),
         has_l7_protocol: credentialed.iter().all(|guard| guard.has_l7_protocol),
         tls: if credentialed
             .iter()
@@ -5735,7 +5771,9 @@ fn complete_chunked_body_prefix_len(bytes: &[u8]) -> Option<usize> {
 }
 
 struct ForwardRelayOptions<'a> {
+    propagation: crate::l7::UpstreamPropagation,
     body_classifier: Option<&'a secrets::body::BodyCredentialClassifier>,
+    graphql_post_policy: Option<&'a str>,
     generation_guard: &'a PolicyGenerationGuard,
     credential_generation: Option<crate::l7::rest::CredentialGenerationGuard<'a>>,
     websocket_extensions: crate::l7::rest::WebSocketExtensionMode,
@@ -5799,12 +5837,14 @@ where
             request_id: None,
             resolver: options.secret_resolver,
             body_classifier: options.body_classifier,
+            graphql_post_policy: options.graphql_post_policy,
             mcp_request_validation: None,
             credential_generation: options.credential_generation,
             generation_guard: Some(options.generation_guard),
             websocket_extensions: options.websocket_extensions,
             request_body_credential_rewrite: options.request_body_credential_rewrite,
             deny_uninspected_credentials: options.deny_uninspected_credentials,
+            propagation: options.propagation,
             identity_response_coding: false,
             credential_signing: options.credential_signing,
             signing_service: options.signing_service,
@@ -5847,6 +5887,9 @@ async fn inject_token_grant_for_forward_request(
         )?
     };
     if let Some(inspection) = inspection {
+        // This forwarder opens a plain TCP stream to the origin, independently
+        // of the destination port in the absolute-form URI.
+        l7_ctx.request_default_port = Some(80);
         let (request, prepared_ctx, _) = crate::l7::relay::prepare_inspected_request(
             request,
             l7_ctx,
@@ -6007,6 +6050,15 @@ async fn handle_forward_proxy_inner(
             client,
         )
         .await;
+    }
+
+    if crate::gateway_mcp_door::is_door_host(&host_lc)
+        && let Some(ctx) = crate::gateway_mcp_door::open(policy_local_ctx.as_ref())
+    {
+        if scheme != "http" || port != 80 {
+            return crate::gateway_mcp_door::refuse_not_plain_http(client, method).await;
+        }
+        return crate::gateway_mcp_door::handle(ctx, method, &path, &buf[..used], client).await;
     }
 
     if host_lc == POLICY_LOCAL_HOST {
@@ -6216,8 +6268,9 @@ async fn handle_forward_proxy_inner(
     let mut forward_upgrade_config: Option<crate::l7::L7EndpointConfig> = None;
     let mut forward_upgrade_target = String::new();
     let mut forward_upgrade_query_params = std::collections::HashMap::new();
-    let mut forward_websocket_request =
+    let forward_websocket_request =
         crate::l7::rest::request_is_websocket_upgrade(&forward_request_bytes);
+    let mut propagation = crate::l7::UpstreamPropagation::default();
     let mut request_body_credential_rewrite = false;
     let mut deny_uninspected_credentials = false;
     let mut l7_activity_pending = false;
@@ -6280,11 +6333,22 @@ async fn handle_forward_proxy_inner(
             endpoint_observation: endpoint_observation_tx,
         },
     );
-    l7_ctx.request_default_port = match scheme.as_str() {
-        "http" => Some(80),
-        "https" => Some(443),
-        _ => None,
-    };
+    // This relay dials a plain TCP connection to the origin.
+    l7_ctx.request_default_port = Some(80);
+    if l7_ctx.provider_credentials.is_some() || l7_ctx.secret_resolver.is_some() {
+        l7_ctx.allow_plaintext_credentials = match query_endpoint_credential_guard(
+            &network_engine,
+            &decision,
+            &host_lc,
+            port,
+        ) {
+            Ok(guard) => guard.allow_plaintext_credentials,
+            Err(error) => {
+                warn!(%error, "Endpoint credential guard unavailable; requiring upstream TLS for credentials");
+                false
+            }
+        };
+    }
     let middleware_input = crate::policy_types::NetworkInput {
         host: host_lc.clone(),
         port,
@@ -6396,23 +6460,34 @@ async fn handle_forward_proxy_inner(
             .await?;
             return Ok(());
         };
-        let Some(l7_config) = select_l7_config_for_path(&route.configs, &redacted_path) else {
-            correlation.reject_inspection(403, HttpOutcome::Denied, None);
-            emit_activity_simple(activity_tx, true, "l7_policy");
-            respond(
-                client,
-                &build_json_error_response_with_request_id(
-                    403,
-                    "Forbidden",
-                    "policy_denied",
-                    &format!(
+        let l7_config = match select_l7_config_for_request(
+            &route.configs,
+            &redacted_path,
+            forward_websocket_request,
+        ) {
+            Ok(l7_config) => l7_config,
+            Err(miss) => {
+                let detail = match miss {
+                    RouteMiss::WebSocketUpgradeRequired => miss.reason().to_string(),
+                    RouteMiss::NoMatchingPath => format!(
                         "{method} {host_lc}:{port}{telemetry_path} did not match an L7 endpoint path"
                     ),
-                    receipt_id,
-                ),
-            )
-            .await?;
-            return Ok(());
+                };
+                correlation.reject_inspection(403, HttpOutcome::Denied, None);
+                emit_activity_simple(activity_tx, true, "l7_policy");
+                respond(
+                    client,
+                    &build_json_error_response_with_request_id(
+                        403,
+                        "Forbidden",
+                        "policy_denied",
+                        &detail,
+                        receipt_id,
+                    ),
+                )
+                .await?;
+                return Ok(());
+            }
         };
         endpoint_observer = crate::l7::EndpointObserver::begin_captured(
             l7_ctx.endpoint_observation_tx.as_ref(),
@@ -6512,9 +6587,8 @@ async fn handle_forward_proxy_inner(
             .await?;
             return Ok(());
         }
-        forward_websocket_request =
-            crate::l7::rest::request_is_websocket_upgrade(&forward_request_bytes);
         websocket_extensions = crate::l7::relay::websocket_extension_mode(&l7_config.config, false);
+        propagation = l7_config.config.propagation;
         request_body_credential_rewrite = l7_config.config.protocol == crate::l7::L7Protocol::Rest
             && l7_config.config.request_body_credential_rewrite;
         deny_uninspected_credentials = l7_config
@@ -6644,6 +6718,7 @@ async fn handle_forward_proxy_inner(
             None
         };
         let request_info = crate::l7::L7RequestInfo {
+            is_websocket: forward_websocket_request,
             action: method.to_string(),
             target: redacted_path,
             query_params,
@@ -6651,8 +6726,48 @@ async fn handle_forward_proxy_inner(
             jsonrpc,
         };
 
-        let hard_deny_reason =
-            crate::l7::relay::l7_request_hard_deny_reason(l7_config.config.protocol, &request_info);
+        let query_rejection = if l7_config.config.protocol == crate::l7::L7Protocol::Rest {
+            match crate::l7::relay::rest_query_rejection(
+                &forward_request_bytes,
+                &request_info,
+                &tunnel_engine,
+                &l7_ctx,
+                &correlation,
+            ) {
+                Ok(reason) => reason,
+                Err(error) if tunnel_engine.is_stale() => {
+                    emit_l7_tunnel_close_after_policy_change(
+                        &host_lc,
+                        port,
+                        decision.provenance(),
+                        error,
+                    );
+                    emit_activity_simple(activity_tx, true, "policy_stale");
+                    return reject_forward_policy_reload(
+                        client,
+                        request_correlation,
+                        &format!(
+                            "{method} {host_lc}:{port}{telemetry_path} not permitted by policy"
+                        ),
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    correlation.emit(build_forward_l7_evaluation_error(
+                        &host_lc,
+                        port,
+                        crate::l7::EnforcementMode::Enforce,
+                        &error.to_string(),
+                    ));
+                    return Err(correlation.capture_error(error));
+                }
+            }
+        } else {
+            None
+        };
+        let hard_deny_reason = query_rejection.map(str::to_owned).or_else(|| {
+            crate::l7::relay::l7_request_hard_deny_reason(l7_config.config.protocol, &request_info)
+        });
         let force_deny = hard_deny_reason.is_some();
         let mut evaluation_error = None;
         let l7_decision = hard_deny_reason.map_or_else(
@@ -6778,6 +6893,16 @@ async fn handle_forward_proxy_inner(
                 reason,
                 "forward-l7-deny",
             );
+            if let Some(detail) = query_rejection {
+                return crate::l7::relay::send_invalid_rest_query(
+                    &l7_ctx,
+                    client,
+                    &correlation,
+                    endpoint_observer.as_ref(),
+                    detail,
+                )
+                .await;
+            }
             respond(
                 client,
                 &build_json_error_response_with_request_id(
@@ -7192,7 +7317,11 @@ async fn handle_forward_proxy_inner(
             )
         }
     });
-    let secret_resolver = endpoint_credentials.resolver;
+    let secret_resolver = if forward_l7_reeval.is_some() {
+        endpoint_credentials.resolver
+    } else {
+        l7_ctx.l4_secret_resolver(endpoint_credentials.resolver)
+    };
     let credential_generation = match (
         l7_ctx.provider_credentials.as_ref(),
         endpoint_credentials.revision,
@@ -7476,6 +7605,12 @@ async fn handle_forward_proxy_inner(
         client,
         &mut upstream,
         ForwardRelayOptions {
+            propagation,
+            graphql_post_policy: (method.eq_ignore_ascii_case("POST")
+                && forward_upgrade_config
+                    .as_ref()
+                    .is_some_and(|config| config.protocol == crate::l7::L7Protocol::Graphql))
+            .then_some(l7_ctx.policy_name.as_str()),
             generation_guard: &forward_generation_guard,
             credential_generation,
             websocket_extensions,
@@ -10333,15 +10468,29 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         assert!(unmapped.get("firewall_rule").is_none());
     }
 
-    #[tokio::test]
-    async fn staged_policy_local_open_reaches_the_sandbox_scoped_api() {
-        let addr = crate::policy_dns::POLICY_LOCAL_ADDRESS;
-        for ip in [IpAddr::V4(addr), IpAddr::V6(addr.to_ipv6_mapped())] {
-            assert_policy_local_open_served(SocketAddr::new(ip, 80)).await;
-        }
+    /// Send one request over a transparent open to the sandbox-local address.
+    async fn staged_sandbox_local_request(destination: SocketAddr, request: &[u8]) -> String {
+        staged_sandbox_local_request_with_door(destination, request, false).await
     }
 
-    async fn assert_policy_local_open_served(destination: SocketAddr) {
+    /// [`staged_sandbox_local_request`] in a sandbox whose gateway has child
+    /// sandboxes on (`door_on`) or off, and no gateway connection.
+    async fn staged_sandbox_local_request_with_door(
+        destination: SocketAddr,
+        request: &[u8],
+        door_on: bool,
+    ) -> String {
+        staged_sandbox_local_request_through(destination, request, None, door_on).await
+    }
+
+    /// [`staged_sandbox_local_request`] in a sandbox with this `gateway`,
+    /// which has child sandboxes on (`door_on`) or off.
+    async fn staged_sandbox_local_request_through(
+        destination: SocketAddr,
+        request: &[u8],
+        gateway: Option<openshell_core::grpc_client::GatewayEndpoint>,
+        door_on: bool,
+    ) -> String {
         let engine = Arc::new(
             native_identity_engine(
                 include_str!("../data/sandbox-policy.rego"),
@@ -10399,11 +10548,12 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                 version: 1,
                 ..Default::default()
             }),
-            None,
+            gateway,
             Some("test-sandbox".to_string()),
             proposals.clone(),
             workspace_rx,
         ));
+        context.set_child_sandboxes_enabled(door_on);
         let handler = tokio::spawn(handle_mediated_connection(
             tokio::io::BufReader::new(stream),
             supplied_identity,
@@ -10426,22 +10576,251 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             None,
             None,
         ));
-        workload
-            .write_all(b"GET /v1/policy/current HTTP/1.1\r\nHost: policy.local\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
+        workload.write_all(request).await.unwrap();
         let mut response = Vec::new();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             workload.read_to_end(&mut response),
         )
         .await
-        .expect("policy.local response timed out")
+        .expect("sandbox-local response timed out")
         .unwrap();
         handler.await.unwrap().unwrap();
-        let response = String::from_utf8(response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
-        assert!(response.contains("\"format\":\"yaml\""), "{response}");
+        String::from_utf8(response).unwrap()
+    }
+
+    #[tokio::test]
+    async fn staged_policy_local_open_reaches_the_sandbox_scoped_api() {
+        let addr = crate::policy_dns::POLICY_LOCAL_ADDRESS;
+        for ip in [IpAddr::V4(addr), IpAddr::V6(addr.to_ipv6_mapped())] {
+            let response = staged_sandbox_local_request(
+                SocketAddr::new(ip, 80),
+                b"GET /v1/policy/current HTTP/1.1\r\nHost: policy.local\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+            assert!(response.contains("\"format\":\"yaml\""), "{response}");
+        }
+    }
+
+    fn sandbox_local_destination() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(crate::policy_dns::POLICY_LOCAL_ADDRESS), 80)
+    }
+
+    /// A sandbox-local context with no gateway, whose gateway has child
+    /// sandboxes on (`door_on`) or off.
+    fn door_context(door_on: bool) -> Arc<PolicyLocalContext> {
+        door_context_through(None, door_on)
+    }
+
+    /// [`door_context`] with a connection to `gateway`.
+    fn door_context_through(
+        gateway: Option<openshell_core::grpc_client::GatewayEndpoint>,
+        door_on: bool,
+    ) -> Arc<PolicyLocalContext> {
+        let (_workspace_tx, workspace_rx) = tokio::sync::watch::channel("default".to_string());
+        let context = Arc::new(PolicyLocalContext::new(
+            None,
+            gateway,
+            None,
+            AgentProposals::new(false),
+            workspace_rx,
+        ));
+        context.set_child_sandboxes_enabled(door_on);
+        context
+    }
+
+    const DOOR_CONNECT: &[u8] =
+        b"CONNECT openshell.local:443 HTTP/1.1\r\nHost: openshell.local:443\r\n\r\n";
+    const DOOR_POST: &[u8] = b"POST http://openshell.local/mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: 2\r\n\r\n{}";
+
+    #[tokio::test]
+    async fn connect_to_the_gateway_door_is_refused_as_plain_http_only() {
+        let response = proxied_request(Some(door_context(true)), DOOR_CONNECT).await;
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+        assert!(
+            response.contains("openshell.local is plain HTTP on port 80"),
+            "{response}"
+        );
+    }
+
+    /// Send one explicit-proxy request (no transparent open) and return the response.
+    async fn proxied_request(context: Option<Arc<PolicyLocalContext>>, request: &[u8]) -> String {
+        let engine = Arc::new(
+            native_identity_engine(
+                include_str!("../data/sandbox-policy.rego"),
+                "network_policies: {}\n",
+            )
+            .unwrap(),
+        );
+        let (stream, mut workload) = tokio::io::duplex(4096);
+        let stream: BoundaryDuplexStream = Box::new(stream);
+        // A request that is not for a sandbox-local name reaches policy, which
+        // needs to know which binary sent it.
+        let identity = ContractBinaryIdentity {
+            executable: ContractExecutableIdentity {
+                path: executable_path("/usr/bin/bash"),
+                digest: Some("44".repeat(32).parse().unwrap()),
+            },
+            ancestors: Vec::new(),
+            cmdline_paths: Vec::new(),
+            process: None,
+        };
+        let handler = tokio::spawn(handle_mediated_connection(
+            tokio::io::BufReader::new(stream),
+            Some(Ok(identity)),
+            None,
+            None,
+            None,
+            PolicyEngine::from(engine),
+            Arc::new(BinaryIdentityCache::new()),
+            Arc::new(AtomicU32::new(0)),
+            None,
+            context,
+            AgentProposals::new(false),
+            Arc::new(None),
+            Arc::new(None),
+            Arc::new(None),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        workload.write_all(request).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            workload.read_to_end(&mut response),
+        )
+        .await
+        .expect("proxied response timed out")
+        .unwrap();
+        handler.await.unwrap().unwrap();
+        String::from_utf8(response).unwrap()
+    }
+
+    fn assert_complete_body(response: &str) {
+        let (head, body) = response.split_once("\r\n\r\n").expect("response head");
+        let length: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .expect("Content-Length")
+            .parse()
+            .unwrap();
+        assert_eq!(length, body.len(), "{response}");
+    }
+
+    #[tokio::test]
+    async fn a_proxied_post_reaches_the_gateway_door() {
+        // The door answers 503 because the test context has no gateway.
+        let door = proxied_request(Some(door_context(true)), DOOR_POST).await;
+        assert!(door.starts_with("HTTP/1.1 503 "), "{door}");
+        assert!(door.contains("no gateway connection"), "{door}");
+        assert_complete_body(&door);
+    }
+
+    /// While the gateway has child sandboxes off, or the sandbox has no
+    /// gateway context, `openshell.local` gets no special handling: network
+    /// policy decides, and this policy allows nothing.
+    #[tokio::test]
+    async fn the_gateway_door_is_an_ordinary_host_while_child_sandboxes_are_off() {
+        for context in [Some(door_context(false)), None] {
+            for request in [DOOR_POST, DOOR_CONNECT] {
+                let response = proxied_request(context.clone(), request).await;
+                assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+                assert!(!response.contains("openshell.local is"), "{response}");
+                assert!(!response.contains("no gateway connection"), "{response}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn staged_open_reaches_the_gateway_door_only_by_its_host() {
+        const DOOR: &[u8] = b"POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        // The test context has no gateway, so reaching the door answers 503.
+        let door =
+            staged_sandbox_local_request_with_door(sandbox_local_destination(), DOOR, true).await;
+        assert!(door.starts_with("HTTP/1.1 503 "), "{door}");
+        assert!(door.contains("no gateway connection"), "{door}");
+
+        // A rebound name on the same address is neither door.
+        let rebound = staged_sandbox_local_request_with_door(
+            sandbox_local_destination(),
+            b"POST /mcp HTTP/1.1\r\nHost: attacker.example\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            true,
+        )
+        .await;
+        assert!(rebound.starts_with("HTTP/1.1 400 "), "{rebound}");
+
+        // With child sandboxes off the name is not the door's either.
+        let off =
+            staged_sandbox_local_request_with_door(sandbox_local_destination(), DOOR, false).await;
+        assert!(off.starts_with("HTTP/1.1 400 "), "{off}");
+        assert!(!off.contains("no gateway connection"), "{off}");
+    }
+
+    /// A request the door supports reaches the gateway with its body intact
+    /// on both request paths.
+    #[tokio::test]
+    async fn a_door_request_body_reaches_the_gateway_intact_on_both_request_paths() {
+        const BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        const REPLY: &str = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+        let fake_gateway = || crate::gateway_mcp_door::tests::fake_gateway(REPLY.into());
+
+        let (gateway, seen) = fake_gateway().await;
+        let proxied = proxied_request(
+            Some(door_context_through(Some(gateway), true)),
+            format!(
+                "POST http://openshell.local/mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: {}\r\n\r\n{BODY}",
+                BODY.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(proxied.starts_with("HTTP/1.1 200 "), "{proxied}");
+        assert!(proxied.ends_with(REPLY), "{proxied}");
+        let (_, forwarded) = seen.lock().unwrap().take().expect("the gateway saw it");
+        assert_eq!(forwarded, BODY.as_bytes());
+
+        let (gateway, seen) = fake_gateway().await;
+        let staged = staged_sandbox_local_request_through(
+            sandbox_local_destination(),
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+                BODY.len()
+            )
+            .as_bytes(),
+            Some(gateway),
+            true,
+        )
+        .await;
+        assert!(staged.starts_with("HTTP/1.1 200 "), "{staged}");
+        assert!(staged.ends_with(REPLY), "{staged}");
+        let (_, forwarded) = seen.lock().unwrap().take().expect("the gateway saw it");
+        assert_eq!(forwarded, BODY.as_bytes());
+    }
+
+    /// The door reads a body by its declared length. A chunked body would
+    /// reach the gateway empty, so the door refuses it on both request paths.
+    #[tokio::test]
+    async fn the_gateway_door_refuses_a_chunked_body_on_both_request_paths() {
+        let proxied = proxied_request(
+            Some(door_context(true)),
+            b"POST http://openshell.local/mcp HTTP/1.1\r\nHost: openshell.local\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(proxied.starts_with("HTTP/1.1 411 "), "{proxied}");
+        assert_complete_body(&proxied);
+
+        let staged = staged_sandbox_local_request_with_door(
+            sandbox_local_destination(),
+            b"POST /mcp HTTP/1.1\r\nHost: openshell.local\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            true,
+        )
+        .await;
+        assert!(staged.starts_with("HTTP/1.1 411 "), "{staged}");
     }
 
     #[tokio::test]
@@ -13819,6 +14198,7 @@ network_policies:
             request_body_credential_rewrite: false,
             allow_uninspected_credentials: false,
             provider_credentialed: false,
+            propagation: crate::l7::UpstreamPropagation::default(),
             websocket_graphql_policy: false,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: String::new(),
@@ -14025,6 +14405,7 @@ network_policies:
 
         for &(body, expected_reason) in cases {
             let request_info = crate::l7::L7RequestInfo {
+                is_websocket: false,
                 action: "POST".to_string(),
                 target: "/rpc".to_string(),
                 query_params: std::collections::HashMap::new(),
@@ -14048,6 +14429,7 @@ network_policies:
     #[test]
     fn l7_hard_deny_reason_includes_jsonrpc_response_frames() {
         let request_info = crate::l7::L7RequestInfo {
+            is_websocket: false,
             action: "POST".to_string(),
             target: "/rpc".to_string(),
             query_params: std::collections::HashMap::new(),
@@ -14116,6 +14498,7 @@ network_policies:
         let tunnel_engine = engine.clone_engine_for_tunnel(generation).unwrap();
         let body = br#"{"jsonrpc":"2.0","id":1,"method":"sk-ABCDEFGHIJKLMNOP"}"#;
         let request_info = crate::l7::L7RequestInfo {
+            is_websocket: false,
             action: "POST".into(),
             target: "/rpc".into(),
             query_params: std::collections::HashMap::new(),
@@ -14452,6 +14835,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 body_classifier: None,
                 generation_guard: &guard,
                 credential_generation: None,
@@ -14542,6 +14927,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 body_classifier: None,
                 generation_guard: &guard,
                 credential_generation: None,
@@ -14665,6 +15052,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier,
@@ -14709,17 +15098,37 @@ network_policies:
         )
     }
 
-    async fn forward_inject(
+    async fn inspected_forward_inject(
         ctx: &mut crate::l7::relay::L7EvalContext,
         raw: Vec<u8>,
     ) -> Result<Vec<u8>> {
+        let path = "/v1/projects";
+        let (config, engine, _) = forward_websocket_policy_parts(
+            token_grants::POLICY,
+            &ctx.host,
+            ctx.port,
+            path,
+            &ctx.policy_name,
+        );
+        let request_info = crate::l7::L7RequestInfo {
+            is_websocket: false,
+            action: "POST".into(),
+            target: path.into(),
+            query_params: TestHashMap::new(),
+            graphql: None,
+            jsonrpc: None,
+        };
         inject_token_grant_for_forward_request(
-            "GET",
-            "/v1/projects",
-            "/v1/projects",
+            "POST",
+            path,
+            path,
             raw,
             ctx,
-            None,
+            Some(ForwardL7Reevaluation {
+                engine: &engine,
+                config: &config,
+                request_info: &request_info,
+            }),
             FORWARD_REQUEST_ID,
             None,
             None,
@@ -14738,9 +15147,9 @@ network_policies:
         let ctx = crate::l7::relay::L7EvalContext {
             host: "api.example.test".into(),
             port: 8080,
-            request_default_port: Some(8080),
+            request_default_port: Some(80),
             policy_name: "rest_api".into(),
-            binary_path: "/usr/bin/curl".into(),
+            binary_path: "/usr/bin/node".into(),
             ancestors: vec![],
             cmdline_paths: vec![],
             secret_resolver: None,
@@ -14847,7 +15256,7 @@ network_policies:
             cmdline_paths: vec![],
         };
         let route = query_l7_route_snapshot(&decision, host, port).expect("L7 route should match");
-        let config = select_l7_config_for_path(&route.configs, path)
+        let config = select_l7_config_for_request(&route.configs, path, true)
             .expect("path-specific L7 config should match")
             .config
             .clone();
@@ -14973,6 +15382,8 @@ network_policies:
                 &mut proxy_to_client,
                 &mut proxy_to_upstream,
                 ForwardRelayOptions {
+                    propagation: crate::l7::UpstreamPropagation::default(),
+                    graphql_post_policy: None,
                     generation_guard: guard,
                     credential_generation: None,
                     body_classifier: None,
@@ -15056,8 +15467,8 @@ network_policies:
     }
 
     #[test]
-    fn forward_websocket_upgrade_options_enable_native_policy_context() {
-        let (_, resolver) = SecretResolver::from_provider_env(
+    fn forward_websocket_upgrade_keeps_inspection_without_plaintext_credential_values() {
+        let (env, resolver) = SecretResolver::from_provider_env(
             [("DISCORD_BOT_TOKEN".to_string(), "discord-real".to_string())]
                 .into_iter()
                 .collect(),
@@ -15099,8 +15510,18 @@ network_policies:
             extensions,
             crate::l7::rest::WebSocketExtensionMode::PermessageDeflate
         );
+        // Rewriting stays on so that the relay refuses placeholders, but the
+        // resolver it gets holds no values.
         assert!(options.websocket.credential_rewrite);
-        assert!(options.secret_resolver.is_some());
+        let mut text = env["DISCORD_BOT_TOKEN"].clone();
+        assert!(
+            options
+                .secret_resolver
+                .as_ref()
+                .unwrap()
+                .rewrite_websocket_text_placeholders(&mut text)
+                .is_err()
+        );
         assert!(options.generation_guard.is_some());
         assert!(options.engine.is_some());
         assert!(options.ctx.is_some());
@@ -15279,7 +15700,7 @@ network_policies:
 
     #[test]
     fn l7_route_selection_prefers_path_specific_graphql_endpoint() {
-        let configs = vec![
+        let mut configs = vec![
             L7ConfigSnapshot {
                 config: crate::l7::L7EndpointConfig {
                     endpoint_id: String::new(),
@@ -15297,6 +15718,7 @@ network_policies:
                     request_body_credential_rewrite: false,
                     allow_uninspected_credentials: false,
                     provider_credentialed: false,
+                    propagation: crate::l7::UpstreamPropagation::default(),
                     websocket_graphql_policy: false,
                     credential_signing: crate::l7::CredentialSigning::None,
                     signing_service: String::new(),
@@ -15320,6 +15742,7 @@ network_policies:
                     request_body_credential_rewrite: false,
                     allow_uninspected_credentials: false,
                     provider_credentialed: false,
+                    propagation: crate::l7::UpstreamPropagation::default(),
                     websocket_graphql_policy: false,
                     credential_signing: crate::l7::CredentialSigning::None,
                     signing_service: String::new(),
@@ -15328,13 +15751,49 @@ network_policies:
             },
         ];
 
-        let selected =
-            select_l7_config_for_path(&configs, "/graphql").expect("expected path-specific route");
+        let selected = select_l7_config_for_request(&configs, "/graphql", false)
+            .expect("expected path-specific route");
         assert_eq!(selected.config.protocol, crate::l7::L7Protocol::Graphql);
 
-        let selected =
-            select_l7_config_for_path(&configs, "/repos/org/repo").expect("expected REST route");
+        let selected = select_l7_config_for_request(&configs, "/repos/org/repo", false)
+            .expect("expected REST route");
         assert_eq!(selected.config.protocol, crate::l7::L7Protocol::Rest);
+        configs[1].config.protocol = crate::l7::L7Protocol::Websocket;
+        let relay_configs: Vec<_> = configs
+            .iter()
+            .map(|snapshot| snapshot.config.clone())
+            .collect();
+        for (is_websocket, expected) in [
+            (true, crate::l7::L7Protocol::Websocket),
+            (false, crate::l7::L7Protocol::Rest),
+        ] {
+            assert_eq!(
+                select_l7_config_for_request(&configs, "/graphql", is_websocket)
+                    .unwrap()
+                    .config
+                    .protocol,
+                expected
+            );
+            assert_eq!(
+                crate::l7::relay::select_l7_config_for_request(
+                    &relay_configs,
+                    "/graphql",
+                    is_websocket
+                )
+                .unwrap()
+                .protocol,
+                expected
+            );
+        }
+        assert_eq!(
+            select_l7_config_for_request(&configs[1..], "/graphql", false).err(),
+            Some(RouteMiss::WebSocketUpgradeRequired)
+        );
+        assert_eq!(
+            crate::l7::relay::select_l7_config_for_request(&relay_configs[1..], "/graphql", false)
+                .err(),
+            Some(RouteMiss::WebSocketUpgradeRequired)
+        );
     }
 
     // -- is_internal_ip: IPv4 --
@@ -17056,13 +17515,18 @@ network_policies:
     // --- rewrite_forward_request tests ---
 
     #[tokio::test]
-    async fn forward_proxy_injects_token_grant_before_rewriting_request() {
+    async fn inspected_token_grant_requires_tls_before_rewriting_request() {
         let (mut ctx, fixture) = forward_token_grant_context(Ok("grant-token"));
-        let raw = b"GET http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n".to_vec();
+        let raw = b"POST http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n".to_vec();
 
-        let with_token = forward_inject(&mut ctx, raw)
+        let with_token = inspected_forward_inject(&mut ctx, raw)
             .await
-            .expect("forward token grant should inject");
+            .inspect_err(token_grants::assert_transport_refusal);
+        with_token.expect_err("an inspected plaintext request must fail before injection");
+        fixture.assert_no_requests();
+
+        let secured = token_grants::prepare_https(&ctx).await;
+        let with_token = secured.expect("verified HTTPS");
         let rewritten = rewrite_forward_request(
             &with_token,
             with_token.len(),
@@ -17073,7 +17537,7 @@ network_policies:
         .expect("forward request should rewrite");
         let rewritten = String::from_utf8_lossy(&rewritten);
 
-        assert!(rewritten.starts_with("GET /v1/projects HTTP/1.1\r\n"));
+        assert!(rewritten.starts_with("POST /v1/projects HTTP/1.1\r\n"));
         assert!(rewritten.contains("Authorization: Bearer grant-token\r\n"));
         assert!(!rewritten.contains("stale-token"));
         assert_eq!(authorization_header_count(&rewritten), 1);
@@ -17081,13 +17545,18 @@ network_policies:
     }
 
     #[tokio::test]
-    async fn forward_proxy_injects_token_exchange_before_rewriting_request() {
+    async fn inspected_token_exchange_requires_tls_before_rewriting_request() {
         let (mut ctx, fixture) = forward_token_exchange_context(Ok("grant-token"));
-        let raw = b"GET http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n".to_vec();
+        let raw = b"POST http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n".to_vec();
 
-        let with_token = forward_inject(&mut ctx, raw)
+        let with_token = inspected_forward_inject(&mut ctx, raw)
             .await
-            .expect("forward token exchange should inject");
+            .inspect_err(token_grants::assert_transport_refusal);
+        with_token.expect_err("an inspected plaintext request must fail before injection");
+        fixture.assert_no_requests();
+
+        let secured = token_grants::prepare_https(&ctx).await;
+        let with_token = secured.expect("verified HTTPS");
         let rewritten = rewrite_forward_request(
             &with_token,
             with_token.len(),
@@ -17098,7 +17567,7 @@ network_policies:
         .expect("forward request should rewrite");
         let rewritten = String::from_utf8_lossy(&rewritten);
 
-        assert!(rewritten.starts_with("GET /v1/projects HTTP/1.1\r\n"));
+        assert!(rewritten.starts_with("POST /v1/projects HTTP/1.1\r\n"));
         assert!(rewritten.contains("Authorization: Bearer grant-token\r\n"));
         assert!(!rewritten.contains("stale-token"));
         assert_eq!(authorization_header_count(&rewritten), 1);
@@ -17108,15 +17577,20 @@ network_policies:
     }
 
     #[tokio::test]
-    async fn forward_proxy_token_grant_failure_returns_error_before_rewrite() {
+    async fn inspected_http_refuses_grant_before_an_issuer_failure() {
         let (mut ctx, fixture) = forward_token_grant_context(Err(forward_grant_failure()));
-        let raw = b"GET http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nConnection: close\r\n\r\n".to_vec();
+        let raw = b"POST http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nConnection: close\r\n\r\n".to_vec();
 
-        let err = forward_inject(&mut ctx, raw)
+        let err = inspected_forward_inject(&mut ctx, raw)
             .await
             .expect_err("forward token grant failure should stop request rewriting");
 
-        // The forward proxy answers a typed refusal with the request ID header.
+        token_grants::assert_transport_refusal(&err);
+        fixture.assert_no_requests();
+
+        let err = token_grants::prepare_https(&ctx)
+            .await
+            .expect_err("on HTTPS the issuer can refuse the request");
         let refusal = err
             .downcast_ref::<crate::l7::token_grant_injection::TokenGrantInjectionError>()
             .expect("typed grant refusal");
@@ -17125,17 +17599,87 @@ network_policies:
     }
 
     #[tokio::test]
-    async fn forward_proxy_token_exchange_failure_returns_error_before_rewrite() {
+    async fn inspected_http_refuses_exchange_before_an_issuer_failure() {
         let (mut ctx, fixture) = forward_token_exchange_context(Err(forward_grant_failure()));
-        let raw = b"GET http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nConnection: close\r\n\r\n".to_vec();
+        let raw = b"POST http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nConnection: close\r\n\r\n".to_vec();
 
-        forward_inject(&mut ctx, raw)
+        inspected_forward_inject(&mut ctx, raw)
             .await
-            .expect_err("forward token exchange failure should stop request rewriting");
+            .inspect_err(token_grants::assert_transport_refusal)
+            .expect_err("an inspected plaintext request must fail before token exchange");
+        fixture.assert_no_requests();
 
+        let err = token_grants::prepare_https(&ctx)
+            .await
+            .expect_err("on HTTPS the exchange issuer can refuse the request");
+        let refusal = err
+            .downcast_ref::<crate::l7::token_grant_injection::TokenGrantInjectionError>()
+            .expect("typed grant refusal");
+        assert_eq!(refusal.failure(), forward_grant_failure());
         fixture.assert_one_token_exchange_request(
             "api.example.test\t8080\t/v1/**\tprovider:access_token",
         );
+    }
+
+    #[tokio::test]
+    async fn l4_forward_requires_tls_for_selected_grants() {
+        use crate::l7::token_grant_injection::TokenGrantInjectionError;
+        use openshell_core::token_grant_failure::TokenGrantStage;
+
+        for (mut ctx, fixture) in [
+            forward_token_grant_context(Ok("test-token")),
+            forward_token_exchange_context(Ok("test-token")),
+        ] {
+            for (path, matches) in [("/public", false), ("/v1/projects", true)] {
+                let raw = format!("GET http://api.example.test:8080{path} HTTP/1.1\r\nHost: api.example.test:8080\r\n\r\n").into_bytes();
+                let prepared = inject_token_grant_for_forward_request(
+                    "GET",
+                    path,
+                    path,
+                    raw.clone(),
+                    &mut ctx,
+                    None,
+                    FORWARD_REQUEST_ID,
+                    None,
+                    None,
+                )
+                .await;
+                if matches {
+                    let err = prepared.expect_err("selected grant requires upstream TLS");
+                    let refusal = err.downcast_ref::<TokenGrantInjectionError>().unwrap();
+                    assert_eq!(refusal.failure().stage(), TokenGrantStage::Injection);
+                } else {
+                    assert_eq!(prepared.unwrap(), raw);
+                }
+                fixture.assert_no_requests();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn l4_forward_injects_selected_grant_over_plaintext_when_policy_allows() {
+        let (mut ctx, fixture) = forward_token_grant_context(Ok("test-token"));
+        ctx.allow_plaintext_credentials = true;
+        let raw = b"GET http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\n\r\n".to_vec();
+        let prepared = inject_token_grant_for_forward_request(
+            "GET",
+            "/v1/projects",
+            "/v1/projects",
+            raw,
+            &mut ctx,
+            None,
+            FORWARD_REQUEST_ID,
+            None,
+            None,
+        )
+        .await
+        .expect("policy allows plaintext credentials");
+        let prepared = String::from_utf8_lossy(&prepared);
+        assert!(
+            prepared.contains("Authorization: Bearer test-token\r\n"),
+            "{prepared}"
+        );
+        fixture.assert_one_request("api.example.test\t8080\t/v1/**\tprovider:access_token");
     }
 
     #[test]
@@ -17719,6 +18263,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -17804,6 +18350,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -17930,6 +18478,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -17984,6 +18534,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -18428,6 +18980,19 @@ network_policies:
         endpoint_yaml: &str,
         target: &str,
     ) -> (Vec<u8>, Vec<String>) {
+        let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        drive_requests_through_handler(endpoint_yaml, vec![request], None, None).await
+    }
+
+    /// Sends each request after the previous response header block, so a
+    /// `CONNECT` can precede a request inside its tunnel. A refused `CONNECT`
+    /// ends the exchange.
+    async fn drive_requests_through_handler(
+        endpoint_yaml: &str,
+        requests: Vec<String>,
+        resolver: Option<Arc<SecretResolver>>,
+        tls_state: Option<Arc<ProxyTlsState>>,
+    ) -> (Vec<u8>, Vec<String>) {
         const POLICY_REGO: &str = include_str!("../data/sandbox-policy.rego");
 
         let exe = std::env::current_exe().expect("current_exe");
@@ -18447,14 +19012,22 @@ network_policies:
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_port = listener.local_addr().unwrap().port();
-        let target = target.to_string();
         let client = tokio::spawn(async move {
             let mut socket = connect_tcp_nodelay_best_effort(("127.0.0.1", proxy_port))
                 .await
                 .unwrap();
-            let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-            socket.write_all(request.as_bytes()).await.unwrap();
+            let (last, tunnel) = requests.split_last().expect("at least one request");
             let mut response = Vec::new();
+            for request in tunnel {
+                socket.write_all(request.as_bytes()).await.unwrap();
+                while !response.ends_with(b"\r\n\r\n") {
+                    response.push(socket.read_u8().await.unwrap());
+                }
+                if !response.starts_with(b"HTTP/1.1 200") {
+                    return response;
+                }
+            }
+            socket.write_all(last.as_bytes()).await.unwrap();
             socket.read_to_end(&mut response).await.unwrap();
             response
         });
@@ -18466,14 +19039,14 @@ network_policies:
             engine,
             Arc::new(BinaryIdentityCache::new()),
             Arc::new(AtomicU32::new(std::process::id())),
-            None,
+            tls_state,
             None,
             AgentProposals::default(),
             Arc::new(None),
             Arc::new(None),
             Arc::new(None),
             None,
-            None,
+            resolver,
             Some(denial_tx),
             None,
             None,
@@ -18487,6 +19060,311 @@ network_policies:
             denial_stages.push(event.denial_stage);
         }
         (response, denial_stages)
+    }
+
+    /// Sends one placeholder-bearing request to a plaintext origin, as a
+    /// forward-proxy request or inside a `CONNECT` tunnel, and returns the
+    /// proxy response with the request the origin received, if any.
+    #[cfg(target_os = "linux")]
+    async fn static_credential_through_proxy(
+        endpoint_options: &[&str],
+        deny_key: bool,
+        connect: bool,
+    ) -> (String, Option<String>) {
+        use std::collections::HashSet;
+        let ip = non_loopback_test_ipv4().expect("forward test needs a non-loopback address");
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let key = "API_TOKEN";
+        let (env, resolver) = SecretResolver::from_provider_env(TestHashMap::from([(
+            key.into(),
+            "test-token".into(),
+        )]));
+        let resolver = if deny_key {
+            Some(resolver.unwrap().scoped_to_env_keys(
+                &HashSet::from([key.to_string()]),
+                &HashSet::new(),
+                TestHashMap::new(),
+            ))
+        } else {
+            resolver
+        };
+        let mut endpoint = String::new();
+        for options in endpoint_options {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                endpoint,
+                "      - {{ host: '{ip}', port: {port}, allowed_ips: ['{ip}/32'], {options} }}"
+            );
+        }
+        let marker = &env[key];
+        let headers = format!(
+            "Host: {ip}:{port}\r\nAuthorization: Bearer {marker}\r\nConnection: close\r\n\r\n"
+        );
+        let requests = if connect {
+            vec![
+                format!("CONNECT {ip}:{port} HTTP/1.1\r\nHost: {ip}:{port}\r\n\r\n"),
+                format!("GET /status HTTP/1.1\r\n{headers}"),
+            ]
+        } else {
+            vec![format!(
+                "GET http://{ip}:{port}/status HTTP/1.1\r\n{headers}"
+            )]
+        };
+        let origin = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // A tunnel dials the origin before any request, so a connection
+            // that closes without data carries no request.
+            let mut received = Vec::new();
+            while !received.ends_with(b"\r\n\r\n") {
+                let Ok(byte) = stream.read_u8().await else {
+                    return (!received.is_empty())
+                        .then(|| String::from_utf8_lossy(&received).into_owned());
+                };
+                received.push(byte);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            Some(String::from_utf8(received).unwrap())
+        });
+        // The handler hashes the whole test binary, which takes seconds on a
+        // loaded machine. The deadline only stops a hang.
+        let (response, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            Box::pin(drive_requests_through_handler(
+                &endpoint,
+                requests,
+                resolver.map(Arc::new),
+                // The CONNECT handler refuses an auto-TLS route without
+                // termination state, even when the tunnel carries plain HTTP.
+                connect.then(|| {
+                    Arc::new(ProxyTlsState::new(
+                        crate::l7::tls::CertCache::new(
+                            crate::l7::tls::SandboxCa::generate().unwrap(),
+                        ),
+                        crate::l7::tls::build_upstream_client_config("").unwrap(),
+                    ))
+                }),
+            )),
+        )
+        .await
+        .expect("forward request must complete");
+        // The handler has returned, so any request it sent is already on the
+        // socket. Waiting only from here keeps a slow handler from racing the
+        // origin's accept.
+        let received = tokio::time::timeout(std::time::Duration::from_millis(500), origin)
+            .await
+            .ok()
+            .and_then(|request| request.expect("origin task"));
+        (String::from_utf8(response).unwrap(), received)
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn forward_http_falls_back_past_a_websocket_endpoint() {
+        const GRAPHQL: &str = "protocol: graphql, rules: [{allow: {operation_type: query}}]";
+        const REST: &str = "protocol: rest, rules: [{allow: {method: POST, path: /**}}]";
+        const DENY_POST: &str = "deny_rules: [{method: POST, path: /shared}], ";
+        const QUERY: &str = r#"{"query":"query { viewer }"}"#;
+        let ip = non_loopback_test_ipv4().expect("forward test needs a non-loopback address");
+        for (fallback, deny, method, body, forwarded) in [
+            (GRAPHQL, "", "POST", QUERY, true),
+            (GRAPHQL, DENY_POST, "POST", QUERY, false),
+            (REST, "", "POST", "{}", true),
+            // The WebSocket endpoint's GET allow covers only the upgrade.
+            (REST, "", "GET", "", false),
+        ] {
+            let listener = TcpListener::bind((ip, 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let destination = format!(
+                "host: '{ip}', port: {port}, allowed_ips: ['{ip}/32'], enforcement: enforce"
+            );
+            let endpoints = format!(
+                "      - {{ {destination}, path: /**, {fallback} }}\n      - {{ {destination}, path: /shared, protocol: websocket, {deny}rules: [{{allow: {{method: GET, path: /shared}}}}] }}\n"
+            );
+            let request = format!(
+                "{method} http://{ip}:{port}/shared HTTP/1.1\r\nHost: {ip}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let origin = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let received = read_http_headers(&mut stream).await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                received
+            });
+            let (response, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                Box::pin(drive_requests_through_handler(
+                    &endpoints,
+                    vec![request],
+                    None,
+                    None,
+                )),
+            )
+            .await
+            .expect("forward request must complete");
+            let response = String::from_utf8(response).unwrap();
+            let status = if forwarded { "204" } else { "403" };
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{method}, {fallback}: {response}"
+            );
+            // The handler has returned, so a forwarded request is already on
+            // the socket.
+            let received =
+                tokio::time::timeout(std::time::Duration::from_millis(500), origin).await;
+            assert_eq!(received.is_ok(), forwarded, "{method}, {fallback}");
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn l4_forward_plaintext_preserves_endpoint_mismatch() {
+        let (response, received) = static_credential_through_proxy(
+            &["provider_credentialed: true, allow_uninspected_credentials: true"],
+            true,
+            false,
+        )
+        .await;
+        assert!(received.is_none());
+        assert!(response.contains("403 Forbidden"), "{response}");
+        assert!(
+            response.contains("credential_endpoint_mismatch"),
+            "{response}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn l4_forward_refuses_static_credential_before_dial() {
+        const CREDENTIALED: &str =
+            "provider_credentialed: true, allow_uninspected_credentials: true";
+        const ALLOWED: &str = "provider_credentialed: true, allow_uninspected_credentials: true, allow_plaintext_credentials: true";
+        for endpoints in [
+            &[CREDENTIALED][..],
+            // Every credentialed endpoint that matches the route must opt in.
+            &[ALLOWED, CREDENTIALED],
+            // Without credential provenance, every matching endpoint must opt in.
+            &[
+                "allow_plaintext_credentials: true",
+                "allow_plaintext_credentials: false",
+            ],
+            // An uncredentialed endpoint cannot opt in for a credentialed one.
+            &[CREDENTIALED, "allow_plaintext_credentials: true"],
+            // A credentialed endpoint also needs the uninspected-traffic opt-in.
+            &["provider_credentialed: true, allow_plaintext_credentials: true"],
+        ] {
+            let (response, received) =
+                static_credential_through_proxy(endpoints, false, false).await;
+            assert_eq!(received, None, "unexpected upstream request: {endpoints:?}");
+            assert!(
+                response.contains("credential_injection_failed"),
+                "{endpoints:?}: {response}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn l4_forward_sends_static_credential_over_plaintext_when_policy_allows() {
+        const ALLOWED: &str = "provider_credentialed: true, allow_uninspected_credentials: true, allow_plaintext_credentials: true";
+        for endpoints in [
+            &[ALLOWED][..],
+            &["allow_plaintext_credentials: true"],
+            // Only credentialed endpoints decide when one matches.
+            &[ALLOWED, "allow_plaintext_credentials: false"],
+        ] {
+            let (response, received) =
+                static_credential_through_proxy(endpoints, false, false).await;
+            let received = received.unwrap_or_else(|| panic!("no upstream request: {response}"));
+            assert!(
+                received.contains("Authorization: Bearer test-token\r\n"),
+                "{endpoints:?}: {received}"
+            );
+            assert!(
+                response.starts_with("HTTP/1.1 204"),
+                "{endpoints:?}: {response}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn inspected_forward_sends_static_credential_over_plaintext_only_when_policy_allows() {
+        const INSPECTED: &str = "provider_credentialed: true, protocol: rest, enforcement: enforce, rules: [{ allow: { method: GET, path: '/**' } }]";
+        let allowed = format!("{INSPECTED}, allow_plaintext_credentials: true");
+        for endpoints in [
+            &[INSPECTED][..],
+            // Every credentialed endpoint that matches the route must opt in,
+            // whichever one route selection picks.
+            &[&allowed, INSPECTED],
+            &[INSPECTED, &allowed],
+        ] {
+            let (response, received) =
+                static_credential_through_proxy(endpoints, false, false).await;
+            assert_eq!(received, None, "unexpected upstream request: {endpoints:?}");
+            assert!(
+                response.contains("credential_injection_failed"),
+                "{endpoints:?}: {response}"
+            );
+        }
+
+        let (response, received) = static_credential_through_proxy(&[&allowed], false, false).await;
+        let received = received.unwrap_or_else(|| panic!("no upstream request: {response}"));
+        assert!(
+            received.contains("Authorization: Bearer test-token\r\n"),
+            "{received}"
+        );
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn connect_tunnel_sends_static_credential_over_plaintext_only_when_policy_allows() {
+        for endpoint in [
+            "provider_credentialed: true, allow_uninspected_credentials: true",
+            "provider_credentialed: true, protocol: rest, enforcement: enforce, rules: [{ allow: { method: GET, path: '/**' } }]",
+        ] {
+            let (response, received) =
+                static_credential_through_proxy(&[endpoint], false, true).await;
+            assert_eq!(received, None, "{endpoint}: {response}");
+            assert!(
+                response.contains(r#""error":"credential_"#),
+                "{endpoint}: {response}"
+            );
+
+            let allowed = format!("{endpoint}, allow_plaintext_credentials: true");
+            let (response, received) =
+                static_credential_through_proxy(&[&allowed], false, true).await;
+            let received = received.unwrap_or_else(|| panic!("{endpoint}: {response}"));
+            assert!(
+                received.contains("Authorization: Bearer test-token\r\n"),
+                "{endpoint}: {received}"
+            );
+            assert!(response.contains("HTTP/1.1 204"), "{endpoint}: {response}");
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn connect_refuses_credentialed_native_tcp_endpoint_without_opt_in() {
+        let (response, received) = static_credential_through_proxy(
+            &["provider_credentialed: true, protocol: tcp"],
+            false,
+            true,
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        assert_eq!(received, None);
     }
 
     /// End-to-end regression for the gator finding on PR #2162: with no TLS
@@ -18557,6 +19435,168 @@ network_policies:
         assert!(
             !resp.contains("503"),
             "SSRF runs before the fail-closed gate, so the 503 must not appear; got: {resp:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn forward_rest_query_separators_respect_matching_endpoints() {
+        use tracing::instrument::WithSubscriber as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let endpoints = r#"      - host: "127.0.0.1"
+        port: 80
+        path: /catalog/items
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: /catalog/items }
+      - host: "127.0.0.1"
+        port: 80
+        path: "/catalog/**"
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: "/catalog/**" }
+        deny_rules:
+          - { method: GET, path: /catalog/items, query: { sort: newest } }
+"#;
+        // Passing L7 reaches the distinct loopback destination refusal.
+        for (target, expected_stage) in [
+            ("/catalog/items?label=pen%3bblue&sort=date", "ssrf"),
+            ("/catalog/notes?label=pen;blue", "ssrf"),
+            ("/catalog/items?label=pen;blue", "forward-l7-deny"),
+        ] {
+            let url = format!("http://127.0.0.1{target}");
+            let capture = openshell_ocsf::test_support::OcsfCapture::default();
+            let subscriber = tracing_subscriber::registry().with(capture.clone());
+            let (response, stages) = Box::pin(drive_forward_through_handler(endpoints, &url))
+                .with_subscriber(subscriber)
+                .await;
+            assert_eq!(stages, [expected_stage], "{target}");
+            if expected_stage == "forward-l7-deny" {
+                assert!(String::from_utf8_lossy(&response).contains("invalid_rest_query"));
+                let record = capture
+                    .json_events()
+                    .into_iter()
+                    .find(|event| event["class_uid"] == 4002 && event["action"] == "Denied")
+                    .expect("forward HTTP denial");
+                assert_eq!(record["src_endpoint"]["ip"], "127.0.0.1");
+                assert_eq!(
+                    record["actor"]["process"]["name"],
+                    std::env::current_exe().unwrap().to_string_lossy().as_ref()
+                );
+                assert!(!record.to_string().contains("pen;blue"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn forward_graphql_checks_get_and_post_parameters_before_the_destination() {
+        // Loopback is always blocked by the destination check, which runs after L7.
+        // Its distinct denial stage proves whether the request passed inspection.
+        for enforcement in ["enforce", "audit"] {
+            let endpoint = format!(
+                r#"      - host: "127.0.0.1"
+        port: 80
+        path: /graphql
+        protocol: graphql
+        enforcement: {enforcement}
+        rules:
+          - allow:
+              operation_type: query
+              fields: [viewer]
+"#
+            );
+            for (query, expected_stage, alias) in [
+                ("query=%7Bviewer%7D&vendor=one&Vendor=two", "ssrf", false),
+                (
+                    "%51uery=%7Badmin%7D&query=%7Bviewer%7D",
+                    "forward-l7-deny",
+                    true,
+                ),
+                (
+                    "query=%7Badmin%7D",
+                    if enforcement == "audit" {
+                        "ssrf"
+                    } else {
+                        "forward-l7-deny"
+                    },
+                    false,
+                ),
+            ] {
+                let target = format!("http://127.0.0.1/graphql?{query}");
+                let (response, stages) =
+                    Box::pin(drive_forward_through_handler(&endpoint, &target)).await;
+                assert_eq!(stages, [expected_stage], "{enforcement} {target}");
+                let response = std::str::from_utf8(&response).unwrap();
+                assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+                assert_eq!(response.contains("noncanonical alias"), alias, "{response}");
+            }
+            let body = r#"{"query":"{ viewer }","extra":"&query=mutation%7BdeleteAll%7D&x="}"#;
+            for (query, media_type, stage) in [
+                ("trace=1", "application/json", "ssrf"),
+                (
+                    "operationName=Delete",
+                    "application/json",
+                    "forward-l7-deny",
+                ),
+                (
+                    "trace=1",
+                    "application/x-www-form-urlencoded",
+                    "forward-l7-deny",
+                ),
+            ] {
+                let request = format!(
+                    "POST http://127.0.0.1/graphql?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let (_, stages) = Box::pin(drive_requests_through_handler(
+                    &endpoint,
+                    vec![request],
+                    None,
+                    None,
+                ))
+                .await;
+                assert_eq!(stages, [stage], "{enforcement} {query} {media_type}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn forward_graphql_rejects_a_stripped_content_type_on_the_wire() {
+        let Some(ip) = non_loopback_test_ipv4() else {
+            eprintln!("skipping: no routable non-loopback IPv4 test address");
+            return;
+        };
+        let upstream = TcpListener::bind((ip, 0)).await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let endpoint = format!(
+            "      - {{ host: '{ip}', port: {port}, allowed_ips: ['{ip}/32'], protocol: graphql, rules: [{{ allow: {{ operation_type: query }} }}] }}\n"
+        );
+        let body = r#"{"query":"{ viewer }"}"#;
+        let request = format!(
+            "POST http://{ip}:{port}/graphql HTTP/1.1\r\nHost: {ip}:{port}\r\nContent-Type: application/json\r\nConnection: Content-Type\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        // The upstream never responds. The proxy must reject the final headers locally.
+        let (response, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Box::pin(drive_requests_through_handler(
+                &endpoint,
+                vec![request],
+                None,
+                None,
+            )),
+        )
+        .await
+        .expect("forward proxy must reject before waiting for an upstream response");
+        assert!(
+            response.starts_with(b"HTTP/1.1 415 "),
+            "{}",
+            String::from_utf8_lossy(&response)
         );
     }
 

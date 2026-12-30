@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Conformance, continuity, features and drivers tests an environment can't pass
-# yet.
+# Conformance, continuity, features, drivers and destructive tests an
+# environment can't pass yet.
 # CI turns the entries for each environment into OPENSHELL_TEST_UNSUPPORTED.
 #
 # Each entry is one issue and the environments it breaks the test in:
@@ -10,52 +10,45 @@
 #   - test: conformance::<module>::<name>
 #     issue: https://github.com/ai-openshell/openshell/issues/<n>
 #     environments:
-#       - ubuntu-k3s/k3s-ha   # a tmachine row: <environment>/<installer>
-#       - vm                  # a host lane: docker, podman, kubernetes or vm
+#       - ubuntu-k3s-postgres/k3s-ha   # a tmachine row: <environment>/<installer>
+#       - kubernetes          # a host lane: kubernetes
+#
+# Each linked issue must have the state:frozen label so the stale bot won't
+# close it while the test is skipped.
 #
 # Add an entry when a migration finds a bug, and delete it in the PR that fixes
 # the bug. A test can appear more than once with different issues, but not twice
 # for one environment. See tests/testkit/README.md#unsupported-tests.
 
-# A gateway replica holds only the logs of the sandboxes connected to it, so a
-# log read on k3s-ha can miss them (#5462).
-- test: conformance::credential_gating::profile_endpoints_bind_static_credentials
-  issue: https://github.com/ai-openshell/openshell/issues/5752
+# Moving the gateway between nodes needs a cluster with two nodes or more, and
+# the tmachine k3s environments run one.
+- test: kubernetes_spire_node_local::node_local_broker_follows_the_gateway_across_nodes
+  issue: https://github.com/ai-openshell/openshell/issues/6249
   environments:
-    - ubuntu-k3s/k3s-ha
-    - ubuntu-k3s-ipv6/k3s-ha
-- test: conformance::network_egress::fail_closed_middleware_blocks_uninspectable_traffic
-  issue: https://github.com/ai-openshell/openshell/issues/5752
-  environments:
-    - ubuntu-k3s/k3s-ha
-    - ubuntu-k3s-ipv6/k3s-ha
-- test: conformance::policy_dns_ipv6::supervisor_reports_ipv6_egress_decision
-  issue: https://github.com/ai-openshell/openshell/issues/5752
-  environments:
-    - ubuntu-k3s/k3s-ha
-    - ubuntu-k3s-ipv6/k3s-ha
+    - ubuntu-k3s-spire-node-local/k3s-spire-node-local
 
-# The VM driver can't recover the preserved overlay disk on restart.
-- test: conformance::lifecycle::on_failure_policy_restarts_main_and_keeps_workspace
-  issue: https://github.com/ai-openshell/openshell/issues/5507
+# One supervisor per node needs two nodes or more to show that each sandbox
+# stays on its own node's supervisor.
+- test: kubernetes_shared_supervisor_node::each_workload_is_served_by_its_own_nodes_supervisor
+  issue: https://github.com/ai-openshell/openshell/issues/6249
   environments:
-    - vm
+    - ubuntu-k3s/k3s-shared-supervisor-node
+- test: kubernetes_shared_supervisor_node::a_supervisor_claiming_another_nodes_member_id_is_refused
+  issue: https://github.com/ai-openshell/openshell/issues/6249
+  environments:
+    - ubuntu-k3s/k3s-shared-supervisor-node
 
-# Cleanup deletes the stopped sandbox while the restarted gateway is still in
-# its startup sweep, before it watches driver events, so the delete never
-# completes (#6242).
-- test: continuity::sandbox_intent::verify
-  issue: https://github.com/ai-openshell/openshell/issues/6242
+# A create right after a gateway restart can cold-start with either supervisor
+# topology while the ready spare reconnects.
+- test: kubernetes_warm_pool::claims_existing_pod_refills_pool_and_restarts_with_fresh_identity
+  issue: https://github.com/ai-openshell/openshell/issues/6502
   environments:
-    - fedora-podman-rootless/rpm-upgrade-source
+    - ubuntu-k3s/k3s-warm-pool
+    - ubuntu-k3s/k3s-warm-pool-shared-supervisor
 
-# Rootless Podman can't relabel the root-owned proxy CA that the driver
-# bind-mounts, so sandbox creation fails (#5795).
-- test: corporate_proxy::approved_egress_uses_authenticated_proxy
-  issue: https://github.com/ai-openshell/openshell/issues/5795
+# The sandbox seccomp filter denies setresuid even when the IDs don't change,
+# so make can't start the compiler (#4102).
+- test: make::make_builds_a_c_program
+  issue: https://github.com/ai-openshell/openshell/issues/4102
   environments:
-    - fedora-podman-rootless-corporate-proxy/rpm
-- test: corporate_proxy::intercepting_proxy_ca_is_trusted_by_supervisor_and_workload
-  issue: https://github.com/ai-openshell/openshell/issues/5795
-  environments:
-    - fedora-podman-rootless-corporate-proxy/rpm
+    - ubuntu-k3s-workloads/k3s

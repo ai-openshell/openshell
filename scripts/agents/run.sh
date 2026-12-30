@@ -266,11 +266,14 @@ end
 def validate_option(name, spec, value)
   values = Array(spec.fetch("values", [])).map(&:to_s)
   minimum = spec["min_integer"]
+  pattern = spec["pattern"]
   return if values.include?(value)
   return if minimum && value.match?(/\A(?:0|-?[1-9][0-9]*)\z/) && value.to_i >= minimum
+  return if pattern && value.match?(/\A(?:#{pattern})\z/)
 
   supported = values.dup
   supported << "integer >= #{minimum}" if minimum
+  supported << "/#{pattern}/" if pattern
   abort "unsupported value '#{value}' for option '#{name}' (supported: #{supported.join(', ')})"
 end
 resolved_options = declared_options.to_h do |name, spec|
@@ -377,6 +380,36 @@ resolve_manifest_path() {
         /*) printf '%s' "$path" ;;
         *) printf '%s/%s' "$AGENT_DIR" "$path" ;;
     esac
+}
+
+# Fill {{OPTION_<NAME>}} and {{OPTION_<NAME>_SLUG}} (lowercase, each other
+# character as "-") in provider names and profiles.
+render_options() {
+    shopt -u patsub_replacement 2>/dev/null || true
+    local text="$1" option name value slug
+    for option in ${OPTION_ENV_ARGS[@]+"${OPTION_ENV_ARGS[@]}"}; do
+        name="${option%%=*}"
+        name="${name#OPENSHELL_AGENT_OPTION_}"
+        value="${option#*=}"
+        slug="$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]/-/g')"
+        text="${text//"{{OPTION_${name}_SLUG}}"/$slug}"
+        text="${text//"{{OPTION_${name}}}"/$value}"
+    done
+    [[ "$text" != *"{{OPTION_"* ]] || fail "unknown option placeholder in provider name or profile"
+    printf '%s\n' "$text"
+}
+
+# Drop profile lines that end in "# only-if OPTION_<NAME>=<value>" unless that
+# runtime option has that value.
+drop_unselected_lines() {
+    local line var
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ \#\ only-if\ (OPTION_[A-Z0-9_]+)=([^[:space:]]+)[[:space:]]*$ ]]; then
+            var="OPENSHELL_AGENT_${BASH_REMATCH[1]}"
+            [[ "${!var:-}" == "${BASH_REMATCH[2]}" ]] || continue
+        fi
+        printf '%s\n' "$line"
+    done
 }
 
 expand_home_path() {
@@ -658,8 +691,10 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
     profile_var="PROVIDER_${provider_index}_PROFILE"
     name_var="PROVIDER_${provider_index}_NAME"
     refresh_key_var="PROVIDER_${provider_index}_REFRESH_CREDENTIAL_KEY"
+    provider_name="$(render_options "${!name_var}")"
+    set_var "$name_var" "$provider_name"
     case "${!profile_var}" in
-        github-gator|github-app-gator)
+        github-gator*|github-app-gator*)
             [[ -z "$GITHUB_PROVIDER_OVERRIDE" ]] || set_var "$name_var" "$GITHUB_PROVIDER_OVERRIDE"
             ;;
         codex-gator)
@@ -681,6 +716,7 @@ trap 'cleanup_config; cleanup_payload' EXIT
 log "Preparing $AGENT_DISPLAY_NAME with harness '$HARNESS' in '$RUN_MODE' mode on gateway '$GATEWAY'."
 for option in ${OPTION_ENV_ARGS[@]+"${OPTION_ENV_ARGS[@]}"}; do
     log "Runtime option ${option#OPENSHELL_AGENT_OPTION_}."
+    export "$option" # for host_command sources and "# only-if" profile lines
 done
 source "$SCRIPT_DIR/image.sh"
 prepare_agent_image_transport
@@ -773,7 +809,7 @@ prepare_immutable_sandbox_source() {
         tar --exclude './gator/logs' --exclude './logs' -cf - .
     ) | (
         cd "$build_context"
-        tar -xf -
+        tar -xpf -
     )
 
     rm -rf "$build_context/openshell-agent-payload"
@@ -847,6 +883,9 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
         reset=1
     fi
     profile_file="$(resolve_profile_file "$profile_id")"
+    profile_id="$(render_options "$profile_id")"
+    render_options "$(drop_unselected_lines < "$profile_file")" > "$PAYLOAD_PARENT/$profile_id.yaml"
+    profile_file="$PAYLOAD_PARENT/$profile_id.yaml"
 
     log "Importing provider profile '$profile_id' for provider '$provider_name'."
     import_provider_profile "$profile_id" "$profile_file"
@@ -934,6 +973,10 @@ case "$HARNESS" in
             "CODEX_MODEL=${CODEX_MODEL:-$HARNESS_MODEL}"
             "CODEX_REASONING=${CODEX_REASONING:-$HARNESS_REASONING}"
         )
+        codex_claims="$(ruby "$SCRIPT_DIR/runtime/harnesses/codex/host-claims.rb")"
+        if [[ -n "$codex_claims" ]]; then
+            HARNESS_ENV_ARGS+=("CODEX_AUTH_CLAIMS=$codex_claims")
+        fi
         ;;
 esac
 
@@ -969,12 +1012,30 @@ run_agent_sandbox
 # behavior for other users. The supervisor picks them up on its settings poll.
 # A failure leaves the gateway default (manual proposal approval) in effect, so
 # warn instead of tearing down the running sandbox.
+# The gateway rejects a sandbox value for a key it sets globally, and the global
+# value applies. Skip such keys, and warn only when the global value differs.
+# If the global settings can't be read, try every key as before.
+global_setting() {
+    # The response can exceed the limit on process arguments, so use stdin.
+    printf '%s' "$GLOBAL_SETTINGS_JSON" | ruby -rjson -e '
+        value = JSON.parse(STDIN.read).dig("settings", ARGV[0])
+        print value unless value.nil? || value == "<unset>"
+    ' "$1" 2>/dev/null
+}
 if ((SETTING_COUNT > 0)); then
     log "Configuring sandbox settings."
+    GLOBAL_SETTINGS_JSON="$(openshell_cmd settings get --global --json 2>/dev/null || true)"
 fi
 for ((setting_index = 0; setting_index < SETTING_COUNT; setting_index++)); do
     key_var="SETTING_${setting_index}_KEY"
     value_var="SETTING_${setting_index}_VALUE"
+    global_value="$(global_setting "${!key_var}")" || global_value=""
+    if [[ -n "$global_value" ]]; then
+        if [[ "$global_value" != "${!value_var}" ]]; then
+            log "warning: gateway '$GATEWAY' sets '${!key_var}' globally to '$global_value', not '${!value_var}'; the global value applies to sandbox '$SANDBOX_NAME'."
+        fi
+        continue
+    fi
     if ! openshell_cmd settings set "$SANDBOX_NAME" --key "${!key_var}" --value "${!value_var}" >/dev/null; then
         log "warning: could not set '${!key_var}' on sandbox '$SANDBOX_NAME'; if the gateway manages it globally, the global value applies."
     fi

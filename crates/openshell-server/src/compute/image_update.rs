@@ -420,6 +420,16 @@ impl ComputeRuntime {
         id: &str,
         now: tokio::time::Instant,
     ) -> Result<(), Status> {
+        // The recovery future carries full persisted sandbox records; keep it
+        // off the caller's stack (clippy::large_futures).
+        Box::pin(self.recover_one_sandbox_update_at_unboxed(id, now)).await
+    }
+
+    async fn recover_one_sandbox_update_at_unboxed(
+        &self,
+        id: &str,
+        now: tokio::time::Instant,
+    ) -> Result<(), Status> {
         let Some(_gate) = self.lifecycle_gates.try_lock_for(id) else {
             return Ok(());
         };
@@ -591,11 +601,11 @@ mod tests {
         COMPUTE_RUNTIME_IDENTITY_ANNOTATION, apply_driver_snapshot, provisioning_deadline,
     };
     use crate::persistence::{ObjectType, Store};
+    use crate::record_forwarder::SandboxRecordForwarder;
     use crate::sandbox_index::SandboxIndex;
     use crate::sandbox_watch::SandboxWatchBus;
     use crate::supervisor_session::SupervisorSessionRegistry;
     use crate::test_support::{FakeComputeDriver, FakeComputeDriverCall};
-    use crate::tracing_bus::TracingLogBus;
     use openshell_core::proto::compute::v1::{DriverSandbox, DriverSandboxStatus};
     use openshell_core::proto::datamodel::v1::ObjectMeta;
     use openshell_core::proto::{SandboxSpec, SandboxTemplate};
@@ -621,7 +631,7 @@ mod tests {
             store.clone(),
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await

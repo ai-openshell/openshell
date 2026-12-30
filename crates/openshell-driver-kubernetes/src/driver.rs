@@ -5,9 +5,10 @@
 
 use crate::config::{
     DEFAULT_SANDBOX_SERVICE_ACCOUNT_NAME, DEFAULT_SANDBOX_UID, DEFAULT_WORKSPACE_STORAGE_SIZE,
-    KubernetesComputeConfig, KubernetesControlConnection, OperatorNamespaceAllowlist,
-    SupervisorTopology, WorkspaceMode, is_dns_1123_label, managed_namespace,
-    managed_namespace_prefix, validate_managed_namespace_name,
+    HASHED_MANAGED_NAMESPACE_PREFIX, KubernetesComputeConfig, KubernetesControlConnection,
+    OperatorNamespaceAllowlist, SupervisorTopology, WorkspaceMode, WorkspaceVolume,
+    is_dns_1123_label, managed_namespace, managed_namespace_prefix, parse_quantity_bytes,
+    validate_managed_namespace_name,
 };
 use crate::isolation::{
     BOUNDARY_PAIR_LABEL, BOUNDARY_ROLE_LABEL, KubernetesControlPath,
@@ -33,7 +34,7 @@ use k8s_openapi::api::authentication::v1::{
 };
 use k8s_openapi::api::core::v1::{
     ConfigMap, Event as KubeEventObj, Namespace, Node, PersistentVolumeClaimVolumeSource, Pod,
-    Secret, Service, ServiceAccount, Volume, VolumeMount,
+    PodStatus, Secret, Service, ServiceAccount, Volume, VolumeMount,
 };
 use k8s_openapi::api::networking::v1::{
     NetworkPolicy, NetworkPolicyIngressRule, NetworkPolicyPeer, NetworkPolicyPort,
@@ -53,8 +54,9 @@ use kube::{Client, Error as KubeError};
 use openshell_core::NetworkSupervisorTrustBundle;
 use openshell_core::driver_mounts;
 use openshell_core::driver_utils::{
-    LABEL_GATEWAY_ID, LABEL_MANAGED_BY, LABEL_MANAGED_BY_VALUE, LABEL_SANDBOX_ID,
-    LABEL_SANDBOX_NAME, LABEL_SANDBOX_WORKSPACE, openshell_sandbox_label_selector,
+    CONDITION_POD_EVICTION, CONDITION_POD_FAILED, LABEL_GATEWAY_ID, LABEL_MANAGED_BY,
+    LABEL_MANAGED_BY_VALUE, LABEL_SANDBOX_ID, LABEL_SANDBOX_NAME, LABEL_SANDBOX_WORKSPACE,
+    POD_FAILED_MESSAGE, TERMINAL_KUBELET_POD_REASONS, openshell_sandbox_label_selector,
 };
 use openshell_core::gpu::{driver_gpu_requirements, effective_driver_gpu_count};
 use openshell_core::progress::{
@@ -63,12 +65,13 @@ use openshell_core::progress::{
 };
 use openshell_core::proto::compute::v1::{
     CpuResourceCapabilities, DriverCondition as SandboxCondition,
-    DriverPlatformEvent as PlatformEvent, DriverSandbox as Sandbox,
-    DriverSandboxSpec as SandboxSpec, DriverSandboxStatus as SandboxStatus,
-    DriverSandboxTemplate as SandboxTemplate, GetCapabilitiesResponse, GpuResourceCapabilities,
-    GpuResourceRequirements, MemoryResourceCapabilities, ResourceCapabilities,
-    WatchSandboxesDeletedEvent, WatchSandboxesEvent, WatchSandboxesPlatformEvent,
-    WatchSandboxesSandboxEvent, watch_sandboxes_event,
+    DriverPlatformEvent as PlatformEvent, DriverRuntimeTermination, DriverRuntimeTerminationCause,
+    DriverSandbox as Sandbox, DriverSandboxSpec as SandboxSpec,
+    DriverSandboxStatus as SandboxStatus, DriverSandboxTemplate as SandboxTemplate,
+    GetCapabilitiesResponse, GpuResourceCapabilities, GpuResourceRequirements,
+    MemoryResourceCapabilities, ResourceCapabilities, WatchSandboxesDeletedEvent,
+    WatchSandboxesEvent, WatchSandboxesPlatformEvent, WatchSandboxesSandboxEvent,
+    watch_sandboxes_event,
 };
 use openshell_core::proto_struct::{from_struct, value_to_json};
 use openshell_isolation_interface::contract::ResolvedWorkloadIdentity;
@@ -121,6 +124,9 @@ const SANDBOX_RUNTIME_LAUNCH_FAILURE_HOLD: Duration = Duration::from_secs(30);
 const ANNOTATION_SANDBOX_RUNTIME_GENERATION: &str = "openshell.ai/sandbox-runtime-generation";
 const ANNOTATION_SANDBOX_RUNTIME_READINESS: &str = "openshell.ai/sandbox-runtime-readiness";
 const ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: &str = "openshell.ai/sandbox-runtime-workload-uid";
+/// Gateway runtime generation the bound workload Pod was launched for.
+const ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION: &str =
+    "openshell.ai/sandbox-runtime-workload-gateway-generation";
 const ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID: &str =
     "openshell.ai/sandbox-runtime-supervisor-uid";
 const ANNOTATION_SANDBOX_RUNTIME_MAIN_PROCESS_SPEC: &str =
@@ -147,10 +153,14 @@ const ANNOTATION_SANDBOX_RUNTIME_CONTROL_POLICY_GENERATION: &str =
 const ANNOTATION_ADDITIONAL_CA_GENERATION: &str = "openshell.ai/additional-ca-generation";
 const ADDITIONAL_CA_CONFIG_MAP_PREFIX: &str = "openshell-additional-ca-";
 const ADDITIONAL_CA_DATA_KEY: &str = "ca.crt";
+/// Driver-owned record of the caller-selected image-pull Secret names admitted
+/// at create time.
+const ANNOTATION_CALLER_IMAGE_PULL_SECRETS: &str = "openshell.ai/caller-image-pull-secrets";
 
-/// A validated immutable `ConfigMap` generation selected for a supervisor Pod.
-/// This contains only an object name and non-secret digest; PEM bytes remain in
-/// the API object and are never copied into a workload template or Secret.
+/// A validated immutable `ConfigMap` generation selected for a dedicated
+/// supervisor Pod. This contains only an object name and non-secret digest;
+/// PEM bytes remain in the API object and are never copied into a workload
+/// template. Shared generations carry the public PEM in their launch material.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NetworkAdditionalCaConfigMap {
     name: String,
@@ -433,7 +443,7 @@ enum GenerationLaunchTarget {
         control_policy: Option<VerifiedControlPolicy>,
     },
     Shared {
-        shared: SharedSupervisor,
+        shared: Box<SharedSupervisor>,
         route: String,
         target: SharedSupervisorTarget,
         control_policy: VerifiedControlPolicy,
@@ -632,6 +642,27 @@ async fn patch_dynamic_object_if(
         .map_err(KubernetesDriverError::from_kube)
 }
 
+/// Reconcile sidecar aliases with the latest template on every optimistic retry.
+async fn patch_sandbox_restart(
+    api: &Api<DynamicObject>,
+    name: &str,
+    sidecar: Option<&crate::config::TrustedSidecarConfig>,
+    mut patch_for_version: impl FnMut(&str) -> serde_json::Value,
+) -> Result<DynamicObject, KubernetesDriverError> {
+    patch_dynamic_object_if(api, name, |current, version| {
+        let mut patch = patch_for_version(version);
+        if let Some(sidecar) = sidecar {
+            sidecar.mutate_restart_template(
+                &current.data["spec"]["podTemplate"],
+                &mut patch["spec"]["podTemplate"],
+            );
+        }
+        Some(patch)
+    })
+    .await?
+    .ok_or(KubernetesDriverError::NotFound)
+}
+
 /// Delete `pod` by UID and wait until it is gone. A Pod that has since been
 /// created under the same name, such as by a restart on another replica, is
 /// left running and does not extend the wait.
@@ -801,6 +832,16 @@ struct KubernetesSandboxDriverConfig {
     pod: KubernetesPodDriverConfig,
     containers: KubernetesDriverContainersConfig,
     volumes: Vec<KubernetesDriverVolumeConfig>,
+    /// Per-sandbox override of the gateway-wide `workspace_volume`. `None`
+    /// (unset) uses the gateway default. Only honoured on gateways that enable
+    /// `allow_driver_config`.
+    #[serde(default)]
+    workspace_volume: Option<WorkspaceVolume>,
+    /// Per-sandbox override of the workspace size — the `emptyDir` `sizeLimit`
+    /// or the PVC storage request. `None` uses `workspace_default_storage_size`.
+    /// Rejected when it exceeds the gateway `workspace_max_storage_size`.
+    #[serde(default)]
+    workspace_storage_size: Option<String>,
 }
 
 impl KubernetesSandboxDriverConfig {
@@ -818,6 +859,7 @@ impl KubernetesSandboxDriverConfig {
     }
 
     fn validate(&self) -> Result<(), String> {
+        validate_kubernetes_driver_image_pull_secrets(&self.pod.image_pull_secrets)?;
         validate_kubernetes_driver_volumes(&self.volumes)?;
         validate_kubernetes_driver_volume_mounts(
             &self.volumes,
@@ -842,6 +884,10 @@ struct KubernetesPodDriverConfig {
     runtime_class_name: String,
     tolerations: Vec<serde_json::Value>,
     priority_class_name: String,
+    /// Existing registry pull Secrets in the sandbox namespace, referenced by
+    /// name. Reference-only and subject to resource admission; never created or
+    /// mutated by the driver. Requires `allow_driver_config_image_pull_secrets`.
+    image_pull_secrets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -956,6 +1002,27 @@ const KUBERNETES_DRIVER_PROTECTED_MOUNT_PATHS: &[&str] = &[
     SANDBOX_PROXY_CA_MOUNT_PATH,
 ];
 
+/// Maximum caller-selected image-pull Secret references per sandbox.
+const KUBERNETES_DRIVER_MAX_IMAGE_PULL_SECRETS: usize = 8;
+
+fn validate_kubernetes_driver_image_pull_secrets(names: &[String]) -> Result<(), String> {
+    if names.len() > KUBERNETES_DRIVER_MAX_IMAGE_PULL_SECRETS {
+        return Err(format!(
+            "pod.image_pull_secrets must not exceed {KUBERNETES_DRIVER_MAX_IMAGE_PULL_SECRETS} entries"
+        ));
+    }
+    let mut seen = HashSet::new();
+    for name in names {
+        validate_kubernetes_dns1123_subdomain(name, "pod.image_pull_secrets[]")?;
+        if !seen.insert(name.as_str()) {
+            return Err(format!(
+                "duplicate kubernetes driver_config pod.image_pull_secrets '{name}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_kubernetes_driver_volumes(
     volumes: &[KubernetesDriverVolumeConfig],
 ) -> Result<(), String> {
@@ -1028,8 +1095,25 @@ fn validate_kubernetes_driver_volume_mounts(
 }
 
 // TODO: replace with an openshell_core Kubernetes-name helper once available.
-fn is_dns_subdomain(value: &str) -> bool {
-    value.len() <= 253 && value.split('.').all(is_dns_1123_label)
+fn is_kubernetes_resource_name(value: &str) -> bool {
+    // Kubernetes IsDNS1123Subdomain: ≤253 chars total, no per-segment cap.
+    let len = value.len();
+    if len == 0 || len > 253 {
+        return false;
+    }
+    value.split('.').all(|seg| {
+        let bytes = seg.as_bytes();
+        let seg_len = bytes.len();
+        if seg_len == 0 {
+            return false;
+        }
+        let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        is_alnum(bytes[0])
+            && is_alnum(bytes[seg_len - 1])
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
 }
 
 fn validate_kubernetes_dns1123_label(value: &str, field: &str) -> Result<(), String> {
@@ -1042,9 +1126,9 @@ fn validate_kubernetes_dns1123_label(value: &str, field: &str) -> Result<(), Str
 }
 
 fn validate_kubernetes_dns1123_subdomain(value: &str, field: &str) -> Result<(), String> {
-    if !is_dns_subdomain(value) {
+    if !is_kubernetes_resource_name(value) {
         return Err(format!(
-            "{field} must be a DNS-1123 subdomain: use lowercase alphanumeric characters, '-' or '.', start and end with an alphanumeric character, and use at most 253 characters"
+            "{field} must be a valid Kubernetes resource name: use lowercase alphanumeric characters, '-' or '.', start and end with an alphanumeric character, and use at most 253 characters"
         ));
     }
     Ok(())
@@ -1148,6 +1232,15 @@ const WORKSPACE_VOLUME_NAME: &str = "workspace";
 /// contents into the PVC before the agent starts.
 const WORKSPACE_MOUNT_PATH: &str = "/sandbox";
 
+/// Directory on the workspace PVC that the agent container mounts at
+/// `/sandbox`.  The provisioner decides the owner and mode of the PVC root
+/// (local-path creates it root-owned with mode `0777`), and the non-root
+/// init container cannot change them, so the init container creates this
+/// directory owned by the sandbox identity with mode `0700`, as the Docker
+/// and Podman drivers create `/sandbox`.  `openshell-sandbox
+/// seed-private-workspace` uses the same name.
+const WORKSPACE_SUB_PATH: &str = "sandbox";
+
 /// Mount path for the workspace PVC in the **init** container.  A temporary
 /// path so the init container can see the image's original `/sandbox` and
 /// copy it into the PVC.
@@ -1183,7 +1276,7 @@ pub struct KubernetesComputeDriver {
     watch_client: Client,
     sandbox_api_version: Arc<OnceCell<&'static str>>,
     lifecycle_gates: Arc<LifecycleGates>,
-    app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex,
+
     config: KubernetesComputeConfig,
     /// Gateway-normalized destination trust available only to this in-process
     /// driver. The external driver protocol deliberately has no transport for
@@ -1233,7 +1326,7 @@ impl KubernetesComputeDriver {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config,
             network_trust_bundle: None,
             operator_allowlist: None,
@@ -1285,6 +1378,8 @@ impl KubernetesComputeDriver {
         config: KubernetesComputeConfig,
         shutdown_rx: tokio::sync::watch::Receiver<bool>,
         supervision: SharedSupervision,
+        network_trust_bundle: Option<NetworkSupervisorTrustBundle>,
+        supervisor_otlp_launch_bytes: usize,
     ) -> Result<Self, KubernetesDriverError> {
         if config.shared_supervisor.is_none() {
             return Err(KubernetesDriverError::Precondition(
@@ -1292,10 +1387,11 @@ impl KubernetesComputeDriver {
                     .to_string(),
             ));
         }
-        // The gateway refuses the additional destination CA under the shared
-        // supervisor topology fail-closed, so no trust bundle reaches this
-        // constructor.
-        Self::build(config, shutdown_rx, Some(supervision), None).await
+        validate_shared_network_trust_bundle(
+            network_trust_bundle.as_ref(),
+            supervisor_otlp_launch_bytes,
+        )?;
+        Self::build(config, shutdown_rx, Some(supervision), network_trust_bundle).await
     }
 
     async fn build(
@@ -1304,21 +1400,28 @@ impl KubernetesComputeDriver {
         supervision: Option<SharedSupervision>,
         network_trust_bundle: Option<NetworkSupervisorTrustBundle>,
     ) -> Result<Self, KubernetesDriverError> {
-        if config.warm_pool.enabled && supervision.is_none() {
-            return Err(KubernetesDriverError::Precondition(
-                "warm_pool.enabled requires gateway TLS, launch signing and in-process supervision"
-                    .into(),
-            ));
-        }
+        let mut config = config;
+        config.normalize_image_pull_secrets();
+        config
+            .validate_image_pull_secret_gate()
+            .map_err(KubernetesDriverError::Precondition)?;
         config
             .validate_warm_pools()
             .map_err(KubernetesDriverError::Precondition)?;
+        if config.warm_pool.has_removed_settings() {
+            warn!(
+                "warm_pool.enabled and warm_pool.revision are ignored; templates with ready_within and max_burst define warm pools"
+            );
+        }
         config
             .resource_admission
             .validate()
             .map_err(KubernetesDriverError::Precondition)?;
         config
             .validate_workspace_mode()
+            .map_err(KubernetesDriverError::Precondition)?;
+        config
+            .validate_workspace_sizes()
             .map_err(KubernetesDriverError::Precondition)?;
         config
             .validate_provider_spiffe_workload_api_socket_path()
@@ -1337,6 +1440,9 @@ impl KubernetesComputeDriver {
             .map_err(KubernetesDriverError::Precondition)?;
         config
             .validate_allowed_pod_labels()
+            .map_err(KubernetesDriverError::Precondition)?;
+        config
+            .validate_sandbox_node_selector()
             .map_err(KubernetesDriverError::Precondition)?;
         config
             .validate_supervisor_topology()
@@ -1417,7 +1523,7 @@ impl KubernetesComputeDriver {
         }
         if shared_supervisor.is_some() && !config.supervisor_otlp.is_empty() {
             warn!(
-                "the gateway supervisor topology does not export supervisor OTLP traces or OCSF events or relay workload traces; shared sandbox instances keep console logs and gateway log push"
+                "the gateway supervisor topology does not export supervisor OTLP traces or OCSF events or relay workload traces; shared sandbox instances keep console logs and supervisor-owned history"
             );
         }
         let driver = Self {
@@ -1425,7 +1531,7 @@ impl KubernetesComputeDriver {
             watch_client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config,
             network_trust_bundle,
             operator_allowlist,
@@ -1435,30 +1541,6 @@ impl KubernetesComputeDriver {
 
         if driver.workspace_mode() == WorkspaceMode::Shared {
             driver.backfill_gateway_id_labels().await?;
-        }
-
-        if driver.config.sandbox_runtime.app_listener.common.enabled {
-            let api = driver
-                .supported_sandbox_api_for_lookup(driver.watch_client.clone())
-                .await
-                .map_err(KubernetesDriverError::Message)?;
-            let metadata_api = if driver.config.is_multi_namespace() {
-                Api::<kube::core::PartialObjectMeta<DynamicObject>>::all_with(
-                    driver.watch_client.clone(),
-                    &api.resource,
-                )
-            } else {
-                Api::<kube::core::PartialObjectMeta<DynamicObject>>::namespaced_with(
-                    driver.watch_client.clone(),
-                    &driver.config.namespace,
-                    &api.resource,
-                )
-            };
-            driver.app_endpoint_index.start(
-                metadata_api,
-                driver.openshell_sandbox_selector(),
-                shutdown_rx.clone(),
-            );
         }
 
         driver.spawn_warm_pool_reconciler(shutdown_rx);
@@ -1508,7 +1590,8 @@ impl KubernetesComputeDriver {
     pub async fn authenticate_sandbox(
         &self,
         credential: &str,
-    ) -> Result<(String, String), tonic::Status> {
+    ) -> Result<openshell_core::proto::compute::v1::AuthenticateSandboxResponse, tonic::Status>
+    {
         let (identity, pod) = self.authenticate_supervisor_pod(credential).await?;
         let sandbox_id = pod_sandbox_id(&pod)?;
         let (owner, via_proxy_control) = Self::resolve_sandbox_owner(&pod, &sandbox_id)?;
@@ -1523,6 +1606,8 @@ impl KubernetesComputeDriver {
             .map_err(|_| tonic::Status::internal("failed to read Sandbox resource"))?
             .ok_or_else(|| tonic::Status::permission_denied("sandbox owner not found"))?;
         validate_sandbox_owner_identity(&owner, &sandbox_id, &sandbox)?;
+        self.validate_managed_auth_namespace(&identity.namespace, &sandbox)
+            .await?;
         if warm_pool::claimed_supervisor_pair(&pod, &sandbox_id).is_some() {
             warm_pool::validate_claimed_supervisor(&pod, &sandbox, &sandbox_id)?;
         } else if sandbox
@@ -1539,10 +1624,49 @@ impl KubernetesComputeDriver {
             .uid
             .as_deref()
             .ok_or_else(|| tonic::Status::permission_denied("sandbox owner has no UID"))?;
-        Ok((
-            sandbox_id,
-            kubernetes_runtime_identity(&identity.namespace, resource_uid, &identity.pod_uid),
-        ))
+        let application_endpoint = if self.config.supervisor_topology.is_none() {
+            crate::app_listener::dedicated_endpoint(&pod, &self.config.sandbox_runtime.app_listener)
+        } else {
+            None
+        };
+        Ok(
+            openshell_core::proto::compute::v1::AuthenticateSandboxResponse {
+                sandbox_id,
+                runtime_identity: kubernetes_runtime_identity(
+                    &identity.namespace,
+                    resource_uid,
+                    &identity.pod_uid,
+                ),
+                supervisor_registration: None,
+                application_endpoint,
+            },
+        )
+    }
+
+    async fn validate_managed_auth_namespace(
+        &self,
+        namespace: &str,
+        sandbox: &DynamicObject,
+    ) -> Result<(), tonic::Status> {
+        if self.config.workspace_mode != WorkspaceMode::Managed {
+            return Ok(());
+        }
+        let denied = || {
+            tonic::Status::permission_denied("sandbox workspace does not own the managed namespace")
+        };
+        let workspace = annotation_or_label(sandbox, LABEL_SANDBOX_WORKSPACE).ok_or_else(denied)?;
+        let managed =
+            self.find_managed_namespace(&workspace)
+                .await
+                .map_err(|error| match error {
+                    KubernetesDriverError::InvalidArgument(_)
+                    | KubernetesDriverError::Precondition(_) => denied(),
+                    _ => tonic::Status::unavailable("managed namespace lookup is unavailable"),
+                })?;
+        if managed.as_ref().and_then(|ns| ns.metadata.name.as_deref()) != Some(namespace) {
+            return Err(denied());
+        }
+        Ok(())
     }
 
     async fn authenticate_supervisor_pod(
@@ -1688,7 +1812,7 @@ impl KubernetesComputeDriver {
         workspace: &str,
     ) -> Result<(), KubernetesDriverError> {
         if self.config.workspace_mode == WorkspaceMode::Managed {
-            validate_managed_namespace_name(&self.config.gateway_id, workspace)
+            validate_managed_namespace_name(workspace)
                 .map_err(KubernetesDriverError::InvalidArgument)?;
         }
         Ok(())
@@ -1759,6 +1883,53 @@ impl KubernetesComputeDriver {
         Ok(())
     }
 
+    /// Check only the two names this gateway could have provisioned for the workspace.
+    pub(super) async fn find_managed_namespace(
+        &self,
+        workspace: &str,
+    ) -> Result<Option<Namespace>, KubernetesDriverError> {
+        validate_managed_namespace_name(workspace)
+            .map_err(KubernetesDriverError::InvalidArgument)?;
+        let namespaces: Api<Namespace> = Api::all(self.client.clone());
+        let gateway_id = &self.config.gateway_id;
+        let hashed_name = managed_namespace(gateway_id, workspace);
+        let legacy_name = format!("{}{workspace}", managed_namespace_prefix(gateway_id));
+        let candidates = tokio::time::timeout(KUBE_API_TIMEOUT, async {
+            let hashed = namespaces.get_opt(&hashed_name).await?;
+            let legacy = if is_dns_1123_label(&legacy_name) {
+                namespaces.get_opt(&legacy_name).await?
+            } else {
+                None
+            };
+            Ok::<_, KubeError>([hashed, legacy])
+        })
+        .await
+        .map_err(|_| KubernetesDriverError::Message("timeout looking up managed namespace".into()))?
+        .map_err(KubernetesDriverError::from_kube)?;
+        let mut owned = candidates.into_iter().flatten().filter(|ns| {
+            is_namespace_owned_by_workspace(ns.metadata.labels.as_ref(), gateway_id, workspace)
+        });
+        let Some(namespace) = owned.next() else {
+            return Ok(None);
+        };
+        if owned.next().is_some() {
+            return Err(KubernetesDriverError::Precondition(format!(
+                "multiple managed namespaces belong to workspace {workspace} on this gateway"
+            )));
+        }
+        if !namespace
+            .metadata
+            .name
+            .as_ref()
+            .is_some_and(|name| name == &hashed_name || name == &legacy_name)
+        {
+            return Err(KubernetesDriverError::Precondition(format!(
+                "managed namespace for workspace {workspace} has an unexpected name"
+            )));
+        }
+        Ok(Some(namespace))
+    }
+
     /// Ensure the K8s namespace for a workspace exists (managed mode only).
     ///
     /// Idempotent: returns the namespace name whether it was just created or
@@ -1766,7 +1937,6 @@ impl KubernetesComputeDriver {
     /// namespace.
     ///
     pub async fn ensure_namespace(&self, workspace: &str) -> Result<String, KubernetesDriverError> {
-        let ns_name = managed_namespace(&self.config.gateway_id, workspace);
         let ns_api: Api<Namespace> = Api::all(self.client.clone());
 
         let gateway_ns_annotations = match tokio::time::timeout(
@@ -1792,6 +1962,31 @@ impl KubernetesComputeDriver {
         .iter()
         .any(|key| gateway_ns_annotations.contains_key(*key));
 
+        let initial_namespace = match self.find_managed_namespace(workspace).await? {
+            Some(namespace) => namespace,
+            None => self.create_managed_namespace(&ns_api, workspace).await?,
+        };
+        let ns_name = initial_namespace.metadata.name.clone().ok_or_else(|| {
+            KubernetesDriverError::Message("managed namespace has no name".into())
+        })?;
+
+        if openshift_scc_allocator_enabled {
+            self.wait_for_openshift_scc_annotations(&ns_api, &ns_name, initial_namespace)
+                .await?;
+        }
+
+        self.ensure_service_account(&ns_name).await?;
+        self.ensure_managed_ssh_network_policy(&ns_name).await?;
+
+        Ok(ns_name)
+    }
+
+    async fn create_managed_namespace(
+        &self,
+        ns_api: &Api<Namespace>,
+        workspace: &str,
+    ) -> Result<Namespace, KubernetesDriverError> {
+        let ns_name = managed_namespace(&self.config.gateway_id, workspace);
         let mut labels = BTreeMap::new();
         labels.insert(
             LABEL_MANAGED_BY.to_string(),
@@ -1809,15 +2004,12 @@ impl KubernetesComputeDriver {
             ..Default::default()
         };
 
-        let initial_namespace = match tokio::time::timeout(
-            KUBE_API_TIMEOUT,
-            ns_api.create(&PostParams::default(), &ns),
-        )
-        .await
+        match tokio::time::timeout(KUBE_API_TIMEOUT, ns_api.create(&PostParams::default(), &ns))
+            .await
         {
             Ok(Ok(created)) => {
                 info!(namespace = %ns_name, workspace = %workspace, "created managed namespace");
-                created
+                Ok(created)
             }
             Ok(Err(KubeError::Api(api))) if api.code == 409 => {
                 let existing =
@@ -1830,34 +2022,23 @@ impl KubernetesComputeDriver {
                             )));
                         }
                     };
-                if !is_namespace_owned_by_gateway(
+                if !is_namespace_owned_by_workspace(
                     existing.metadata.labels.as_ref(),
                     &self.config.gateway_id,
+                    workspace,
                 ) {
                     return Err(KubernetesDriverError::Precondition(format!(
-                        "namespace {ns_name} exists but is not owned by this gateway"
+                        "namespace {ns_name} exists but is not owned by workspace {workspace} on this gateway"
                     )));
                 }
                 debug!(namespace = %ns_name, "managed namespace already exists");
-                existing
+                Ok(existing)
             }
-            Ok(Err(e)) => return Err(KubernetesDriverError::from_kube(e)),
-            Err(_) => {
-                return Err(KubernetesDriverError::Message(format!(
-                    "timeout creating namespace {ns_name}"
-                )));
-            }
-        };
-
-        if openshift_scc_allocator_enabled {
-            self.wait_for_openshift_scc_annotations(&ns_api, &ns_name, initial_namespace)
-                .await?;
+            Ok(Err(e)) => Err(KubernetesDriverError::from_kube(e)),
+            Err(_) => Err(KubernetesDriverError::Message(format!(
+                "timeout creating namespace {ns_name}"
+            ))),
         }
-
-        self.ensure_service_account(&ns_name).await?;
-        self.ensure_managed_ssh_network_policy(&ns_name).await?;
-
-        Ok(ns_name)
     }
 
     async fn wait_for_openshift_scc_annotations(
@@ -2062,30 +2243,13 @@ impl KubernetesComputeDriver {
     /// Called via the `DeleteWorkspace` RPC after workspace deletion.
     /// Kubernetes cascades namespace deletion to all resources within it.
     pub async fn delete_namespace(&self, workspace: &str) -> Result<(), KubernetesDriverError> {
-        let ns_name = managed_namespace(&self.config.gateway_id, workspace);
-        let ns_api: Api<Namespace> = Api::all(self.client.clone());
-
-        let ns = match tokio::time::timeout(KUBE_API_TIMEOUT, ns_api.get(&ns_name)).await {
-            Ok(Ok(ns)) => ns,
-            Ok(Err(KubeError::Api(api))) if api.code == 404 => {
-                debug!(namespace = %ns_name, "managed namespace already deleted");
-                return Ok(());
-            }
-            Ok(Err(e)) => return Err(KubernetesDriverError::from_kube(e)),
-            Err(_) => {
-                return Err(KubernetesDriverError::Message(format!(
-                    "timeout getting namespace {ns_name}"
-                )));
-            }
-        };
-
-        if !is_namespace_owned_by_gateway(ns.metadata.labels.as_ref(), &self.config.gateway_id) {
-            debug!(
-                namespace = %ns_name,
-                "namespace not owned by this gateway, skipping delete"
-            );
+        let Some(ns) = self.find_managed_namespace(workspace).await? else {
             return Ok(());
-        }
+        };
+        let ns_name = ns.metadata.name.ok_or_else(|| {
+            KubernetesDriverError::Message("managed namespace has no name".into())
+        })?;
+        let ns_api: Api<Namespace> = Api::all(self.client.clone());
 
         let namespace_uid = ns.metadata.uid.ok_or_else(|| {
             KubernetesDriverError::Message(format!(
@@ -2113,10 +2277,91 @@ impl KubernetesComputeDriver {
         Ok(())
     }
 
-    fn validate_driver_config_for_sandbox(
+    /// Gate caller-selected image-pull Secrets before any metadata lookup. The
+    /// opt-in is layered on top of `allow_driver_config` (the selection arrives
+    /// in driver config, which that flag already gates), and managed workspace
+    /// mode rejects a non-empty selection outright (v1 does not support it).
+    /// A malformed driver config returns no names here; it is rejected as
+    /// `InvalidArgument` by the typed parse on the create path.
+    fn check_caller_image_pull_secrets_for_sandbox(
+        &self,
         sandbox: &Sandbox,
-    ) -> Result<KubernetesSandboxDriverConfig, String> {
-        kubernetes_driver_config_for_spec(sandbox.spec.as_ref())
+    ) -> Result<(), tonic::Status> {
+        let selected = caller_image_pull_secrets(sandbox);
+        if selected.is_empty() {
+            return Ok(());
+        }
+        if !self.config.allow_driver_config_image_pull_secrets {
+            return Err(tonic::Status::failed_precondition(
+                "caller image-pull Secrets are disabled; a gateway administrator must enable allow_driver_config_image_pull_secrets",
+            ));
+        }
+        if self.config.workspace_mode == WorkspaceMode::Managed {
+            return Err(tonic::Status::failed_precondition(
+                "caller image-pull Secrets are not supported in managed workspace mode",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Merge gateway-wide pull Secrets (resolved for this launch) with the
+    /// caller selection: gateway-wide names first, then caller names, with
+    /// duplicates removed. Order is deterministic so the rendered Pod and the
+    /// admission inventory agree.
+    fn effective_image_pull_secrets(gateway_wide: &[String], caller: &[String]) -> Vec<String> {
+        let mut merged = gateway_wide.to_vec();
+        let mut seen: HashSet<&str> = gateway_wide.iter().map(String::as_str).collect();
+        for name in caller {
+            if seen.insert(name.as_str()) {
+                merged.push(name.clone());
+            }
+        }
+        merged
+    }
+
+    /// Caller-selected image-pull Secret names that admission actually
+    /// inventoried, for recording in the driver-owned annotation.
+    ///
+    /// Names overlapping a gateway-wide Secret are skipped by admission as
+    /// gateway-owned, so they must not be recorded as caller names: otherwise
+    /// revalidation would treat them as caller Secrets, look them up, and
+    /// suspend the sandbox when the recorded identities never match.
+    fn recorded_caller_image_pull_secrets(&self, sandbox: &Sandbox) -> Vec<String> {
+        caller_image_pull_secrets(sandbox)
+            .into_iter()
+            .filter(|name| !self.config.image_pull_secrets.contains(name))
+            .collect()
+    }
+
+    /// Image-pull Secrets to render into a restarted sandbox's new generation.
+    ///
+    /// Managed mode generation-copies gateway Secrets, so re-derive them for the
+    /// new generation's names. In shared/operator mode, recover the caller
+    /// selection from the driver-owned annotation and re-gate it: if an operator
+    /// has since disabled `allow_driver_config_image_pull_secrets`, a restart
+    /// must not silently re-attach caller Secrets. Gateway-wide names come from
+    /// the *current* config (not the stale stored render) so an operator who
+    /// rotates or removes a gateway Secret sees the change on restart; the caller
+    /// selection is merged on top.
+    fn restart_image_pull_secrets(
+        &self,
+        object: &DynamicObject,
+        names: &SandboxRuntimeNames,
+    ) -> Result<Vec<String>, KubernetesDriverError> {
+        if self.config.workspace_mode == WorkspaceMode::Managed {
+            return Ok(self.generation_image_pull_secret_names(names));
+        }
+        let caller = stored_caller_image_pull_secrets(object.metadata.annotations.as_ref())
+            .map_err(|status| KubernetesDriverError::Precondition(status.message().to_string()))?;
+        if !caller.is_empty() && !self.config.allow_driver_config_image_pull_secrets {
+            return Err(KubernetesDriverError::Precondition(
+                "caller image-pull Secrets were disabled; recreate the sandbox".to_string(),
+            ));
+        }
+        Ok(Self::effective_image_pull_secrets(
+            &self.config.image_pull_secrets,
+            &caller,
+        ))
     }
 
     fn validate_pod_metadata_for_sandbox(&self, sandbox: &Sandbox) -> Result<(), String> {
@@ -2299,27 +2544,48 @@ impl KubernetesComputeDriver {
         }))
     }
 
+    fn validate_sidecar_user_namespaces(&self, sandbox: &Sandbox) -> Result<(), tonic::Status> {
+        let requested = sandbox
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.template.as_ref())
+            .and_then(|template| template.user_namespaces)
+            .unwrap_or(self.config.enable_user_namespaces);
+        if self.config.trusted_sidecar.is_some() && requested {
+            return Err(tonic::Status::invalid_argument(
+                "trusted_sidecar does not support Kubernetes user namespaces",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn validate_sandbox_create(&self, sandbox: &Sandbox) -> Result<(), tonic::Status> {
+        self.validate_sidecar_user_namespaces(sandbox)?;
         openshell_core::resource_admission::check_sandbox_driver_config(
             self.config.allow_driver_config,
             sandbox,
         )?;
+        self.check_caller_image_pull_secrets_for_sandbox(sandbox)?;
         self.config
             .resource_admission
             .validate()
             .map_err(tonic::Status::failed_precondition)?;
-        let _ = Self::validate_driver_config_for_sandbox(sandbox)
-            .map_err(tonic::Status::invalid_argument)?;
+        let spec = sandbox.spec.as_ref();
+        let config =
+            kubernetes_driver_config_for_spec(spec).map_err(tonic::Status::invalid_argument)?;
+        effective_node_selector(
+            spec.and_then(|spec| spec.template.as_ref()),
+            &config.pod.node_selector,
+            &self.config.sandbox_node_selector,
+        )
+        .map_err(tonic::Status::invalid_argument)?;
         self.validate_pod_metadata_for_sandbox(sandbox)
             .map_err(tonic::Status::invalid_argument)?;
-        match self.config.workspace_mode {
-            WorkspaceMode::Shared => {
-                validate_kube_resource_name_length(&sandbox.workspace, &sandbox.name)?;
-            }
-            WorkspaceMode::Managed | WorkspaceMode::Operator => {
-                validate_kubernetes_dns1123_label(&sandbox.name, "sandbox name")
-                    .map_err(tonic::Status::invalid_argument)?;
-            }
+        validate_kubernetes_dns1123_label(&sandbox.name, "sandbox name")
+            .map_err(tonic::Status::invalid_argument)?;
+        if self.config.workspace_mode == WorkspaceMode::Shared {
+            validate_kubernetes_dns1123_label(&sandbox.workspace, "workspace name")
+                .map_err(tonic::Status::invalid_argument)?;
         }
         let gpu_requirements = sandbox
             .spec
@@ -2341,24 +2607,24 @@ impl KubernetesComputeDriver {
     async fn admit_requested_resources(
         &self,
         sandbox: &Sandbox,
+        namespace: &str,
     ) -> Result<crate::resource_admission::Identities, tonic::Status> {
+        self.validate_sidecar_user_namespaces(sandbox)?;
         openshell_core::resource_admission::check_sandbox_driver_config(
             self.config.allow_driver_config,
             sandbox,
         )?;
-        self.validate_workspace_namespace(&sandbox.workspace)
-            .map_err(|error| tonic::Status::failed_precondition(error.to_string()))?;
-        self.wait_for_operator_allowlist().await?;
-        let namespace = self
-            .config
-            .namespace_for_workspace(&sandbox.workspace, self.operator_allowlist.as_ref())
-            .map_err(tonic::Status::failed_precondition)?;
+        self.check_caller_image_pull_secrets_for_sandbox(sandbox)?;
+        let caller_pull_secrets = caller_image_pull_secrets(sandbox);
+        let image_pull_secrets = Self::effective_image_pull_secrets(
+            &self.config.image_pull_secrets,
+            &caller_pull_secrets,
+        );
+        let gateway_pull_secrets: std::collections::BTreeSet<String> =
+            self.config.image_pull_secrets.iter().cloned().collect();
         let params = SandboxPodParams {
-            default_image: &self.config.default_image,
-            image_pull_secrets: &self.config.image_pull_secrets,
-            default_runtime_class_name: &self.config.default_runtime_class_name,
-            service_account_name: &self.config.service_account_name,
-            ..Default::default()
+            image_pull_secrets: &image_pull_secrets,
+            ..self.admission_pod_params()
         };
         let rendered = sandbox_to_k8s_spec(sandbox.spec.as_ref(), &params)
             .map_err(tonic::Status::invalid_argument)?;
@@ -2366,16 +2632,54 @@ impl KubernetesComputeDriver {
             &self.client,
             &self.config.resource_admission,
             &sandbox.workspace,
-            &namespace,
+            namespace,
             &rendered["spec"]["podTemplate"]["spec"],
             params.sandbox_secret_name,
+            &gateway_pull_secrets,
         )
         .await
     }
 
+    /// Render inputs for admission. Workspace settings must match creation so
+    /// a per-sandbox size accepted at creation is not rejected here.
+    fn admission_pod_params(&self) -> SandboxPodParams<'_> {
+        SandboxPodParams {
+            trusted_sidecar: self.config.trusted_sidecar.as_ref(),
+            default_image: &self.config.default_image,
+            image_pull_secrets: &self.config.image_pull_secrets,
+            default_runtime_class_name: &self.config.default_runtime_class_name,
+            sandbox_node_selector: &self.config.sandbox_node_selector,
+            service_account_name: &self.config.service_account_name,
+            workspace_default_storage_size: self.config.effective_workspace_default_storage_size(),
+            workspace_volume: self.config.workspace_volume,
+            workspace_max_storage_size: self.config.effective_workspace_max_storage_size(),
+            workspace_request_ephemeral_storage: self.config.workspace_request_ephemeral_storage,
+            ..Default::default()
+        }
+    }
+
     async fn admit_stored_resources(&self, object: &DynamicObject) -> Result<(), tonic::Status> {
+        if self.config.trusted_sidecar.is_some()
+            && object.data["spec"]["podTemplate"]["spec"]["hostUsers"] == false
+        {
+            return Err(tonic::Status::failed_precondition(
+                "trusted_sidecar does not support stored Kubernetes user namespaces",
+            ));
+        }
         validate_stored_kubernetes_pvc_mounts(&object.data["spec"]["podTemplate"]["spec"])
             .map_err(tonic::Status::failed_precondition)?;
+        // Re-gate caller image-pull Secrets first, before any early return: a
+        // sandbox created with caller Secrets must be suspended if an operator
+        // has since disabled the flag, the same way disabling allow_driver_config
+        // suspends sandboxes that used caller driver config. This runs ahead of
+        // the admission-disabled early return below so a flag-off operator still
+        // suspends these sandboxes even when resource_admission is off.
+        let stored_caller = stored_caller_image_pull_secrets(object.metadata.annotations.as_ref())?;
+        if !stored_caller.is_empty() && !self.config.allow_driver_config_image_pull_secrets {
+            return Err(tonic::Status::failed_precondition(
+                "caller image-pull Secrets were disabled; recreate the sandbox",
+            ));
+        }
         if self.config.allow_driver_config && !self.config.resource_admission.enabled {
             return Ok(());
         }
@@ -2406,6 +2710,20 @@ impl KubernetesComputeDriver {
                 "sandbox pod template is missing its bootstrap Secret volume",
             )
         })?;
+        // Only caller-selected image-pull Secrets are data-bearing attachments
+        // subject to label admission; every other rendered imagePullSecrets name
+        // is gateway- or operator-owned and must be skipped. The driver-owned
+        // caller annotation is the authoritative record of what the caller
+        // selected at create time, so admit exactly those names and skip the
+        // rest. Managed mode records no caller names, so all names are skipped.
+        let caller_set: HashSet<&str> = stored_caller.iter().map(String::as_str).collect();
+        let gateway_pull_secrets: std::collections::BTreeSet<String> = spec["imagePullSecrets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["name"].as_str().map(str::to_owned))
+            .filter(|name| !caller_set.contains(name.as_str()))
+            .collect();
         let actual = crate::resource_admission::admit(
             &self.client,
             &self.config.resource_admission,
@@ -2413,6 +2731,7 @@ impl KubernetesComputeDriver {
             namespace,
             spec,
             private_secret,
+            &gateway_pull_secrets,
         )
         .await?;
         if actual != expected {
@@ -2421,219 +2740,6 @@ impl KubernetesComputeDriver {
             ));
         }
         Ok(())
-    }
-
-    async fn app_endpoint_sandbox(
-        &self,
-        sandbox_id: &str,
-    ) -> Result<Option<DynamicObject>, KubernetesDriverError> {
-        let Some(locator) = self.app_endpoint_index.lookup(sandbox_id) else {
-            return Ok(None);
-        };
-        let api = self
-            .supported_agent_sandbox_api(self.client.clone(), &locator.namespace)
-            .await
-            .map_err(KubernetesDriverError::Message)?;
-        let Some(object) = api
-            .api
-            .get_opt(&locator.name)
-            .await
-            .map_err(KubernetesDriverError::from_kube)?
-        else {
-            return Ok(None);
-        };
-        // The watch provides a locator only. A fresh GET and the original UID
-        // pin are required on every resolution; never cache serving authority.
-        if !locator.matches(&object.metadata, sandbox_id, &self.config.gateway_id)
-            || self.app_endpoint_index.lookup(sandbox_id).as_ref() != Some(&locator)
-        {
-            return Ok(None);
-        }
-        Ok(Some(object))
-    }
-
-    /// Resolve only a unique, live driver-owned supervisor. Multi-member pool
-    /// resolution must use the HA assignment/member API rather than guess.
-    pub async fn supervisor_app_endpoint(
-        &self,
-        sandbox_id: &str,
-    ) -> Result<
-        Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>,
-        KubernetesDriverError,
-    > {
-        if !self.config.sandbox_runtime.app_listener.common.enabled {
-            return Ok(None);
-        }
-        let Some(object) = self.app_endpoint_sandbox(sandbox_id).await? else {
-            return Ok(None);
-        };
-        let namespace = object.metadata.namespace.as_deref().ok_or_else(|| {
-            KubernetesDriverError::Precondition("sandbox namespace missing".into())
-        })?;
-        let uid = object
-            .metadata
-            .uid
-            .as_deref()
-            .ok_or_else(|| KubernetesDriverError::Precondition("sandbox UID missing".into()))?;
-        let placement = supervisor_placement(&object)?;
-        let mut pool_route = String::new();
-        let mut ownership_epoch = 0;
-        let mut member_address = None;
-        let pods = if let SupervisorPlacement::Shared { route } = &placement {
-            let Some(shared) = &self.shared_supervisor else {
-                return Ok(None);
-            };
-            let controller = shared.supervision().controller();
-            let Some(view) = controller.pool_view() else {
-                return Ok(None);
-            };
-            let Some(owner) = view
-                .owners
-                .get(route)
-                .filter(|_| view.desired.contains(route))
-            else {
-                return Ok(None);
-            };
-            let Some(member) = view.members.iter().find(|member| {
-                member.member_id == owner.member_id
-                    && member.process_id == owner.process_id
-                    && !member.leaving
-            }) else {
-                return Ok(None);
-            };
-            if !matches!(controller.observed(route),
-                openshell_supervisor_control::ObservedInstance::Reported(status)
-                    if status.sandbox_id == sandbox_id && status.ready
-                        && status.phase == openshell_supervisor_control::proto::SandboxInstancePhase::Supervising as i32)
-            {
-                return Ok(None);
-            }
-            let address = member
-                .runtime_address
-                .parse::<std::net::SocketAddr>()
-                .map_err(|_| {
-                    KubernetesDriverError::Precondition(
-                        "pool member runtime address is not an IP endpoint".into(),
-                    )
-                })?;
-            let pod =
-                Api::<Pod>::namespaced(self.client.clone(), &shared.config().service_namespace)
-                    .get_opt(&owner.member_id)
-                    .await
-                    .map_err(KubernetesDriverError::from_kube)?;
-            let Some(pod) = pod else {
-                return Ok(None);
-            };
-            let service =
-                Api::<Service>::namespaced(self.client.clone(), &shared.config().service_namespace)
-                    .get(&shared.config().service_name)
-                    .await
-                    .map_err(KubernetesDriverError::from_kube)?;
-            let Some(selector) = service
-                .spec
-                .as_ref()
-                .and_then(|spec| spec.selector.as_ref())
-                .filter(|selector| !selector.is_empty())
-            else {
-                return Ok(None);
-            };
-            if !selector.iter().all(|(key, value)| {
-                pod.metadata
-                    .labels
-                    .as_ref()
-                    .and_then(|labels| labels.get(key))
-                    == Some(value)
-            }) {
-                return Ok(None);
-            }
-            pool_route = route.clone();
-            ownership_epoch = owner.auth_epoch;
-            member_address = Some(address.ip());
-            vec![pod]
-        } else {
-            let selector =
-                format!("openshell.ai/sandbox-id={sandbox_id},openshell.ai/component=supervisor");
-            Api::<Pod>::namespaced(self.client.clone(), namespace)
-                .list(&ListParams::default().labels(&selector))
-                .await
-                .map_err(KubernetesDriverError::from_kube)?
-                .items
-        };
-        // Includes terminating members in the ambiguity check; never guess a
-        // replacement's ownership during a rollout.
-        let [pod]: [Pod; 1] = match pods.try_into() {
-            Ok(pods) => pods,
-            Err(_) => return Ok(None),
-        };
-        if pod.metadata.deletion_timestamp.is_some() {
-            return Ok(None);
-        }
-        let app_port = i32::from(self.config.sandbox_runtime.app_listener.common.port);
-        if !pod
-            .spec
-            .as_ref()
-            .and_then(|spec| {
-                spec.containers
-                    .iter()
-                    .find(|container| container.name == "supervisor")
-            })
-            .is_some_and(|container| {
-                container.ports.as_ref().is_some_and(|ports| {
-                    ports.iter().any(|port| {
-                        port.name.as_deref() == Some("app") && port.container_port == app_port
-                    })
-                }) && container.env.as_ref().is_some_and(|env| {
-                    env.iter().any(|entry| {
-                        entry.name == "OPENSHELL_APP_LISTENER_ENABLED"
-                            && entry.value.as_deref() == Some("true")
-                    })
-                })
-            })
-        {
-            return Ok(None);
-        }
-        let Some(pod_uid) = pod.metadata.uid.as_deref() else {
-            return Ok(None);
-        };
-        if matches!(placement, SupervisorPlacement::Dedicated)
-            && !pod
-                .metadata
-                .owner_references
-                .as_ref()
-                .is_some_and(|owners| owners.iter().any(|o| o.uid == uid && o.kind == "Sandbox"))
-        {
-            return Ok(None);
-        }
-        let Some(status) = pod.status else {
-            return Ok(None);
-        };
-        if status.phase.as_deref() != Some("Running") {
-            return Ok(None);
-        }
-        let Some(host) = status
-            .pod_ip
-            .filter(|ip| ip.parse::<std::net::IpAddr>().is_ok())
-        else {
-            return Ok(None);
-        };
-        if member_address
-            .is_some_and(|address| host.parse::<std::net::IpAddr>().ok() != Some(address))
-        {
-            return Ok(None);
-        }
-        let component = match placement {
-            SupervisorPlacement::Dedicated => pod_uid.to_string(),
-            SupervisorPlacement::Shared { route } => route,
-        };
-        Ok(Some(
-            openshell_core::proto::compute::v1::SupervisorAppEndpoint {
-                host,
-                port: u32::from(self.config.sandbox_runtime.app_listener.common.port),
-                runtime_identity: kubernetes_runtime_identity(namespace, uid, &component),
-                pool_route,
-                ownership_epoch,
-            },
-        ))
     }
 
     pub async fn get_sandbox(&self, sandbox_id: &str) -> Result<Option<Sandbox>, String> {
@@ -2791,6 +2897,8 @@ impl KubernetesComputeDriver {
             sandbox,
         )
         .map_err(admission_error)?;
+        self.check_caller_image_pull_secrets_for_sandbox(sandbox)
+            .map_err(admission_error)?;
         self.validate_pod_metadata_for_sandbox(sandbox)
             .map_err(KubernetesDriverError::InvalidArgument)?;
         let gpu_requirements = sandbox
@@ -2816,19 +2924,14 @@ impl KubernetesComputeDriver {
                 self.wait_for_operator_allowlist()
                     .await
                     .map_err(admission_error)?;
-                if let Some(ref allowlist) = self.operator_allowlist
-                    && !allowlist.contains(workspace)
-                {
-                    return Err(KubernetesDriverError::Precondition(format!(
-                        "workspace '{workspace}' is not in the operator namespace allowlist"
-                    )));
-                }
-                workspace.to_string()
+                self.config
+                    .namespace_for_workspace(workspace, self.operator_allowlist.as_ref())
+                    .map_err(KubernetesDriverError::Precondition)?
             }
         };
 
         let resource_identities = self
-            .admit_requested_resources(sandbox)
+            .admit_requested_resources(sandbox, &target_namespace)
             .await
             .map_err(admission_error)?;
 
@@ -2860,7 +2963,14 @@ impl KubernetesComputeDriver {
         let generation = random_sandbox_runtime_token()?;
         let placement = self.new_generation_placement();
         let proxy_names = SandboxRuntimeNames::for_generation(&sandbox.id, &generation);
-        let image_pull_secrets = self.generation_image_pull_secret_names(&proxy_names);
+        // Gateway-wide (generation-resolved) pull Secrets first, then the
+        // caller selection. Managed mode rejects caller selection before this
+        // point, so the caller list is empty there and only the generation-
+        // copied gateway Secrets are rendered.
+        let image_pull_secrets = Self::effective_image_pull_secrets(
+            &self.generation_image_pull_secret_names(&proxy_names),
+            &caller_image_pull_secrets(sandbox),
+        );
         let main_process_spec = openshell_core::sandbox_env::MainProcessConfig::encode_driver_spec(
             sandbox.spec.as_ref(),
         )
@@ -2869,6 +2979,7 @@ impl KubernetesComputeDriver {
         })?;
         let log_level = openshell_core::driver_utils::sandbox_log_level(sandbox, "info");
         let params = SandboxPodParams {
+            trusted_sidecar: self.config.trusted_sidecar.as_ref(),
             default_image: &self.config.default_image,
             image_pull_policy: self.config.image_pull_policy,
             image_pull_secrets: &image_pull_secrets,
@@ -2877,9 +2988,13 @@ impl KubernetesComputeDriver {
             service_account_name: &self.config.service_account_name,
             sandbox_id: &sandbox.id,
             enable_user_namespaces: self.config.enable_user_namespaces,
-            workspace_default_storage_size: &self.config.workspace_default_storage_size,
+            workspace_default_storage_size: self.config.effective_workspace_default_storage_size(),
+            workspace_volume: self.config.workspace_volume,
+            workspace_max_storage_size: self.config.effective_workspace_max_storage_size(),
+            workspace_request_ephemeral_storage: self.config.workspace_request_ephemeral_storage,
             workspace_storage_class: &self.config.workspace_storage_class,
             default_runtime_class_name: &self.config.default_runtime_class_name,
+            sandbox_node_selector: &self.config.sandbox_node_selector,
             sandbox_uid: resolved_user_id,
             sandbox_gid: resolved_group_id,
             boundary_port: self.config.sandbox_runtime.boundary_port,
@@ -2917,6 +3032,22 @@ impl KubernetesComputeDriver {
                 .and_then(|template| template.driver_config.as_ref())
                 .is_some_and(|config| !config.fields.is_empty())
                 .to_string(),
+        );
+        // Record the caller-selected image-pull Secret names that admission
+        // actually inventoried. Names that overlap a gateway-wide Secret are
+        // skipped by admission as gateway-owned, so they must not appear here:
+        // otherwise revalidation would treat them as caller Secrets, look them
+        // up, and suspend the sandbox when the recorded identities never match.
+        // Always written (an empty array when none) so every sandbox this
+        // driver creates carries an explicit, authoritative caller record. A
+        // missing annotation and an empty array are read the same way (no caller
+        // selection), so legacy sandboxes predating the annotation still behave
+        // correctly.
+        let recorded_caller = self.recorded_caller_image_pull_secrets(sandbox);
+        annotations.insert(
+            ANNOTATION_CALLER_IMAGE_PULL_SECRETS.to_string(),
+            serde_json::to_string(&recorded_caller)
+                .map_err(|error| KubernetesDriverError::Message(error.to_string()))?,
         );
         add_trace_context_annotation(&mut annotations);
         annotations.extend(sandbox_runtime_bootstrap_claim(
@@ -3330,6 +3461,7 @@ impl KubernetesComputeDriver {
         uid: u32,
         gid: u32,
         sandbox_secret_name: &str,
+        trusted_sidecar: Option<&crate::config::TrustedSidecarConfig>,
     ) -> Result<(), KubernetesDriverError> {
         let fail = |message: &str| {
             KubernetesDriverError::Precondition(format!(
@@ -3381,7 +3513,19 @@ impl KubernetesComputeDriver {
             .filter_map(|volume| volume.projected.as_ref())
             .flat_map(|projected| projected.sources.as_deref().unwrap_or_default())
             .any(|source| source.service_account_token.is_some());
-        if projected_service_account_token {
+        if let Some(contract) = trusted_sidecar {
+            contract
+                .validate_pod(pod)
+                .map_err(|reason| fail(&format!("trusted sidecar admission: {reason}")))?;
+            contract
+                .validate_workload_volumes(
+                    pod,
+                    KUBERNETES_DRIVER_RESERVED_VOLUME_NAMES,
+                    sandbox_secret_name,
+                )
+                .map_err(|reason| fail(&reason))?;
+        }
+        if projected_service_account_token && trusted_sidecar.is_none() {
             return Err(fail(
                 "workload Pod must not receive a projected ServiceAccount token",
             ));
@@ -3781,11 +3925,7 @@ impl KubernetesComputeDriver {
                     self.config.proxy_connect_by_hostname == Some(true),
                     upstream_proxy_ca_bundle_staged,
                     &self.config.ipv6_egress_config().supervisor_args(),
-                    self.config.provider_spiffe_enabled().then_some(
-                        self.config
-                            .provider_spiffe_workload_api_socket_path
-                            .as_str(),
-                    ),
+                    self.config.dedicated_provider_identity(),
                     network_additional_ca,
                     owner,
                     &self.supervisor_otlp_environment(!warm),
@@ -3796,6 +3936,9 @@ impl KubernetesComputeDriver {
             ),
             &self.config.supervisor_runtime_class_name,
         );
+        if let Some(contract) = &self.config.trusted_sidecar {
+            contract.mutate_pod(&mut pod);
+        }
         if warm {
             warm_pool::configure_dedicated_pod(
                 &mut pod,
@@ -3857,6 +4000,9 @@ impl KubernetesComputeDriver {
             }
             Err(error) => return Err(KubernetesDriverError::from_kube(error)),
         };
+        if let Some(contract) = &self.config.trusted_sidecar {
+            contract.validate_supervisor(&stored, &pod).map_err(|reason| KubernetesDriverError::Precondition(format!("admitted supervisor Pod changed the trusted sidecar or supervisor credential isolation: {reason}")))?;
+        }
         stored
             .metadata
             .uid
@@ -4039,7 +4185,7 @@ impl KubernetesComputeDriver {
                     )
                     .await?;
                 Ok(GenerationLaunchTarget::Shared {
-                    shared,
+                    shared: Box::new(shared),
                     route: route.clone(),
                     target,
                     control_policy,
@@ -4123,6 +4269,7 @@ impl KubernetesComputeDriver {
             agent_uid,
             agent_gid,
             &names.sandbox_secret,
+            self.config.trusted_sidecar.as_ref(),
         )?;
         let workload_pod_uid =
             workload_pod.metadata.uid.clone().ok_or_else(|| {
@@ -4133,6 +4280,8 @@ impl KubernetesComputeDriver {
         })?;
         let mut annotations = serde_json::json!({
             ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: workload_pod_uid.clone(),
+            ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION:
+                launch_authentication.supervisor.runtime_generation.to_string(),
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_UID: fence_uid.clone(),
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_GENERATION: fence_generation.to_string(),
         });
@@ -4226,6 +4375,11 @@ impl KubernetesComputeDriver {
             host_gateway_ip: self.config.host_gateway_ip.parse().ok(),
             workload_identity,
             child_env,
+            protected_ports: self
+                .config
+                .trusted_sidecar
+                .as_ref()
+                .map_or_else(Vec::new, |contract| contract.protected_ports.clone()),
         }
         .provision()
         .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
@@ -4278,7 +4432,7 @@ impl KubernetesComputeDriver {
         if matches!(generation.target, GenerationLaunchTarget::Shared { .. })
             && self.config.supervisor_topology == Some(SupervisorTopology::Node)
         {
-            remove_scheduling_gates(&pods, &generation.workload_pod_name).await?;
+            release_bootstrap_gate(&pods, &generation.workload_pod_name).await?;
             tokio::spawn(Box::pin(self.clone().launch_on_scheduled_node(generation)));
             return Ok(());
         }
@@ -4523,20 +4677,22 @@ impl KubernetesComputeDriver {
                 .await?;
                 // A restarted generation must revalidate immediately before
                 // resuming the gated supervisor as well as before creating
-                // it. The shared topology never carries an additional CA:
-                // the gateway refuses that combination fail-closed.
+                // it.
                 self.ensure_network_additional_ca_config_map(namespace)
                     .await?;
-                remove_scheduling_gates(&pods, &names.supervisor_pod).await?;
+                release_bootstrap_gate(&pods, &names.supervisor_pod).await?;
             }
             GenerationLaunchTarget::Shared { shared, route, .. } => {
-                let registration = shared_instance_registration(
+                let mut auth = launch_authentication.supervisor.clone();
+                auth.metrics = None;
+                let registration = sandbox_instance_registration(
                     &admission_object,
                     route,
                     sandbox_id,
                     runtime_descriptor,
-                    launch_authentication,
+                    auth,
                     proxy_ca,
+                    self.network_trust_bundle.as_ref(),
                 )?;
                 // The coordinator persists the launch material with the
                 // generation before it assigns the instance, so a restarted
@@ -4588,7 +4744,7 @@ impl KubernetesComputeDriver {
             sandbox_runtime_bootstrap_phase_patch(version, SandboxRuntimeBootstrapPhase::Released)
         };
         if node_member.is_none() {
-            remove_scheduling_gates(&pods, &workload_pod_name).await?;
+            release_bootstrap_gate(&pods, &workload_pod_name).await?;
             patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, released)
                 .await?;
         } else {
@@ -4605,7 +4761,7 @@ impl KubernetesComputeDriver {
             },
             GenerationLaunchTarget::Shared { shared, route, .. } => {
                 BootstrapControl::SharedInstance {
-                    shared,
+                    shared: *shared,
                     route,
                     sandbox_id: sandbox_id.to_string(),
                 }
@@ -4896,9 +5052,12 @@ impl KubernetesComputeDriver {
         // Validate the current gateway generation before touching a stopped
         // sandbox's stale companion. This detects equal-generation
         // delete/recreate tampering before a supervisor can be created or
-        // released, while running supervisors remain untouched.
-        self.ensure_network_additional_ca_config_map(&namespace)
-            .await?;
+        // released, while running supervisors remain untouched. Shared
+        // generations carry the bundle in their launch material instead.
+        if placement == SupervisorPlacement::Dedicated {
+            self.ensure_network_additional_ca_config_map(&namespace)
+                .await?;
+        }
         let mut stale_generations = sandbox_runtime_generation(&object).as_slice().to_vec();
         stale_generations.push(generation.as_str());
         self.delete_sandbox_runtime_supervisor(sandbox_id, &namespace, &stale_generations)
@@ -4978,6 +5137,9 @@ impl KubernetesComputeDriver {
                 agent_gid,
             ),
         )?;
+        if self.config.trusted_sidecar.is_some() {
+            set_workspace_seeder_group(&mut init_containers, agent_gid);
+        }
 
         let mut volumes = object
             .data
@@ -5002,7 +5164,7 @@ impl KubernetesComputeDriver {
                 )
             })?;
         sandbox_secret["secretName"] = serde_json::json!(names.sandbox_secret);
-        let image_pull_secrets = self.generation_image_pull_secret_names(&names);
+        let image_pull_secrets = self.restart_image_pull_secrets(&object, &names)?;
         let restart = async {
             // Only the lease holder reconciles, and its lifecycle gate does
             // not cover requests served by other replicas. Mark the Sandbox
@@ -5042,9 +5204,10 @@ impl KubernetesComputeDriver {
                     route: route.clone(),
                 },
             };
-            patch_dynamic_object_with_resource_version_retry(
+            patch_sandbox_restart(
                 &sandbox_api.api,
                 cr_name,
+                self.config.trusted_sidecar.as_ref(),
                 |version| {
                     let mut running_patch =
                         sandbox_operating_state_patch(&sandbox_api.resource.version, version, true);
@@ -6626,17 +6789,53 @@ struct SharedInstanceSecretRecord {
     warm: bool,
 }
 
-/// Launch material of one shared-supervisor sandbox instance, taken from the
-/// generation's own Sandbox resource and gateway-issued credentials. The
-/// coordinator validates, encodes, persists, and assigns it.
-fn shared_instance_registration(
+/// Check at startup that the additional CA and the supervisor OTLP headers and
+/// TLS files, JSON-encoded as in each launch bundle, leave room for the
+/// per-generation launch data.
+fn validate_shared_network_trust_bundle(
+    bundle: Option<&NetworkSupervisorTrustBundle>,
+    supervisor_otlp_launch_bytes: usize,
+) -> Result<(), KubernetesDriverError> {
+    let limit = openshell_supervisor_control::MAX_SHARED_TRUST_MATERIAL_BYTES;
+    let Some(bundle) = bundle else {
+        return Ok(());
+    };
+    let encoded_ca = std::str::from_utf8(bundle.pem())
+        .ok()
+        .and_then(|pem| serde_json::to_vec(pem).ok())
+        .ok_or_else(|| {
+            KubernetesDriverError::Precondition("additional_ca_bundle is not UTF-8 PEM".to_string())
+        })?
+        .len();
+    let total = encoded_ca.saturating_add(supervisor_otlp_launch_bytes);
+    if total > limit {
+        return Err(KubernetesDriverError::Precondition(format!(
+            "additional_ca_bundle and the supervisor OTLP headers and TLS files take {total} bytes of shared launch data, more than the {limit}-byte limit with a shared supervisor topology"
+        )));
+    }
+    Ok(())
+}
+
+/// Launch material for a sandbox instance, taken from the generation's own
+/// Sandbox resource and gateway-issued credentials.
+fn sandbox_instance_registration(
     object: &DynamicObject,
     route: &str,
     sandbox_id: &str,
     runtime_descriptor: openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor,
-    launch_authentication: &openshell_core::jwt::SandboxLaunchAuthentication,
+    auth: openshell_core::jwt::SupervisorAuthBundle,
     proxy_ca: crate::sandbox_runtime::ProxyCaMaterial,
+    network_trust_bundle: Option<&NetworkSupervisorTrustBundle>,
 ) -> Result<SandboxInstanceRegistration, KubernetesDriverError> {
+    let additional_ca_bundle = network_trust_bundle
+        .map(|bundle| {
+            String::from_utf8(bundle.pem().to_vec()).map_err(|_| {
+                KubernetesDriverError::Precondition(
+                    "the network supervisor additional destination CA is not UTF-8 PEM".to_string(),
+                )
+            })
+        })
+        .transpose()?;
     Ok(SandboxInstanceRegistration {
         route: route.to_string(),
         sandbox_id: sandbox_id.to_string(),
@@ -6646,7 +6845,7 @@ fn shared_instance_registration(
             )
         })?,
         runtime_descriptor,
-        auth: launch_authentication.supervisor.clone(),
+        auth,
         main_process_spec: required_sandbox_annotation(
             object,
             ANNOTATION_SANDBOX_RUNTIME_MAIN_PROCESS_SPEC,
@@ -6669,6 +6868,7 @@ fn shared_instance_registration(
             certificate_pem: proxy_ca.certificate_pem,
             private_key_pem: openshell_supervisor_control::SecretPem::new(proxy_ca.private_key_pem),
         },
+        additional_ca_bundle,
         trace_context: RegistrationTraceContext::current(),
     })
 }
@@ -7094,19 +7294,6 @@ fn validate_gpu_request(
     Ok(())
 }
 
-const MAX_KUBE_NAME_LEN: usize = 63;
-
-fn validate_kube_resource_name_length(workspace: &str, name: &str) -> Result<(), tonic::Status> {
-    let combined = workspace.len() + 2 + name.len(); // "--" separator
-    if combined > MAX_KUBE_NAME_LEN {
-        return Err(tonic::Status::invalid_argument(format!(
-            "combined Kubernetes resource name '{workspace}--{name}' is {combined} characters, \
-             exceeding the DNS-1123 limit of {MAX_KUBE_NAME_LEN}"
-        )));
-    }
-    Ok(())
-}
-
 fn is_namespace_owned_by_gateway(
     labels: Option<&BTreeMap<String, String>>,
     gateway_id: &str,
@@ -7117,6 +7304,17 @@ fn is_namespace_owned_by_gateway(
         && labels
             .and_then(|l| l.get(LABEL_GATEWAY_ID))
             .is_some_and(|v| v == gateway_id)
+}
+
+fn is_namespace_owned_by_workspace(
+    labels: Option<&BTreeMap<String, String>>,
+    gateway_id: &str,
+    workspace: &str,
+) -> bool {
+    is_namespace_owned_by_gateway(labels, gateway_id)
+        && labels
+            .and_then(|labels| labels.get(LABEL_SANDBOX_WORKSPACE))
+            .is_some_and(|label| label == workspace)
 }
 
 fn gateway_id_label_needs_backfill(
@@ -7251,6 +7449,20 @@ fn node_supervisor_pod_affinity(target: &SharedSupervisorTarget) -> serde_json::
             }],
         },
     })
+}
+
+/// Apply the mesh-compatible group to fresh and stored workspace seeders.
+/// Keep the seeding command and workspace mounts unchanged across opt-in.
+fn set_workspace_seeder_group(init_containers: &mut [serde_json::Value], gid: u32) {
+    for container in init_containers {
+        if container["name"] == WORKSPACE_INIT_CONTAINER_NAME
+            && let Some(security) = container
+                .get_mut("securityContext")
+                .and_then(serde_json::Value::as_object_mut)
+        {
+            security.insert("runAsGroup".into(), serde_json::json!(gid));
+        }
+    }
 }
 
 /// Replace the stored trusted bootstrap init container in place. Entry order
@@ -7563,6 +7775,7 @@ fn accepts_auth_namespace(
         WorkspaceMode::Shared => namespace == config.namespace,
         WorkspaceMode::Managed => {
             namespace.starts_with(&managed_namespace_prefix(&config.gateway_id))
+                || namespace.starts_with(HASHED_MANAGED_NAMESPACE_PREFIX)
         }
         WorkspaceMode::Operator => {
             operator_allowlist.is_some_and(|allowlist| allowlist.contains(namespace))
@@ -7884,32 +8097,125 @@ async fn sandbox_runtime_workload_generation_matches(
     pod_name: &str,
     sandbox: &DynamicObject,
 ) -> SandboxRuntimeControlAvailability {
+    sandbox_runtime_workload_pod(client, namespace, pod_name, sandbox)
+        .await
+        .0
+}
+
+/// Read the workload Pod of the generation bound to `sandbox`. The Pod is
+/// returned only when its UID matches that generation.
+async fn sandbox_runtime_workload_pod(
+    client: &Client,
+    namespace: &str,
+    pod_name: &str,
+    sandbox: &DynamicObject,
+) -> (SandboxRuntimeControlAvailability, Option<Pod>) {
     let Some(expected_uid) = sandbox
         .metadata
         .annotations
         .as_ref()
         .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID))
     else {
-        return SandboxRuntimeControlAvailability::Unavailable;
+        return (SandboxRuntimeControlAvailability::Unavailable, None);
     };
     let pods = Api::<Pod>::namespaced(client.clone(), namespace);
     match tokio::time::timeout(KUBE_API_TIMEOUT, pods.get_opt(pod_name)).await {
         Ok(Ok(Some(pod))) if pod.metadata.uid.as_deref() == Some(expected_uid.as_str()) => {
-            SandboxRuntimeControlAvailability::Available
+            (SandboxRuntimeControlAvailability::Available, Some(pod))
         }
-        Ok(Ok(_)) => SandboxRuntimeControlAvailability::Unavailable,
+        Ok(Ok(_)) => (SandboxRuntimeControlAvailability::Unavailable, None),
         Ok(Err(error)) => {
             warn!(pod = pod_name, %error, "could not verify sandbox-runtime workload generation");
-            SandboxRuntimeControlAvailability::Unknown
+            (SandboxRuntimeControlAvailability::Unknown, None)
         }
         Err(_) => {
             warn!(
                 pod = pod_name,
                 "timed out checking sandbox-runtime workload generation"
             );
-            SandboxRuntimeControlAvailability::Unknown
+            (SandboxRuntimeControlAvailability::Unknown, None)
         }
     }
+}
+
+fn workspace_seed_failure(pod: &Pod) -> Option<String> {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return None;
+    }
+    let init = pod
+        .status
+        .as_ref()?
+        .init_container_statuses
+        .as_ref()?
+        .iter()
+        .find(|container| container.name == WORKSPACE_INIT_CONTAINER_NAME)?;
+    let state = init.state.as_ref()?;
+    let terminated = if state.waiting.is_some() {
+        init.last_state.as_ref()?.terminated.as_ref()?
+    } else {
+        state.terminated.as_ref()?
+    };
+    if terminated.exit_code == 0 {
+        return None;
+    }
+    // Termination logs may contain image-controlled filenames.
+    let message = terminated.message.as_deref().unwrap_or_default().trim();
+    if message.is_empty() {
+        let reason = terminated
+            .reason
+            .as_deref()
+            .unwrap_or("workspace-init failed");
+        return Some(format!(
+            "{} (exit code {})",
+            reason.escape_debug(),
+            terminated.exit_code
+        ));
+    }
+    Some(message.escape_debug().to_string())
+}
+
+/// Final state of the workload's agent container. A Pod being deleted is a
+/// lifecycle transition, not a runtime termination.
+///
+/// The gateway resolves an Evicted-cause termination as the main-process
+/// result so the restart policy applies, while the Ready condition keeps the
+/// kubelet verdict for sandboxes without a restart. Preempted and Shutdown
+/// pods carry a `deletionTimestamp` (or are node-removed), so this function
+/// produces no termination for them and their resolution, when it happens,
+/// comes from a supervisor report.
+fn workload_runtime_termination(pod: &Pod) -> Option<DriverRuntimeTermination> {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return None;
+    }
+    let status = pod.status.as_ref()?;
+    let terminated = status
+        .container_statuses
+        .as_ref()?
+        .iter()
+        .find(|container| container.name == "agent")?
+        .state
+        .as_ref()?
+        .terminated
+        .as_ref()?;
+    let container_reason = terminated.reason.as_deref().unwrap_or_default();
+    let pod_reason = status.reason.as_deref().unwrap_or_default();
+    let (cause, reason) = if container_reason == "OOMKilled" {
+        (DriverRuntimeTerminationCause::OutOfMemory, container_reason)
+    } else if pod_reason == CONDITION_POD_EVICTION {
+        (DriverRuntimeTerminationCause::Evicted, pod_reason)
+    } else {
+        (DriverRuntimeTerminationCause::Exited, container_reason)
+    };
+    Some(DriverRuntimeTermination {
+        cause: cause as i32,
+        exit_code: terminated.exit_code,
+        reason: reason.to_string(),
+        finished_at: terminated
+            .finished_at
+            .as_ref()
+            .and_then(|time| time.0.to_string().parse().ok()),
+        generation: String::new(),
+    })
 }
 
 async fn sandbox_runtime_supervisor_generation_matches(
@@ -7976,7 +8282,7 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
             &sandbox_id,
             &obj,
         ));
-        let workload_generation = Box::pin(sandbox_runtime_workload_generation_matches(
+        let workload_generation = Box::pin(sandbox_runtime_workload_pod(
             client,
             &object_namespace,
             &name,
@@ -7988,8 +8294,38 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
             &sandbox_id,
             &obj,
         ));
-        let (dependencies, workload_generation, supervisor_generation) =
+        let (dependencies, (workload_generation, workload_pod), supervisor_generation) =
             tokio::join!(dependencies, workload_generation, supervisor_generation);
+        // Capture the controller's Ready verdict as copied from the CR
+        // before any dependency-availability downgrade rewrites it. The
+        // gate in the enrichment below needs the original reason, and
+        // `mark_sandbox_not_ready` overwrites the condition
+        // unconditionally. A stop or bootstrap in progress has already
+        // rewritten it to `DependenciesNotReady`, so it keeps winning.
+        let controller_ready = sandbox.status.as_ref().and_then(|status| {
+            status
+                .conditions
+                .iter()
+                .find(|condition| condition.r#type == "Ready")
+                .cloned()
+        });
+        if let Some(status) = sandbox.status.as_mut() {
+            status.runtime_termination = workload_pod
+                .as_ref()
+                .and_then(workload_runtime_termination)
+                .map(|termination| DriverRuntimeTermination {
+                    generation: obj
+                        .metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|annotations| {
+                            annotations.get(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION)
+                        })
+                        .cloned()
+                        .unwrap_or_default(),
+                    ..termination
+                });
+        }
         // A transient API read failure is not evidence that the running
         // boundary disappeared. Preserve the CR's published readiness for
         // Unknown and let periodic reconciliation retry.
@@ -8002,6 +8338,20 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
         {
             mark_sandbox_runtime_control_unavailable(&mut sandbox);
         }
+        if sandbox_runtime_bootstrap_in_progress(&obj)
+            && sandbox_runtime_bootstrap_operation(&obj) != Some("stop")
+            && let Some(message) = workload_pod.as_ref().and_then(workspace_seed_failure)
+        {
+            mark_sandbox_not_ready(&mut sandbox, "WorkspaceInitFailed", &message);
+        }
+        // A terminal verdict on the workload Pod wins over the transient
+        // downgrade above, so a real eviction is reported even when the
+        // downgrade fired first.
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            controller_ready.as_ref(),
+            workload_pod.as_ref(),
+        );
     }
     Ok((name, sandbox))
 }
@@ -8050,7 +8400,6 @@ fn mark_sandbox_runtime_bootstrapping(sandbox: &mut Sandbox) {
 /// before the rollback deletes it.
 fn mark_sandbox_runtime_launch_failed(sandbox: &mut Sandbox, cause: &str) {
     clear_sandbox_runtime_operation_conditions(sandbox);
-    sandbox.status.get_or_insert_with(Default::default);
     mark_sandbox_not_ready(sandbox, "SandboxRuntimeLaunchFailed", cause);
 }
 
@@ -8063,6 +8412,9 @@ fn clear_sandbox_runtime_operation_conditions(sandbox: &mut Sandbox) {
 }
 
 fn mark_sandbox_runtime_control_unavailable(sandbox: &mut Sandbox) {
+    if sandbox.status.is_none() {
+        return;
+    }
     mark_sandbox_not_ready(
         sandbox,
         "DependenciesNotReady",
@@ -8071,9 +8423,7 @@ fn mark_sandbox_runtime_control_unavailable(sandbox: &mut Sandbox) {
 }
 
 fn mark_sandbox_not_ready(sandbox: &mut Sandbox, reason: &str, message: &str) {
-    let Some(status) = sandbox.status.as_mut() else {
-        return;
-    };
+    let status = sandbox.status.get_or_insert_with(Default::default);
     if let Some(ready) = status
         .conditions
         .iter_mut()
@@ -8091,6 +8441,87 @@ fn mark_sandbox_not_ready(sandbox: &mut Sandbox, reason: &str, message: &str) {
             transition_time: None,
         });
     }
+}
+
+/// Whether the Pod is terminally failed. The phase `Failed` admits any
+/// non-empty reason, while the known-terminal kubelet reasons
+/// (`TERMINAL_KUBELET_POD_REASONS`) admit a pod whose phase still reads
+/// `Running` (the eviction grace window, where the kubelet has stamped
+/// `status.reason` but not flipped the phase yet). A
+/// `Pending` pod's `Unschedulable` matches neither arm on purpose: it is a
+/// scheduler-transient state, not a terminal verdict.
+fn is_terminally_failed_pod(status: &PodStatus) -> bool {
+    status.phase.as_deref() == Some("Failed")
+        || status
+            .reason
+            .as_deref()
+            .is_some_and(|reason| TERMINAL_KUBELET_POD_REASONS.contains(&reason))
+}
+
+/// Name the workload Pod's terminal reason in the Ready condition's message.
+///
+/// The agent-sandbox controller reports a failed Pod as `PodFailed` with the
+/// generic message `Pod failed`. When the kubelet fails or evicts the
+/// workload Pod (node pressure, priority preemption), the Pod's
+/// `status.reason` and `status.message` name the real cause, so they replace
+/// that generic message. The reason stays `PodFailed`, so the gateway's
+/// classification, restart policy, and main-process handling are unchanged.
+///
+/// Fires regardless of `deletionTimestamp` and container status: an evicted
+/// Pod is often already mid-deletion, which is exactly the window this
+/// covers. `controller_ready` must be the Ready condition as copied from
+/// the object before the dependency-availability mark rewrote it; that
+/// mark overwrites the reason unconditionally, so a gate on the live
+/// condition would never fire where the mark fired (a co-evicted node
+/// takes the supervisor Pod too while the workload Pod is still readable).
+/// When the Pod is gone or UID-mismatched (`pod` is `None`) the call is a
+/// no-op and any downgrade stands.
+fn enrich_pod_failed_condition_with_pod_status(
+    sandbox: &mut Sandbox,
+    controller_ready: Option<&SandboxCondition>,
+    pod: Option<&Pod>,
+) {
+    let Some(ready) = controller_ready else {
+        return;
+    };
+    if !ready.status.eq_ignore_ascii_case("false")
+        || !ready.reason.eq_ignore_ascii_case(CONDITION_POD_FAILED)
+    {
+        return;
+    }
+    let Some(status) = pod.and_then(|pod| pod.status.as_ref()) else {
+        return;
+    };
+    let pod_reason = status.reason.as_deref().unwrap_or_default();
+    if pod_reason.is_empty() || !is_terminally_failed_pod(status) {
+        return;
+    }
+    let pod_message = status.message.as_deref().unwrap_or_default();
+    let message = if ready.message != POD_FAILED_MESSAGE {
+        ready.message.clone()
+    } else if pod_message.is_empty() {
+        pod_reason.to_string()
+    } else {
+        format!("{pod_reason}: {pod_message}")
+    };
+    let Some(status) = sandbox.status.as_mut() else {
+        return;
+    };
+    // Nothing between the capture and this rewrite can remove a Ready
+    // condition, so an absent one means there is nothing to enrich.
+    // Rewrite in place or skip; never fabricate a condition.
+    let Some(condition) = status
+        .conditions
+        .iter_mut()
+        .find(|condition| condition.r#type == "Ready")
+    else {
+        return;
+    };
+    // Restores the controller's verdict if the downgrade above rewrote it.
+    condition.reason = CONDITION_POD_FAILED.to_string();
+    condition.message = message;
+    // Keep the live condition's transition time (already CR-validated at
+    // capture) rather than minting a fresh one.
 }
 
 fn sandbox_runtime_should_run(obj: &DynamicObject) -> bool {
@@ -8253,11 +8684,18 @@ const SANDBOX_PROXY_CA_VOLUME_NAME: &str = "openshell-run";
 const SANDBOX_PROXY_CA_MOUNT_PATH: &str = "/run";
 const SANDBOX_BOOTSTRAP_SCHEDULING_GATE: &str = "openshell.ai/bootstrap";
 
-async fn remove_scheduling_gates(pods: &Api<Pod>, name: &str) -> Result<(), KubernetesDriverError> {
+fn bootstrap_gate_release_patch() -> serde_json::Value {
+    serde_json::json!({"spec": {"schedulingGates": [
+        {"name": SANDBOX_BOOTSTRAP_SCHEDULING_GATE, "$patch": "delete"}
+    ]}})
+}
+
+/// Releases only the bootstrap gate, leaving gates other controllers own, such as Kueue's.
+async fn release_bootstrap_gate(pods: &Api<Pod>, name: &str) -> Result<(), KubernetesDriverError> {
     pods.patch(
         name,
         &PatchParams::default(),
-        &Patch::Merge(&serde_json::json!({"spec": {"schedulingGates": []}})),
+        &Patch::Strategic(&bootstrap_gate_release_patch()),
     )
     .await
     .map(drop)
@@ -8555,18 +8993,24 @@ fn apply_supervisor_sandbox_runtime_boundary(
 /// Apply workspace persistence transforms to an already-built pod template.
 ///
 /// This injects:
-///   1. A volume mount on the agent container at `/sandbox`.
-///   2. An init container (same image) that seeds the PVC with the image's
-///      original `/sandbox` contents on first use.
+///   1. A volume mount on the agent container at `/sandbox`.  With a
+///      `workspace_owner`, it mounts the volume's `WORKSPACE_SUB_PATH`
+///      directory rather than the volume root.
+///   2. An init container (same image) that seeds `/sandbox` with the image's
+///      original contents on first use.
 ///
-/// The PVC volume itself is **not** added here — the Sandbox CRD controller
-/// automatically creates a volume for each entry in `volumeClaimTemplates`
-/// (following the `StatefulSet` convention).  Adding one here would create a
-/// duplicate volume name and fail pod validation.
+/// In `persistent_volume_claim` mode the backing volume itself is **not** added
+/// here — the Sandbox CRD controller creates a volume for each entry in
+/// `volumeClaimTemplates` (following the `StatefulSet` convention). Adding one
+/// here would create a duplicate volume name and fail pod validation.
 ///
-/// The init container mounts the PVC at a temporary path so it can still see
-/// the image's `/sandbox` directory.  It checks for a sentinel file and skips
-/// the copy if the PVC was already initialised.
+/// In `empty_dir` mode there is no claim template, so this adds a size-capped
+/// pod-level `emptyDir` volume. The `emptyDir` is empty on every pod start, so
+/// the init container always re-seeds it from the image.
+///
+/// The init container mounts the volume at a temporary path so it can still see
+/// the image's `/sandbox` directory. It checks for a sentinel file and skips
+/// the copy if the volume was already initialised.
 #[allow(clippy::similar_names)]
 fn apply_workspace_persistence(
     pod_template: &mut serde_json::Value,
@@ -8574,6 +9018,7 @@ fn apply_workspace_persistence(
     image_pull_policy: Option<crate::KubernetesImagePullPolicy>,
     sandbox_gid: Option<u32>,
     workspace_owner: Option<(u32, u32)>,
+    workspace: &ResolvedWorkspace,
 ) {
     let Some(spec) = pod_template.get_mut("spec").and_then(|v| v.as_object_mut()) else {
         return;
@@ -8587,6 +9032,24 @@ fn apply_workspace_persistence(
             .or_insert_with(|| serde_json::json!({}));
         if let Some(pod_sc_obj) = pod_sc.as_object_mut() {
             pod_sc_obj.insert("fsGroup".to_string(), serde_json::json!(sandbox_gid));
+        }
+    }
+
+    // In empty_dir mode, declare the size-capped workspace volume directly on
+    // the pod spec (kubelet allocates a per-pod `emptyDir` at pod start). In
+    // persistent_volume_claim mode the volume is instead injected by the
+    // agent-sandbox controller from `volumeClaimTemplates`, so adding one here
+    // would duplicate the volume name.
+    if workspace.volume == WorkspaceVolume::EmptyDir {
+        let volumes = spec
+            .entry("volumes")
+            .or_insert_with(|| serde_json::json!([]))
+            .as_array_mut();
+        if let Some(volumes) = volumes {
+            volumes.push(serde_json::json!({
+                "name": WORKSPACE_VOLUME_NAME,
+                "emptyDir": { "sizeLimit": workspace.size }
+            }));
         }
     }
 
@@ -8608,10 +9071,25 @@ fn apply_workspace_persistence(
                 .or_insert_with(|| serde_json::json!([]))
                 .as_array_mut();
             if let Some(volume_mounts) = volume_mounts {
-                volume_mounts.push(serde_json::json!({
+                let mut mount = serde_json::json!({
                     "name": WORKSPACE_VOLUME_NAME,
                     "mountPath": WORKSPACE_MOUNT_PATH
-                }));
+                });
+                if workspace_owner.is_some() {
+                    mount["subPath"] = serde_json::json!(WORKSPACE_SUB_PATH);
+                }
+                volume_mounts.push(mount);
+            }
+            if workspace.volume == WorkspaceVolume::EmptyDir && workspace.request_ephemeral_storage
+            {
+                let resources = container
+                    .entry("resources")
+                    .or_insert_with(|| serde_json::json!({}));
+                apply_resource_quantity_map(
+                    resources,
+                    "requests",
+                    &BTreeMap::from([("ephemeral-storage".to_string(), workspace.size.clone())]),
+                );
             }
         }
     }
@@ -8652,14 +9130,18 @@ fn apply_workspace_persistence(
              fi"
         );
 
+        // OpenShift images grant arbitrary UIDs access through group 0. Only
+        // the seeder needs it; the agent keeps the pod's strict groups.
         let mut init_spec = if let Some((uid, gid)) = workspace_owner {
             serde_json::json!({
                 "name": WORKSPACE_INIT_CONTAINER_NAME,
                 "image": image,
-                "command": [format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"), "seed-workspace"],
+                "command": [format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"), "seed-private-workspace"],
+                "terminationMessagePolicy": "FallbackToLogsOnError",
+                "env": [{"name": openshell_core::sandbox_env::SANDBOX_GID, "value": gid.to_string()}],
                 "securityContext": {
                     "runAsUser": uid,
-                    "runAsGroup": gid,
+                    "runAsGroup": 0,
                     "runAsNonRoot": true,
                     "readOnlyRootFilesystem": true,
                     "allowPrivilegeEscalation": false,
@@ -8726,9 +9208,67 @@ fn default_workspace_volume_claim_templates(
     }])
 }
 
+/// The workspace backing and size resolved for a specific sandbox, after
+/// applying any per-sandbox `driver_config` override on top of the
+/// gateway-wide defaults.
+struct ResolvedWorkspace {
+    volume: WorkspaceVolume,
+    size: String,
+    request_ephemeral_storage: bool,
+}
+
+/// Resolve the effective workspace backing and size for a sandbox.
+///
+/// A per-sandbox `driver_config` value wins over the gateway default. A
+/// per-sandbox `workspace_storage_size` is rejected when it exceeds the gateway
+/// `workspace_max_storage_size`, so a caller cannot claim an unbounded
+/// `emptyDir` (and starve the node) or an oversized PVC.
+fn resolve_workspace(
+    driver_config: &KubernetesSandboxDriverConfig,
+    params: &SandboxPodParams<'_>,
+) -> Result<ResolvedWorkspace, String> {
+    let volume = driver_config
+        .workspace_volume
+        .unwrap_or(params.workspace_volume);
+
+    let default_size = if params.workspace_default_storage_size.is_empty() {
+        DEFAULT_WORKSPACE_STORAGE_SIZE
+    } else {
+        params.workspace_default_storage_size
+    };
+
+    let size = match driver_config
+        .workspace_storage_size
+        .as_deref()
+        .map(str::trim)
+    {
+        Some(requested) => {
+            let requested_bytes = parse_quantity_bytes(requested)
+                .map_err(|err| format!("workspace_storage_size: {err}"))?;
+            let max_bytes = parse_quantity_bytes(params.workspace_max_storage_size)
+                .map_err(|err| format!("workspace_max_storage_size: {err}"))?;
+            if requested_bytes > max_bytes {
+                return Err(format!(
+                    "workspace_storage_size '{requested}' exceeds the gateway maximum '{}'",
+                    params.workspace_max_storage_size
+                ));
+            }
+            requested.to_string()
+        }
+        None => default_size.to_string(),
+    };
+
+    Ok(ResolvedWorkspace {
+        volume,
+        size,
+        request_ephemeral_storage: params.workspace_request_ephemeral_storage,
+    })
+}
+
 /// Parameters shared by `sandbox_to_k8s_spec` and `sandbox_template_to_k8s`.
 #[allow(clippy::struct_excessive_bools)]
 struct SandboxPodParams<'a> {
+    trusted_sidecar: Option<&'a crate::config::TrustedSidecarConfig>,
     default_image: &'a str,
     image_pull_policy: Option<crate::KubernetesImagePullPolicy>,
     image_pull_secrets: &'a [String],
@@ -8738,8 +9278,16 @@ struct SandboxPodParams<'a> {
     sandbox_id: &'a str,
     enable_user_namespaces: bool,
     workspace_default_storage_size: &'a str,
+    /// Gateway-wide default workspace backing. Overridable per-sandbox via
+    /// `driver_config.kubernetes.workspace_volume`.
+    workspace_volume: WorkspaceVolume,
+    /// Ceiling for a per-sandbox `workspace_storage_size` override.
+    workspace_max_storage_size: &'a str,
+    /// Request `ephemeral-storage` equal to an `empty_dir` workspace's size.
+    workspace_request_ephemeral_storage: bool,
     workspace_storage_class: &'a str,
     default_runtime_class_name: &'a str,
+    sandbox_node_selector: &'a BTreeMap<String, String>,
     /// Resolved sandbox UID for supervisor `runAsUser` and env var.
     sandbox_uid: u32,
     /// Resolved sandbox GID for PVC init container operations.
@@ -8752,7 +9300,9 @@ struct SandboxPodParams<'a> {
 
 impl Default for SandboxPodParams<'_> {
     fn default() -> Self {
+        static EMPTY_NODE_SELECTOR: BTreeMap<String, String> = BTreeMap::new();
         Self {
+            trusted_sidecar: None,
             default_image: "",
             image_pull_policy: None,
             image_pull_secrets: &[],
@@ -8762,8 +9312,12 @@ impl Default for SandboxPodParams<'_> {
             sandbox_id: "",
             enable_user_namespaces: false,
             workspace_default_storage_size: DEFAULT_WORKSPACE_STORAGE_SIZE,
+            workspace_volume: WorkspaceVolume::PersistentVolumeClaim,
+            workspace_max_storage_size: crate::config::DEFAULT_WORKSPACE_MAX_STORAGE_SIZE,
+            workspace_request_ephemeral_storage: false,
             workspace_storage_class: "",
             default_runtime_class_name: "",
+            sandbox_node_selector: &EMPTY_NODE_SELECTOR,
             sandbox_uid: DEFAULT_SANDBOX_UID,
             sandbox_gid: DEFAULT_SANDBOX_UID,
             boundary_port: 5500,
@@ -8781,6 +9335,43 @@ fn spec_pod_env(spec: Option<&SandboxSpec>) -> std::collections::HashMap<String,
         );
     }
     env
+}
+
+/// Extract the caller-selected image-pull Secret names from a sandbox, if the
+/// driver config parses. A malformed config yields an empty list; the typed
+/// parse on the create path reports it as `InvalidArgument`.
+fn caller_image_pull_secrets(sandbox: &Sandbox) -> Vec<String> {
+    sandbox
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.template.as_ref())
+        .and_then(|template| KubernetesSandboxDriverConfig::from_template(template).ok())
+        .map(|config| config.pod.image_pull_secrets)
+        .unwrap_or_default()
+}
+
+/// Caller-selected image-pull Secret names recorded in the driver-owned
+/// `openshell.ai/caller-image-pull-secrets` annotation at create time.
+///
+/// A missing annotation yields an empty list (no caller selection), the correct
+/// default for sandboxes created before the annotation existed and for
+/// managed-mode sandboxes that never admit caller Secrets. A present but
+/// unparseable annotation is a corrupt record: fail closed with
+/// `FailedPrecondition` rather than silently admitting no caller Secrets, which
+/// would let a tampered record skip admission. Mirrors [`check_record`].
+fn stored_caller_image_pull_secrets(
+    annotations: Option<&BTreeMap<String, String>>,
+) -> Result<Vec<String>, tonic::Status> {
+    let Some(value) =
+        annotations.and_then(|annotations| annotations.get(ANNOTATION_CALLER_IMAGE_PULL_SECRETS))
+    else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str::<Vec<String>>(value).map_err(|_| {
+        tonic::Status::failed_precondition(
+            "caller image-pull Secret record is unreadable; recreate the sandbox",
+        )
+    })
 }
 
 fn kubernetes_driver_config_for_spec(
@@ -8803,10 +9394,11 @@ fn sandbox_to_k8s_spec(
     params: &SandboxPodParams<'_>,
 ) -> Result<serde_json::Value, String> {
     let driver_config = kubernetes_driver_config_for_spec(spec)?;
+    let workspace = resolve_workspace(&driver_config, params)?;
     let mut root = serde_json::Map::new();
 
     // Determine early whether OpenShell should inject its default workspace
-    // PVC. Explicit Kubernetes driver-config mounts under /sandbox/ take
+    // volume. Explicit Kubernetes driver-config mounts under /sandbox/ take
     // ownership of workspace persistence.
     // We need this flag before building the podTemplate because the workspace
     // persistence transforms are applied inside sandbox_template_to_k8s.
@@ -8824,8 +9416,9 @@ fn sandbox_to_k8s_spec(
                     &pod_env,
                     &driver_config,
                     inject_workspace,
+                    &workspace,
                     params,
-                ),
+                )?,
             );
             if !template.agent_socket_path.is_empty() {
                 root.insert(
@@ -8836,11 +9429,15 @@ fn sandbox_to_k8s_spec(
         }
     }
 
-    if inject_workspace {
+    // The workspace PVC is declared via `volumeClaimTemplates` only in
+    // persistent_volume_claim mode. In empty_dir mode the `emptyDir` volume is
+    // instead added to the podTemplate by `apply_workspace_persistence`, so the
+    // Sandbox CR carries no claim template and needs no StorageClass.
+    if inject_workspace && workspace.volume == WorkspaceVolume::PersistentVolumeClaim {
         root.insert(
             "volumeClaimTemplates".to_string(),
             default_workspace_volume_claim_templates(
-                params.workspace_default_storage_size,
+                &workspace.size,
                 params.workspace_storage_class,
             ),
         );
@@ -8857,8 +9454,9 @@ fn sandbox_to_k8s_spec(
                 &pod_env,
                 &driver_config,
                 inject_workspace,
+                &workspace,
                 params,
-            ),
+            )?,
         );
     }
 
@@ -8878,14 +9476,18 @@ fn sandbox_template_to_k8s(
     let gpu_requirements = gpu.then_some(GpuResourceRequirements { count: None });
     let driver_config = KubernetesSandboxDriverConfig::from_template(template)
         .expect("test Kubernetes driver_config should be valid");
+    let workspace = resolve_workspace(&driver_config, params)
+        .expect("test workspace resolution should succeed");
     sandbox_template_to_k8s_with_validated_config(
         template,
         gpu_requirements.as_ref(),
         spec_environment,
         &driver_config,
         inject_workspace,
+        &workspace,
         params,
     )
+    .expect("test pod template should render")
 }
 
 #[cfg(test)]
@@ -8898,14 +9500,18 @@ fn sandbox_template_to_k8s_with_gpu_requirements(
 ) -> serde_json::Value {
     let driver_config = KubernetesSandboxDriverConfig::from_template(template)
         .expect("test Kubernetes driver_config should be valid");
+    let workspace = resolve_workspace(&driver_config, params)
+        .expect("test workspace resolution should succeed");
     sandbox_template_to_k8s_with_validated_config(
         template,
         gpu_requirements,
         spec_environment,
         &driver_config,
         inject_workspace,
+        &workspace,
         params,
     )
+    .expect("test pod template should render")
 }
 
 fn sandbox_template_to_k8s_with_validated_config(
@@ -8914,8 +9520,9 @@ fn sandbox_template_to_k8s_with_validated_config(
     spec_environment: &std::collections::HashMap<String, String>,
     driver_config: &KubernetesSandboxDriverConfig,
     inject_workspace: bool,
+    workspace: &ResolvedWorkspace,
     params: &SandboxPodParams<'_>,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, String> {
     let mut metadata = serde_json::Map::new();
     let pod_labels = template
         .labels
@@ -8966,7 +9573,11 @@ fn sandbox_template_to_k8s_with_validated_config(
             serde_json::json!(runtime_class),
         );
     }
-    if let Some(node_selector) = platform_config_struct(template, "node_selector") {
+    if let Some(node_selector) = effective_node_selector(
+        Some(template),
+        &driver_config.pod.node_selector,
+        params.sandbox_node_selector,
+    )? {
         spec.insert("nodeSelector".to_string(), node_selector);
     }
     if let Some(tolerations) = platform_config_struct(template, "tolerations") {
@@ -9075,9 +9686,11 @@ fn sandbox_template_to_k8s_with_validated_config(
 
     apply_supervisor_sandbox_runtime_boundary(&mut result, params);
 
-    // Inject workspace persistence (init container + PVC volume mount) so
-    // that /sandbox data survives pod rescheduling. Skipped when the user
-    // provides custom storage through driver_config.
+    // Inject workspace persistence (init container + volume mount) so that
+    // /sandbox is seeded from the image on pod start. Skipped when the user
+    // provides custom storage through driver_config. In empty_dir mode the
+    // pod-level `emptyDir` volume is added here; in persistent_volume_claim
+    // mode the controller injects it from `volumeClaimTemplates`.
     if inject_workspace {
         apply_workspace_persistence(
             &mut result,
@@ -9085,23 +9698,57 @@ fn sandbox_template_to_k8s_with_validated_config(
             params.image_pull_policy,
             None,
             Some((params.sandbox_uid, params.sandbox_gid)),
+            workspace,
         );
     }
 
-    result
+    if let Some(contract) = params.trusted_sidecar {
+        // The sidecar contract requires non-root groups for every container.
+        // Use the sandbox group instead of the OpenShift-compatible group 0
+        // used by the workspace seeder in deployments without this contract.
+        if let Some(init) = result["spec"]["initContainers"].as_array_mut() {
+            set_workspace_seeder_group(init, params.sandbox_gid);
+        }
+        contract.mutate_template(&mut result);
+    }
+
+    Ok(result)
+}
+
+fn effective_node_selector(
+    template: Option<&SandboxTemplate>,
+    caller: &BTreeMap<String, String>,
+    operator: &BTreeMap<String, String>,
+) -> Result<Option<serde_json::Value>, String> {
+    let mut selector =
+        template.and_then(|template| platform_config_struct(template, "node_selector"));
+    if !caller.is_empty() {
+        merge_string_map(
+            selector.get_or_insert_with(|| serde_json::json!({})),
+            caller,
+        );
+    }
+    if !operator.is_empty() {
+        let selector = selector.get_or_insert_with(|| serde_json::json!({}));
+        for (key, value) in operator {
+            if selector
+                .get(key)
+                .is_some_and(|requested| requested != value.as_str())
+            {
+                return Err(format!(
+                    "pod.node_selector key {key:?} conflicts with the gateway sandbox_node_selector"
+                ));
+            }
+        }
+        merge_string_map(selector, operator);
+    }
+    Ok(selector)
 }
 
 fn apply_pod_driver_config(
     spec: &mut serde_json::Map<String, serde_json::Value>,
     config: &KubernetesPodDriverConfig,
 ) {
-    if !config.node_selector.is_empty() {
-        let node_selector = spec
-            .entry("nodeSelector".to_string())
-            .or_insert_with(|| serde_json::json!({}));
-        merge_string_map(node_selector, &config.node_selector);
-    }
-
     if !config.priority_class_name.is_empty() {
         spec.entry("priorityClassName".to_string())
             .or_insert_with(|| serde_json::json!(config.priority_class_name));
@@ -9817,6 +10464,7 @@ fn sandbox_runtime_suspension_completion_patch(resource_version: &str) -> serde_
                 ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_SESSION: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_GENERATION: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: serde_json::Value::Null,
+                ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION: serde_json::Value::Null,
                 ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID: serde_json::Value::Null,
                 ANNOTATION_SUPERVISOR_TOPOLOGY: serde_json::Value::Null,
                 ANNOTATION_SUPERVISOR_SESSION: serde_json::Value::Null,
@@ -10151,6 +10799,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dedicated_provider_spiffe_identity_is_fixed_at_pod_creation() {
+        use crate::config::ProviderSpiffeIdentitySource::{Gateway, WorkloadApi};
+        for (source, socket) in [
+            (None, false),
+            (None, true),
+            (Some(WorkloadApi), true),
+            (Some(Gateway), false),
+        ] {
+            let config = KubernetesComputeConfig {
+                grpc_endpoint: "https://gateway:8080".into(),
+                provider_spiffe_identity_source: source,
+                provider_spiffe_workload_api_socket_path: if socket {
+                    "/spiffe/agent.sock".into()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            };
+            config.validate_spiffe_broker(true, true).unwrap();
+            let driver = KubernetesComputeDriver::new_for_test(config);
+            for warm in [false, true] {
+                let pod = driver
+                    .render_sandbox_runtime_supervisor(
+                        "ns",
+                        &SandboxRuntimeNames::for_generation("sandbox", "generation"),
+                        "sandbox",
+                        "name",
+                        OwnerReference::default(),
+                        1000,
+                        1000,
+                        "{}",
+                        "info",
+                        false,
+                        warm,
+                        None,
+                    )
+                    .unwrap();
+                let spec = pod.spec.unwrap();
+                let container = &spec.containers[0];
+                assert_eq!(
+                    container
+                        .command
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .any(|arg| arg == "--gateway-provider-tokens"),
+                    source == Some(Gateway)
+                );
+                assert_eq!(
+                    container.env.iter().flatten().any(|var| var.name
+                        == openshell_core::sandbox_env::PROVIDER_SPIFFE_WORKLOAD_API_SOCKET),
+                    socket
+                );
+                assert_eq!(
+                    spec.volumes
+                        .iter()
+                        .flatten()
+                        .any(|v| v.name == "spiffe-workload-api"),
+                    socket
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn supervisor_otlp_environment_carries_only_configured_signals() {
         use openshell_core::sandbox_env::{
             OTLP_AGENT_ENDPOINT, OTLP_AGENT_PROTOCOL, OTLP_ENDPOINT, OTLP_OCSF_ENDPOINT,
@@ -10240,6 +10953,256 @@ mod tests {
         );
     }
 
+    fn trusted_sidecar_test_config() -> KubernetesComputeConfig {
+        KubernetesComputeConfig {
+            grpc_endpoint: "http://gateway:8080".into(),
+            trusted_sidecar: Some(
+                serde_json::from_value(serde_json::json!({
+                    "name":"mesh-proxy","image":"trusted/proxy","uid":1337,"gid":1337,
+                    "token_volume":"proxy-token","token_audience":"mesh-ca","token_path":"token",
+                    "token_mount_path":"/var/run/mesh","max_token_expiration_seconds":3600,
+                    "allowed_volumes":["proxy-token"],"pod_labels":{"mesh.example/inject":"true"},
+                    "host_aliases":{"ca.mesh.svc":"10.0.0.10"}
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn trusted_sidecar_rejects_requested_and_stored_user_namespaces_before_kubernetes_io() {
+        let driver = KubernetesComputeDriver::new_for_test(trusted_sidecar_test_config());
+        let mut sandbox = Sandbox {
+            workspace: "default".into(),
+            name: "mesh".into(),
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    user_namespaces: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            driver
+                .validate_sandbox_create(&sandbox)
+                .await
+                .unwrap_err()
+                .message()
+                .contains("user namespaces")
+        );
+        assert!(
+            driver
+                .admit_requested_resources(&sandbox, &driver.config.namespace)
+                .await
+                .unwrap_err()
+                .message()
+                .contains("user namespaces")
+        );
+        sandbox
+            .spec
+            .as_mut()
+            .unwrap()
+            .template
+            .as_mut()
+            .unwrap()
+            .user_namespaces = Some(false);
+        driver.validate_sandbox_create(&sandbox).await.unwrap();
+        let stored: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion":"agents.x-k8s.io/v1beta1","kind":"Sandbox","metadata":{"name":"old"},
+            "spec":{"podTemplate":{"spec":{"hostUsers":false}}}
+        }))
+        .unwrap();
+        assert!(
+            driver
+                .admit_stored_resources(&stored)
+                .await
+                .unwrap_err()
+                .message()
+                .contains("stored Kubernetes user namespaces")
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_sidecar_supervisor_admission_fails_before_bootstrap_staging_or_gate_release() {
+        use http_body_util::BodyExt as _;
+        for mode in 0..5 {
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = calls.clone();
+            let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+                let recorded = recorded.clone();
+                async move {
+                    assert_eq!(request.method(), http::Method::POST);
+                    assert_eq!(request.uri().path(), "/api/v1/namespaces/openshell/pods");
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(request.uri().path().to_owned());
+                    let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                    let mut admitted: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    admitted["metadata"]["uid"] = serde_json::json!("admitted-supervisor");
+                    if mode != 0 {
+                        admitted["spec"]["volumes"].as_array_mut().unwrap().push(serde_json::json!({
+                            "name":"proxy-token","projected":{"sources":[{"serviceAccountToken":{"audience":"mesh-ca","path":"token","expirationSeconds":3600}}]}
+                        }));
+                        admitted["spec"]["initContainers"] = serde_json::json!([{
+                            "name":"mesh-proxy","image":"trusted/proxy","restartPolicy":"Always",
+                            "securityContext":{"runAsUser":1337,"runAsGroup":1337,"runAsNonRoot":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},
+                            "volumeMounts":[{"name":"proxy-token","mountPath":"/var/run/mesh"}]
+                        }]);
+                        if mode == 3 {
+                            admitted["spec"]["initContainers"][0]
+                                .as_object_mut()
+                                .unwrap()
+                                .remove("restartPolicy");
+                        } else if mode == 4 {
+                            let mut proxy = admitted["spec"]["initContainers"]
+                                .as_array_mut()
+                                .unwrap()
+                                .remove(0);
+                            proxy.as_object_mut().unwrap().remove("restartPolicy");
+                            admitted["spec"]["containers"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(proxy);
+                        }
+                        // API defaulting omits empty literal EnvVar values.
+                        for env in admitted["spec"]["containers"][0]["env"]
+                            .as_array_mut()
+                            .unwrap()
+                        {
+                            if env["value"] == "" {
+                                env.as_object_mut().unwrap().remove("value");
+                            }
+                        }
+                        admitted["spec"]["containers"][0]["readinessProbe"] = serde_json::json!({"httpGet":{"path":"/app-health/supervisor/readyz","port":15020}});
+                    }
+                    if mode == 1 {
+                        admitted["spec"]["containers"][0]["lifecycle"] = serde_json::json!({"postStart":{"exec":{"command":["sh","-c","read-credentials"]}}});
+                    }
+                    Ok::<_, std::convert::Infallible>(kube_test_response(
+                        http::StatusCode::CREATED,
+                        admitted,
+                    ))
+                }
+            });
+            let mut driver = KubernetesComputeDriver::new_for_test(trusted_sidecar_test_config());
+            driver.client = Client::new(service, "openshell");
+            let owner = OwnerReference {
+                api_version: "agents.x-k8s.io/v1beta1".into(),
+                kind: "Sandbox".into(),
+                name: "mesh".into(),
+                uid: "owner".into(),
+                controller: Some(true),
+                block_owner_deletion: Some(true),
+            };
+            let result = driver
+                .create_sandbox_runtime_supervisor(
+                    "openshell",
+                    &SandboxRuntimeNames::new("mesh"),
+                    "mesh",
+                    "mesh",
+                    owner,
+                    10001,
+                    10001,
+                    "{}",
+                    "info",
+                    false,
+                    false,
+                )
+                .await;
+            if mode == 2 || mode == 4 {
+                assert_eq!(result.unwrap(), "admitted-supervisor");
+            } else {
+                assert!(
+                    matches!(result,Err(KubernetesDriverError::Precondition(message)) if message.contains("credential isolation"))
+                );
+            }
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec!["/api/v1/namespaces/openshell/pods"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_reconciles_latest_aliases_after_resource_version_conflict() {
+        use http_body_util::BodyExt as _;
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let patches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = patches.clone();
+        let counter = requests.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let recorded = recorded.clone();
+            let counter = counter.clone();
+            async move {
+                let step = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let current = |version: &str, host: &str| {
+                    serde_json::json!({
+                        "apiVersion":"agents.x-k8s.io/v1beta1","kind":"Sandbox",
+                        "metadata":{"name":"mesh","resourceVersion":version},
+                        "spec":{"podTemplate":{"spec":{"hostAliases":[{"ip":"10.0.0.20","hostnames":[host]}]}}}
+                    })
+                };
+                let response = match step {
+                    0 | 2 => {
+                        assert_eq!(request.method(), http::Method::GET);
+                        kube_test_response(
+                            http::StatusCode::OK,
+                            if step == 0 {
+                                current("1", "first.example")
+                            } else {
+                                current("2", "latest.example")
+                            },
+                        )
+                    }
+                    1 | 3 => {
+                        assert_eq!(request.method(), http::Method::PATCH);
+                        let body = request.into_body().collect().await.unwrap().to_bytes();
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
+                        if step == 1 {
+                            kube_test_response(
+                                http::StatusCode::CONFLICT,
+                                serde_json::json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","message":"updated concurrently","code":409}),
+                            )
+                        } else {
+                            kube_test_response(http::StatusCode::OK, current("3", "latest.example"))
+                        }
+                    }
+                    _ => panic!("unexpected API request"),
+                };
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        });
+        let client = Client::new(service, "openshell");
+        let api = Api::<DynamicObject>::namespaced_with(
+            client,
+            "openshell",
+            &ApiResource::from_gvk(&GroupVersionKind::gvk(
+                "agents.x-k8s.io",
+                "v1beta1",
+                "Sandbox",
+            )),
+        );
+        let config = trusted_sidecar_test_config();
+        patch_sandbox_restart(&api,"mesh",config.trusted_sidecar.as_ref(),|version|serde_json::json!({"metadata":{"resourceVersion":version},"spec":{"podTemplate":{"metadata":{"labels":{"pair":"stable"}}}}})).await.unwrap();
+        let patches = patches.lock().unwrap();
+        assert_eq!(patches.len(), 2);
+        for (patch, host) in patches.iter().zip(["first.example", "latest.example"]) {
+            let aliases = patch["spec"]["podTemplate"]["spec"]["hostAliases"]
+                .as_array()
+                .unwrap();
+            assert_eq!(aliases.len(), 2);
+            assert_eq!(aliases[0]["hostnames"], serde_json::json!([host]));
+            assert_eq!(aliases[1]["hostnames"], serde_json::json!(["ca.mesh.svc"]));
+        }
+    }
+
     #[tokio::test]
     async fn admission_defaults_reject_driver_config_before_kubernetes_io_in_every_mode() {
         for workspace_mode in [
@@ -10291,7 +11254,7 @@ mod tests {
         };
         assert!(
             driver
-                .admit_requested_resources(&sandbox)
+                .admit_requested_resources(&sandbox, "openshell")
                 .await
                 .unwrap()
                 .is_empty()
@@ -10433,7 +11396,7 @@ mod tests {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config: KubernetesComputeConfig::default(),
             network_trust_bundle: None,
             operator_allowlist: None,
@@ -10448,6 +11411,336 @@ mod tests {
         driver.reconcile_sandbox_runtime_resources().await;
 
         assert!(steps.lock().unwrap().is_empty());
+    }
+
+    /// Stored Sandbox object that recorded a caller-selected image-pull Secret
+    /// `shared/acme-registry` with uid `secret-uid`, rendered alongside the
+    /// operator-owned `operator-registry` which was NOT caller-admitted.
+    fn stored_object_with_caller_pull_secret() -> DynamicObject {
+        let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(
+            SANDBOX_GROUP,
+            SANDBOX_VERSION_V1BETA1,
+            SANDBOX_KIND,
+        ));
+        let mut object = DynamicObject::new("sandbox-cr", &resource);
+        object.metadata.namespace = Some("shared".to_string());
+        object.metadata.labels = Some(BTreeMap::from([
+            (LABEL_SANDBOX_ID.to_string(), "sandbox-id".to_string()),
+            (LABEL_SANDBOX_WORKSPACE.to_string(), "team-a".to_string()),
+        ]));
+        object.metadata.annotations = Some(BTreeMap::from([
+            (
+                crate::resource_admission::CONFIG_USED.to_string(),
+                "true".to_string(),
+            ),
+            (
+                crate::resource_admission::IDENTITIES.to_string(),
+                "{\"Secret/shared/acme-registry\":\"secret-uid\"}".to_string(),
+            ),
+            (
+                ANNOTATION_CALLER_IMAGE_PULL_SECRETS.to_string(),
+                "[\"acme-registry\"]".to_string(),
+            ),
+        ]));
+        object.data = serde_json::json!({
+            "spec": {"podTemplate": {"spec": {
+                "automountServiceAccountToken": false,
+                "imagePullSecrets": [{"name": "operator-registry"}, {"name": "acme-registry"}],
+                "volumes": [{
+                    "name": SANDBOX_BOOTSTRAP_VOLUME_NAME,
+                    "secret": {"secretName": "os-sandbox-sandbox-id-generation"}
+                }]
+            }}}
+        });
+        object
+    }
+
+    fn driver_with_single_response(
+        response: http::Response<kube::client::Body>,
+    ) -> KubernetesComputeDriver {
+        let slot = Arc::new(std::sync::Mutex::new(Some(response)));
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            // Every recorded caller Secret is read from the sandbox namespace by
+            // name; assert the path so a stray lookup is caught.
+            assert_eq!(request.method(), http::Method::GET);
+            assert_eq!(
+                request.uri().path(),
+                "/api/v1/namespaces/shared/secrets/acme-registry"
+            );
+            let slot = slot.clone();
+            async move {
+                let response = slot
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("admission must read the caller Secret exactly once");
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        });
+        let client = Client::new(service, "shared");
+        let driver = KubernetesComputeDriver {
+            client: client.clone(),
+            watch_client: client,
+            sandbox_api_version: Arc::new(OnceCell::new()),
+            lifecycle_gates: Arc::default(),
+            config: KubernetesComputeConfig {
+                allow_driver_config: true,
+                allow_driver_config_image_pull_secrets: true,
+                ..Default::default()
+            },
+            network_trust_bundle: None,
+            operator_allowlist: None,
+            shared_supervisor: None,
+            warm_supervision: None,
+        };
+        driver
+            .sandbox_api_version
+            .set(SANDBOX_VERSION_V1BETA1)
+            .expect("set test Sandbox API version");
+        driver
+    }
+
+    fn secret_metadata_response(
+        uid: &str,
+        labels: serde_json::Value,
+    ) -> http::Response<kube::client::Body> {
+        kube_test_response(
+            http::StatusCode::OK,
+            serde_json::json!({
+                "apiVersion": "meta.k8s.io/v1",
+                "kind": "PartialObjectMetadata",
+                "metadata": {"name": "acme-registry", "namespace": "shared", "uid": uid, "labels": labels}
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn revalidation_passes_when_caller_secret_identity_is_unchanged() {
+        let driver = driver_with_single_response(secret_metadata_response(
+            "secret-uid",
+            serde_json::json!({
+                "openshell.ai/sandbox-attachable": "true",
+                "openshell.ai/sandbox-attachable-workspace": "team-a"
+            }),
+        ));
+        driver
+            .admit_stored_resources(&stored_object_with_caller_pull_secret())
+            .await
+            .expect("stored caller Secret with matching identity must revalidate");
+    }
+
+    #[tokio::test]
+    async fn revalidation_suspends_when_caller_secret_label_drifts() {
+        // The Secret still exists but lost its workspace-attachable label.
+        let driver = driver_with_single_response(secret_metadata_response(
+            "secret-uid",
+            serde_json::json!({"openshell.ai/sandbox-attachable": "true"}),
+        ));
+        let error = driver
+            .admit_stored_resources(&stored_object_with_caller_pull_secret())
+            .await
+            .expect_err("label drift on a caller Secret must suspend");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
+    async fn revalidation_suspends_when_caller_secret_uid_changes() {
+        // Labels still admit, but the Secret was recreated under a new uid, so
+        // the recorded identity no longer matches.
+        let driver = driver_with_single_response(secret_metadata_response(
+            "different-uid",
+            serde_json::json!({
+                "openshell.ai/sandbox-attachable": "true",
+                "openshell.ai/sandbox-attachable-workspace": "team-a"
+            }),
+        ));
+        let error = driver
+            .admit_stored_resources(&stored_object_with_caller_pull_secret())
+            .await
+            .expect_err("a recreated caller Secret must suspend on identity mismatch");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
+    async fn revalidation_suspends_when_caller_secret_is_deleted() {
+        let driver = driver_with_single_response(kube_test_not_found("secrets", "acme-registry"));
+        let error = driver
+            .admit_stored_resources(&stored_object_with_caller_pull_secret())
+            .await
+            .expect_err("a deleted caller Secret must suspend");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
+    async fn revalidation_suspends_when_caller_pull_secrets_disabled_after_create() {
+        // A sandbox created with caller Secrets must be suspended once an
+        // operator disables the flag, before any metadata lookup. The
+        // Empty-body test client would error on a real request, so reaching Ok
+        // or a lookup error would both be failures here.
+        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+            allow_driver_config: true,
+            allow_driver_config_image_pull_secrets: false,
+            ..Default::default()
+        });
+        let error = driver
+            .admit_stored_resources(&stored_object_with_caller_pull_secret())
+            .await
+            .expect_err("disabling the flag must suspend sandboxes with caller Secrets");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error.message().contains("recreate the sandbox"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn recorded_caller_excludes_names_overlapping_gateway_wide_secrets() {
+        // Regression: a caller that names a gateway-wide Secret must not have
+        // that name recorded as a caller Secret. Admission skips it as
+        // gateway-owned at create, so recording it would make revalidation look
+        // it up and suspend the sandbox once it never matches the record.
+        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+            allow_driver_config: true,
+            allow_driver_config_image_pull_secrets: true,
+            image_pull_secrets: vec!["operator-registry".to_string()],
+            ..Default::default()
+        });
+        let sandbox = sandbox_with_image_pull_secrets(&["operator-registry", "acme-registry"]);
+        assert_eq!(
+            driver.recorded_caller_image_pull_secrets(&sandbox),
+            vec!["acme-registry".to_string()],
+            "the gateway-wide name must not be recorded as a caller Secret"
+        );
+    }
+
+    #[tokio::test]
+    async fn revalidation_passes_with_caller_name_overlapping_gateway_wide_secret() {
+        // The stored sandbox renders operator-registry (gateway-wide) and
+        // acme-registry (caller), but the annotation records only acme-registry
+        // (what admission inventoried). With operator-registry in current
+        // gateway config, revalidation must skip it and look up only
+        // acme-registry — the single-response client asserts exactly that path.
+        let driver = driver_with_single_response(secret_metadata_response(
+            "secret-uid",
+            serde_json::json!({
+                "openshell.ai/sandbox-attachable": "true",
+                "openshell.ai/sandbox-attachable-workspace": "team-a"
+            }),
+        ));
+        // driver_with_single_response leaves image_pull_secrets empty; add the
+        // overlapping gateway-wide name without disturbing the test client.
+        let config = KubernetesComputeConfig {
+            image_pull_secrets: vec!["operator-registry".to_string()],
+            ..driver.config.clone()
+        };
+        let driver = KubernetesComputeDriver { config, ..driver };
+        driver
+            .admit_stored_resources(&stored_object_with_caller_pull_secret())
+            .await
+            .expect("overlap with a gateway-wide Secret must not suspend the sandbox");
+    }
+
+    #[tokio::test]
+    async fn restart_image_pull_secrets_track_current_gateway_config() {
+        // Regression: restart must merge the recovered caller selection against
+        // the CURRENT gateway config, not the stale rendered names. An operator
+        // that removed the old gateway Secret and added a new one must see the
+        // new one on restart, the stale one gone, and the caller name preserved.
+        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+            workspace_mode: WorkspaceMode::Shared,
+            allow_driver_config: true,
+            allow_driver_config_image_pull_secrets: true,
+            image_pull_secrets: vec!["new-operator-registry".to_string()],
+            ..Default::default()
+        });
+        let object = stored_object_with_caller_pull_secret();
+        let names = SandboxRuntimeNames::for_generation("sandbox-id", "generation");
+        let effective = driver
+            .restart_image_pull_secrets(&object, &names)
+            .expect("restart with the flag enabled must succeed");
+        assert_eq!(
+            effective,
+            vec![
+                "new-operator-registry".to_string(),
+                "acme-registry".to_string()
+            ],
+            "restart must use current gateway config and keep the caller name"
+        );
+        assert!(
+            !effective.iter().any(|name| name == "operator-registry"),
+            "the stale rendered gateway name must not reappear: {effective:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_image_pull_secrets_reject_caller_selection_when_flag_disabled() {
+        // A restart must fail closed once the flag is off rather than silently
+        // re-attaching caller Secrets.
+        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+            workspace_mode: WorkspaceMode::Shared,
+            allow_driver_config: true,
+            allow_driver_config_image_pull_secrets: false,
+            ..Default::default()
+        });
+        let object = stored_object_with_caller_pull_secret();
+        let names = SandboxRuntimeNames::for_generation("sandbox-id", "generation");
+        let error = driver
+            .restart_image_pull_secrets(&object, &names)
+            .expect_err("a disabled flag must reject restart of a sandbox with caller Secrets");
+        let KubernetesDriverError::Precondition(message) = &error else {
+            panic!("expected a Precondition error, got {error:?}");
+        };
+        assert!(message.contains("recreate the sandbox"), "{message}");
+    }
+
+    #[test]
+    fn effective_image_pull_secrets_dedups_caller_against_gateway_wide() {
+        // A caller that names a gateway-wide Secret must not duplicate it, and
+        // the gateway-wide name stays classified as gateway-owned.
+        let merged = KubernetesComputeDriver::effective_image_pull_secrets(
+            &["operator-registry".to_string()],
+            &["operator-registry".to_string(), "acme-registry".to_string()],
+        );
+        assert_eq!(
+            merged,
+            vec!["operator-registry".to_string(), "acme-registry".to_string()]
+        );
+    }
+
+    #[test]
+    fn stored_caller_image_pull_secrets_defaults_to_empty_without_annotation() {
+        // Sandboxes created before the annotation existed, and managed-mode
+        // sandboxes that never admit caller Secrets, must read as no selection.
+        assert!(stored_caller_image_pull_secrets(None).unwrap().is_empty());
+        let only_other = BTreeMap::from([("example.com/other".to_string(), "x".to_string())]);
+        assert!(
+            stored_caller_image_pull_secrets(Some(&only_other))
+                .unwrap()
+                .is_empty()
+        );
+        let recorded = BTreeMap::from([(
+            ANNOTATION_CALLER_IMAGE_PULL_SECRETS.to_string(),
+            "[\"acme-registry\",\"beta-registry\"]".to_string(),
+        )]);
+        assert_eq!(
+            stored_caller_image_pull_secrets(Some(&recorded)).unwrap(),
+            vec!["acme-registry".to_string(), "beta-registry".to_string()]
+        );
+    }
+
+    #[test]
+    fn stored_caller_image_pull_secrets_fail_closed_on_corrupt_record() {
+        // A present but unparseable annotation is a corrupt/tampered record:
+        // fail closed rather than silently admitting no caller Secrets.
+        let corrupt = BTreeMap::from([(
+            ANNOTATION_CALLER_IMAGE_PULL_SECRETS.to_string(),
+            "not-json".to_string(),
+        )]);
+        let error = stored_caller_image_pull_secrets(Some(&corrupt))
+            .expect_err("a corrupt caller record must fail closed");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("recreate the sandbox"), "{error}");
     }
 
     use crate::sandbox_runtime::{ADDITIONAL_CA_MOUNT_PATH, ADDITIONAL_CA_VOLUME_NAME};
@@ -10777,6 +12070,7 @@ mod tests {
                 traces_otlp_tls: None,
                 ocsf_otlp_tls: None,
                 agent_otlp_tls: None,
+                metrics: None,
             },
             gateway_id: "gateway-a".to_string(),
             verification_keys: vec![openshell_core::jwt::SessionVerificationKey {
@@ -10833,6 +12127,7 @@ mod tests {
             )
             .unwrap(),
             child_env: std::collections::HashMap::new(),
+            protected_ports: Vec::new(),
         }
         .provision()
         .unwrap();
@@ -10856,7 +12151,7 @@ mod tests {
             runtime_descriptor: provisioned.runtime_descriptor,
             proxy_ca: generate_proxy_ca_material().unwrap(),
             target: GenerationLaunchTarget::Shared {
-                shared,
+                shared: Box::new(shared),
                 route,
                 target,
                 control_policy: VerifiedControlPolicy {
@@ -11292,11 +12587,25 @@ mod tests {
             .controller()
             .install_placement(Arc::new(AcceptingPlacement::default()));
         driver.shared_supervisor = Some(shared.clone());
-        launch_scheduled(&driver, scheduled_generation(&driver)).await;
+        let mut generation = scheduled_generation(&driver);
+        generation.launch_authentication.supervisor.metrics =
+            Some(openshell_core::jwt::SupervisorMetrics {
+                bind_address: None,
+                port: 9191,
+                otlp: None,
+            });
+        launch_scheduled(&driver, generation).await;
         assert!(steps.lock().unwrap().is_empty());
         // The placement was withdrawn and the failure was not overwritten.
         assert!(shared.supervision().controller().assignments().is_empty());
-        assert_eq!(bodies.lock().unwrap().len(), 2);
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        let secret: Secret = serde_json::from_value(bodies[1].clone()).unwrap();
+        let registration = SandboxInstanceRegistration::from_launch_material(
+            &secret.data.unwrap()[SHARED_INSTANCE_KEY].0,
+        )
+        .unwrap();
+        assert!(registration.auth.metrics.is_none());
     }
 
     #[tokio::test]
@@ -11427,6 +12736,67 @@ mod tests {
             digest,
             PathBuf::from(format!("/gateway-state/{gateway_id}.crt")),
         )
+    }
+
+    #[test]
+    fn shared_topology_bounds_the_additional_ca_bundle() {
+        let limit = openshell_supervisor_control::MAX_SHARED_TRUST_MATERIAL_BYTES;
+        let bundle = |pem: Vec<u8>| {
+            NetworkSupervisorTrustBundle::new(
+                pem,
+                1,
+                "sha256:fixture",
+                PathBuf::from("/gateway-state/ca.crt"),
+            )
+        };
+        let bundle_of = |len: usize| bundle(vec![b'a'; len]);
+        let refused = |result: Result<(), KubernetesDriverError>| {
+            matches!(result, Err(KubernetesDriverError::Precondition(message))
+                if message.contains("additional_ca_bundle"))
+        };
+        // The JSON string quotes take two bytes of the budget.
+        let quotes = 2;
+
+        assert!(validate_shared_network_trust_bundle(None, 0).is_ok());
+        assert!(validate_shared_network_trust_bundle(None, limit + 1).is_ok());
+        assert!(validate_shared_network_trust_bundle(Some(&bundle_of(limit - quotes)), 0).is_ok());
+        assert!(refused(validate_shared_network_trust_bundle(
+            Some(&bundle_of(limit - quotes + 1)),
+            0
+        )));
+        assert!(refused(validate_shared_network_trust_bundle(
+            Some(&bundle_of(limit - quotes - 10)),
+            11
+        )));
+        assert!(refused(validate_shared_network_trust_bundle(
+            Some(&bundle(vec![0xff; 16])),
+            0
+        )));
+    }
+
+    #[test]
+    fn shared_topology_budgets_the_encoded_additional_ca_bundle() {
+        let limit = openshell_supervisor_control::MAX_SHARED_TRUST_MATERIAL_BYTES;
+        let bundle = |pem: Vec<u8>| {
+            NetworkSupervisorTrustBundle::new(
+                pem,
+                1,
+                "sha256:fixture",
+                PathBuf::from("/gateway-state/ca.crt"),
+            )
+        };
+
+        // Each newline encodes as two bytes, so a bundle within the raw cap
+        // can exceed it once encoded.
+        let newlines = bundle(vec![b'\n'; limit / 2]);
+        assert!(newlines.pem().len() <= limit);
+        assert!(validate_shared_network_trust_bundle(Some(&newlines), 0).is_err());
+
+        // A CA within the raw cap with roughly 24 KiB of headers on each of
+        // the three supervisor exports.
+        let ca = bundle(vec![b'a'; 185 * 1024]);
+        assert!(validate_shared_network_trust_bundle(Some(&ca), 0).is_ok());
+        assert!(validate_shared_network_trust_bundle(Some(&ca), 3 * 24 * 1024).is_err());
     }
 
     #[test]
@@ -11651,17 +13021,13 @@ mod tests {
 
     #[tokio::test]
     async fn tracing_create_sandbox_failure_exports_a_kubernetes_operation_span() {
-        use opentelemetry_sdk::trace::{InMemorySpanExporterBuilder, SdkTracerProvider};
         use tracing::instrument::WithSubscriber as _;
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let _tracing_lock = openshell_otel_test_support::tracing_test_lock().await;
-        let exporter = InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber =
-            tracing_subscriber::registry().with(crate::otel_tracing::TRACING.layer(&provider));
+        let in_memory = openshell_otel_test_support::InMemorySpans::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(crate::otel_tracing::TRACING.layer(in_memory.provider()));
         let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig::default());
 
         driver
@@ -11669,9 +13035,8 @@ mod tests {
             .with_subscriber(subscriber)
             .await
             .expect_err("missing sandbox name should fail");
-        provider.force_flush().unwrap();
 
-        let spans = exporter.get_finished_spans().unwrap();
+        let spans = in_memory.finished();
         let span = spans
             .iter()
             .find(|span| span.name == "kubernetes.provision")
@@ -11680,22 +13045,18 @@ mod tests {
             span.status,
             opentelemetry::trace::Status::Error { .. }
         ));
-        provider.shutdown().unwrap();
+        in_memory.provider().shutdown().unwrap();
     }
 
     #[tokio::test]
     async fn start_sandbox_span_does_not_capture_launch_authentication() {
-        use opentelemetry_sdk::trace::{InMemorySpanExporterBuilder, SdkTracerProvider};
         use tracing::instrument::WithSubscriber as _;
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let _tracing_lock = openshell_otel_test_support::tracing_test_lock().await;
-        let exporter = InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber =
-            tracing_subscriber::registry().with(crate::otel_tracing::TRACING.layer(&provider));
+        let in_memory = openshell_otel_test_support::InMemorySpans::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(crate::otel_tracing::TRACING.layer(in_memory.provider()));
         let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig::default());
 
         driver
@@ -11708,9 +13069,8 @@ mod tests {
             .with_subscriber(subscriber)
             .await
             .expect_err("invalid generation must fail before contacting Kubernetes");
-        provider.force_flush().unwrap();
 
-        let spans = exporter.get_finished_spans().unwrap();
+        let spans = in_memory.finished();
         let span = spans
             .iter()
             .find(|span| span.name == "kubernetes.start_sandbox")
@@ -11721,21 +13081,17 @@ mod tests {
                 "launch_authentication" | "encoded_authentication"
             )
         }));
-        provider.shutdown().unwrap();
+        in_memory.provider().shutdown().unwrap();
     }
 
     #[tokio::test]
     async fn provisioning_trace_propagates_to_sandbox_annotations_and_cold_supervisors() {
-        use opentelemetry_sdk::trace::{InMemorySpanExporterBuilder, SdkTracerProvider};
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let _tracing_lock = openshell_otel_test_support::tracing_test_lock().await;
-        let exporter = InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter)
-            .build();
-        let subscriber =
-            tracing_subscriber::registry().with(crate::otel_tracing::TRACING.layer(&provider));
+        let in_memory = openshell_otel_test_support::InMemorySpans::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(crate::otel_tracing::TRACING.layer(in_memory.provider()));
 
         let annotations = tracing::subscriber::with_default(subscriber, || {
             let span = tracing::info_span!("kubernetes.provision");
@@ -11773,7 +13129,7 @@ mod tests {
         assert!(traceparent.starts_with("00-"));
         assert_eq!(traceparent.len(), 55);
 
-        provider.shutdown().unwrap();
+        in_memory.provider().shutdown().unwrap();
     }
 
     fn json_struct(value: serde_json::Value) -> Struct {
@@ -11789,6 +13145,14 @@ mod tests {
         params: &SandboxPodParams<'_>,
     ) -> serde_json::Value {
         sandbox_to_k8s_spec(spec, params).expect("test Kubernetes driver_config should be valid")
+    }
+
+    fn pvc_test_workspace() -> ResolvedWorkspace {
+        ResolvedWorkspace {
+            volume: WorkspaceVolume::PersistentVolumeClaim,
+            size: DEFAULT_WORKSPACE_STORAGE_SIZE.to_string(),
+            request_ephemeral_storage: false,
+        }
     }
 
     fn kube_api_error(code: u16, message: &str) -> KubeError {
@@ -12594,7 +13958,7 @@ mod tests {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config: KubernetesComputeConfig::default(),
             operator_allowlist: None,
             shared_supervisor: None,
@@ -12611,6 +13975,488 @@ mod tests {
             .expect("stop timed out")
             .expect("resume stop from Suspending");
         assert!(steps.lock().unwrap().is_empty());
+    }
+
+    /// A driver whose client answers the readiness reads matched by path,
+    /// not in order: the availability dependencies are fetched concurrently,
+    /// so request order is not part of the contract. Every served response
+    /// is read-only. The returned handle must be empty once the snapshot
+    /// builder returns.
+    fn path_matched_read_driver(
+        steps: Vec<KubeTestStep>,
+    ) -> (
+        KubernetesComputeDriver,
+        Arc<std::sync::Mutex<VecDeque<KubeTestStep>>>,
+    ) {
+        let pending = Arc::new(std::sync::Mutex::new(VecDeque::from(steps)));
+        let remaining = pending.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let pending = pending.clone();
+            async move {
+                let method = request.method().clone();
+                let path = request.uri().path().to_string();
+                assert_eq!(method, http::Method::GET);
+                let mut pending = pending.lock().unwrap();
+                let index = pending
+                    .iter()
+                    .position(|(step_method, step_path, _)| {
+                        *step_method == method && *step_path == path.as_str()
+                    })
+                    .unwrap_or_else(|| panic!("unexpected read {path}"));
+                let (_, _, response) = pending.remove(index).unwrap();
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        });
+        let client = Client::new(service, "openshell");
+        let driver = KubernetesComputeDriver {
+            client: client.clone(),
+            watch_client: client,
+            sandbox_api_version: Arc::new(OnceCell::new()),
+            lifecycle_gates: Arc::default(),
+
+            config: KubernetesComputeConfig::default(),
+            network_trust_bundle: None,
+            operator_allowlist: None,
+            shared_supervisor: None,
+            warm_supervision: None,
+        };
+        (driver, remaining)
+    }
+
+    /// A Sandbox CR whose agent-sandbox controller already published the
+    /// current-generation verdict: `Ready=False/PodFailed`, one generation
+    /// past the CR's `generation: 3`.
+    fn eviction_snapshot_cr() -> DynamicObject {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "agents.x-k8s.io/v1beta1",
+            "kind": "Sandbox",
+            "metadata": {
+                "name": "sandbox-cr",
+                "namespace": "openshell",
+                "uid": "cr-uid",
+                "generation": 3,
+                "resourceVersion": "42",
+                "labels": {
+                    LABEL_MANAGED_BY: LABEL_MANAGED_BY_VALUE,
+                    LABEL_SANDBOX_ID: "sandbox-1",
+                    LABEL_SANDBOX_NAME: "sandbox-name",
+                    LABEL_SANDBOX_WORKSPACE: "team-a",
+                },
+                "annotations": {
+                    ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: "workload-uid",
+                    ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID: "supervisor-uid",
+                },
+            },
+            "status": {
+                "sandboxName": "sandbox-name",
+                "agentPod": "sandbox-cr",
+                "conditions": [{
+                    "type": "Ready",
+                    "status": "False",
+                    "reason": "PodFailed",
+                    "message": "Pod failed",
+                    "observedGeneration": 3,
+                    "lastTransitionTime": "2026-12-10T12:00:00Z",
+                }]
+            }
+        }))
+        .expect("valid eviction snapshot CR")
+    }
+
+    /// The eviction snapshot CR with an arbitrary `status.conditions`
+    /// list, for the generation-gate and no-verdict cases. The gate lives
+    /// in `status_from_object`, so a CR condition must not reach the
+    /// snapshot-level enrichment unless it observes the current generation.
+    fn eviction_snapshot_cr_with_conditions(conditions: serde_json::Value) -> DynamicObject {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "agents.x-k8s.io/v1beta1",
+            "kind": "Sandbox",
+            "metadata": {
+                "name": "sandbox-cr",
+                "namespace": "openshell",
+                "uid": "cr-uid",
+                "generation": 3,
+                "resourceVersion": "42",
+                "labels": {
+                    LABEL_MANAGED_BY: LABEL_MANAGED_BY_VALUE,
+                    LABEL_SANDBOX_ID: "sandbox-1",
+                    LABEL_SANDBOX_NAME: "sandbox-name",
+                    LABEL_SANDBOX_WORKSPACE: "team-a",
+                },
+                "annotations": {
+                    ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: "workload-uid",
+                    ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID: "supervisor-uid",
+                },
+            },
+            "status": {
+                "sandboxName": "sandbox-name",
+                "agentPod": "sandbox-cr",
+                "conditions": conditions,
+            }
+        }))
+        .expect("valid eviction snapshot CR")
+    }
+
+    /// The eviction snapshot CR with a held launch failure: the create's
+    /// rollback is pending, so the launch verdict stands even though a
+    /// failed workload Pod is readable.
+    fn launch_failed_eviction_snapshot_cr() -> DynamicObject {
+        let mut cr = eviction_snapshot_cr();
+        let annotations = cr
+            .metadata
+            .annotations
+            .as_mut()
+            .expect("eviction snapshot CR annotations");
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING.to_string(),
+            "true".to_string(),
+        );
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION.to_string(),
+            "create".to_string(),
+        );
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_LAUNCH_FAILURE.to_string(),
+            "no supervisor attached on node node-a within 300s".to_string(),
+        );
+        cr
+    }
+
+    /// The eviction snapshot CR mid-stop: the bootstrap marks rewrite
+    /// Ready to `DependenciesNotReady` before the enrichment capture
+    /// happens.
+    fn stop_in_progress_eviction_snapshot_cr() -> DynamicObject {
+        let mut cr = eviction_snapshot_cr();
+        let annotations = cr
+            .metadata
+            .annotations
+            .as_mut()
+            .expect("eviction snapshot CR annotations");
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING.to_string(),
+            "true".to_string(),
+        );
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION.to_string(),
+            "stop".to_string(),
+        );
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_PHASE.to_string(),
+            SandboxRuntimeBootstrapPhase::Suspending
+                .as_str()
+                .to_string(),
+        );
+        cr
+    }
+
+    fn eviction_workload_pod_json(uid: &str) -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "sandbox-cr", "namespace": "openshell", "uid": uid},
+            "status": {
+                "phase": "Failed",
+                "reason": CONDITION_POD_EVICTION,
+                "message": "The node was low on resource: memory.",
+                "containerStatuses": [{
+                    "name": "agent", "image": "i", "imageID": "",
+                    "ready": false, "restartCount": 0,
+                    "state": {"terminated": {"exitCode": 143, "reason": "Error"}}
+                }]
+            }
+        })
+    }
+
+    fn healthy_supervisor_pod_json() -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "os-supervisor-sandbox-1",
+                "namespace": "openshell",
+                "uid": "supervisor-uid"
+            },
+            "spec": {"containers": []},
+            "status": {
+                "phase": "Running",
+                "conditions": [{"type": "Ready", "status": "True"}]
+            }
+        })
+    }
+
+    fn boundary_service_json() -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "os-boundary-sandbox-1", "namespace": "openshell"}
+        })
+    }
+
+    fn fence_policy_json(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": {"name": name, "namespace": "openshell"}
+        })
+    }
+
+    fn eviction_readiness_steps(
+        supervisor: &dyn Fn() -> http::Response<kube::client::Body>,
+        workload_pod_uid: &str,
+    ) -> Vec<KubeTestStep> {
+        vec![
+            // The readiness probe reads the supervisor Pod twice: once as a
+            // control dependency and once for the supervisor generation.
+            (
+                http::Method::GET,
+                "/api/v1/namespaces/openshell/pods/os-supervisor-sandbox-1",
+                supervisor(),
+            ),
+            (
+                http::Method::GET,
+                "/api/v1/namespaces/openshell/pods/os-supervisor-sandbox-1",
+                supervisor(),
+            ),
+            (
+                http::Method::GET,
+                "/api/v1/namespaces/openshell/services/os-boundary-sandbox-1",
+                kube_test_response(http::StatusCode::OK, boundary_service_json()),
+            ),
+            (
+                http::Method::GET,
+                "/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/openshell-sandbox-workloads",
+                kube_test_response(
+                    http::StatusCode::OK,
+                    fence_policy_json("openshell-sandbox-workloads"),
+                ),
+            ),
+            (
+                http::Method::GET,
+                "/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/openshell-sandbox-supervisors",
+                kube_test_response(
+                    http::StatusCode::OK,
+                    fence_policy_json("openshell-sandbox-supervisors"),
+                ),
+            ),
+            (
+                http::Method::GET,
+                "/api/v1/namespaces/openshell/pods/sandbox-cr",
+                kube_test_response(
+                    http::StatusCode::OK,
+                    eviction_workload_pod_json(workload_pod_uid),
+                ),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn eviction_snapshot_reports_the_kubelet_reason() {
+        let supervisor = || kube_test_response(http::StatusCode::OK, healthy_supervisor_pod_json());
+        let (driver, remaining) =
+            path_matched_read_driver(eviction_readiness_steps(&supervisor, "workload-uid"));
+        let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            eviction_snapshot_cr(),
+        )
+        .await
+        .expect("snapshot");
+        assert!(remaining.lock().unwrap().is_empty());
+
+        let ready = ready_condition(&snapshot);
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason, CONDITION_POD_FAILED);
+        assert_eq!(
+            ready.message,
+            "Evicted: The node was low on resource: memory."
+        );
+        // The CR-validated transition time survives the rewrite; a freshly
+        // minted one would be rejected by validate_driver_sandbox_timestamps.
+        let captured_time: prost_types::Timestamp =
+            "2026-12-10T12:00:00Z".parse().expect("valid timestamp");
+        assert_eq!(ready.transition_time, Some(captured_time));
+        let termination = snapshot
+            .status
+            .as_ref()
+            .and_then(|status| status.runtime_termination.as_ref())
+            .expect("runtime termination");
+        assert_eq!(
+            termination.cause,
+            DriverRuntimeTerminationCause::Evicted as i32
+        );
+        assert_eq!(termination.exit_code, 143);
+    }
+
+    #[tokio::test]
+    async fn eviction_snapshot_reports_the_kubelet_reason_when_the_supervisor_is_gone() {
+        // The ordering-bug catcher: the supervisor Pod is gone, so the
+        // dependency-availability downgrade fires. The enriched terminal
+        // reason must still win.
+        let supervisor = || kube_test_not_found("pods", "os-supervisor-sandbox-1");
+        let (driver, remaining) =
+            path_matched_read_driver(eviction_readiness_steps(&supervisor, "workload-uid"));
+        let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            eviction_snapshot_cr(),
+        )
+        .await
+        .expect("snapshot");
+        assert!(remaining.lock().unwrap().is_empty());
+
+        let ready = ready_condition(&snapshot);
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason, CONDITION_POD_FAILED);
+        assert_eq!(
+            ready.message,
+            "Evicted: The node was low on resource: memory."
+        );
+    }
+
+    #[tokio::test]
+    async fn eviction_snapshot_keeps_the_downgrade_without_a_uid_matching_pod() {
+        // A UID mismatch means the workload Pod object is not ours; the
+        // workload generation is unavailable, so the downgrade fires and
+        // nothing is enriched.
+        let supervisor = || kube_test_not_found("pods", "os-supervisor-sandbox-1");
+        let (driver, remaining) =
+            path_matched_read_driver(eviction_readiness_steps(&supervisor, "someone-else"));
+        let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            eviction_snapshot_cr(),
+        )
+        .await
+        .expect("snapshot");
+        assert!(remaining.lock().unwrap().is_empty());
+
+        let ready = ready_condition(&snapshot);
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason, "DependenciesNotReady");
+    }
+
+    #[tokio::test]
+    async fn eviction_snapshot_ignores_a_stale_generation_pod_failed_condition() {
+        // observedGeneration 2 against generation 3: the generation filter
+        // drops the verdict, so the snapshot must not carry an enriched
+        // Ready reason even though the workload Pod is terminally failed.
+        let conditions = serde_json::json!([{
+            "type": "Ready",
+            "status": "False",
+            "reason": CONDITION_POD_FAILED,
+            "message": "Pod failed",
+            "observedGeneration": 2,
+            "lastTransitionTime": "2026-12-10T12:00:00Z",
+        }]);
+        let supervisor = || kube_test_response(http::StatusCode::OK, healthy_supervisor_pod_json());
+        let (driver, remaining) =
+            path_matched_read_driver(eviction_readiness_steps(&supervisor, "workload-uid"));
+        let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            eviction_snapshot_cr_with_conditions(conditions),
+        )
+        .await
+        .expect("snapshot");
+        assert!(remaining.lock().unwrap().is_empty());
+
+        let conditions = &snapshot.status.as_ref().expect("status").conditions;
+        assert!(
+            conditions
+                .iter()
+                .all(|condition| condition.r#type != "Ready"),
+            "a stale PodFailed verdict must not reach the snapshot: {conditions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn eviction_snapshot_ignores_a_cr_without_a_ready_condition() {
+        // No current-generation Ready verdict means nothing to enrich; the
+        // workload Pod's terminal state must not be reported either.
+        let supervisor = || kube_test_response(http::StatusCode::OK, healthy_supervisor_pod_json());
+        let (driver, remaining) =
+            path_matched_read_driver(eviction_readiness_steps(&supervisor, "workload-uid"));
+        let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            eviction_snapshot_cr_with_conditions(serde_json::json!([])),
+        )
+        .await
+        .expect("snapshot");
+        assert!(remaining.lock().unwrap().is_empty());
+
+        let conditions = &snapshot.status.as_ref().expect("status").conditions;
+        assert!(
+            conditions
+                .iter()
+                .all(|condition| condition.r#type != "Ready"),
+            "a CR without a Ready condition must not gain one: {conditions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn eviction_snapshot_keeps_the_launch_failure_verdict() {
+        // A create whose supervisor never attached stays pinned as
+        // SandboxRuntimeLaunchFailed until its rollback deletes the
+        // sandbox; a readable Failed/Evicted workload Pod must not rename
+        // that verdict. The launch failure short-circuits the readiness
+        // reads, so the scripted driver serves nothing.
+        let (driver, remaining) = path_matched_read_driver(Vec::new());
+        let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            launch_failed_eviction_snapshot_cr(),
+        )
+        .await
+        .expect("snapshot");
+        assert!(remaining.lock().unwrap().is_empty());
+
+        let ready = ready_condition(&snapshot);
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason, "SandboxRuntimeLaunchFailed");
+        assert_eq!(
+            ready.message,
+            "no supervisor attached on node node-a within 300s"
+        );
+        assert!(
+            !snapshot
+                .status
+                .as_ref()
+                .expect("status")
+                .conditions
+                .iter()
+                .any(|condition| condition.message.contains(CONDITION_POD_EVICTION)),
+            "the kubelet reason must not leak into a held launch failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn eviction_snapshot_stop_in_progress_keeps_dependencies_not_ready() {
+        // A stop in progress rewrites Ready to DependenciesNotReady before
+        // the capture, so the enrichment gate sees the stop verdict, not
+        // the controller's PodFailed.
+        let supervisor = || kube_test_response(http::StatusCode::OK, healthy_supervisor_pod_json());
+        let (driver, remaining) =
+            path_matched_read_driver(eviction_readiness_steps(&supervisor, "workload-uid"));
+        let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            stop_in_progress_eviction_snapshot_cr(),
+        )
+        .await
+        .expect("snapshot");
+        assert!(remaining.lock().unwrap().is_empty());
+
+        let ready = ready_condition(&snapshot);
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason, "DependenciesNotReady");
     }
 
     #[test]
@@ -12689,7 +14535,7 @@ mod tests {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config: KubernetesComputeConfig::default(),
             operator_allowlist: None,
             shared_supervisor: None,
@@ -12949,6 +14795,215 @@ mod tests {
     }
 
     #[test]
+    fn driver_config_accepts_image_pull_secrets() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(serde_json::json!({
+                "pod": {"image_pull_secrets": ["acme-registry", "beta.registry.example.com"]}
+            }))),
+            ..SandboxTemplate::default()
+        };
+
+        let config = KubernetesSandboxDriverConfig::from_template(&template)
+            .expect("valid pull-secret references should validate");
+        assert_eq!(
+            config.pod.image_pull_secrets,
+            vec![
+                "acme-registry".to_string(),
+                "beta.registry.example.com".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn driver_config_rejects_invalid_image_pull_secret_name() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(serde_json::json!({
+                "pod": {"image_pull_secrets": ["Not_A_Valid_Name"]}
+            }))),
+            ..SandboxTemplate::default()
+        };
+
+        let err = KubernetesSandboxDriverConfig::from_template(&template).unwrap_err();
+        assert!(err.contains("pod.image_pull_secrets[]"), "{err}");
+        assert!(err.contains("valid Kubernetes resource name"), "{err}");
+    }
+
+    #[test]
+    fn driver_config_rejects_duplicate_image_pull_secrets() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(serde_json::json!({
+                "pod": {"image_pull_secrets": ["acme-registry", "acme-registry"]}
+            }))),
+            ..SandboxTemplate::default()
+        };
+
+        let err = KubernetesSandboxDriverConfig::from_template(&template).unwrap_err();
+        assert!(
+            err.contains("duplicate kubernetes driver_config pod.image_pull_secrets"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn driver_config_rejects_too_many_image_pull_secrets() {
+        let names: Vec<String> = (0..9).map(|index| format!("registry-{index}")).collect();
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(serde_json::json!({
+                "pod": {"image_pull_secrets": names}
+            }))),
+            ..SandboxTemplate::default()
+        };
+
+        let err = KubernetesSandboxDriverConfig::from_template(&template).unwrap_err();
+        assert!(err.contains("must not exceed 8 entries"), "{err}");
+    }
+
+    #[test]
+    fn driver_config_image_pull_secrets_accept_long_single_segment_names() {
+        // Kubernetes resource names have no per-segment cap; a 64-char single segment must be selectable.
+        let name_64 = "a".repeat(64);
+        let name_253 = "a".repeat(253);
+        for name in [&name_64, &name_253] {
+            let template = SandboxTemplate {
+                driver_config: Some(json_struct(serde_json::json!({
+                    "pod": {"image_pull_secrets": [name]}
+                }))),
+                ..SandboxTemplate::default()
+            };
+            KubernetesSandboxDriverConfig::from_template(&template)
+                .unwrap_or_else(|err| panic!("length-{} name must be valid: {err}", name.len()));
+        }
+    }
+
+    #[test]
+    fn driver_config_image_pull_secrets_reject_invalid_names() {
+        for (label, name) in [
+            ("length 254", "a".repeat(254)),
+            ("empty string", String::new()),
+            ("empty segment", "a..b".to_string()),
+            ("uppercase", "MySecret".to_string()),
+            ("invalid boundary hyphen-start", "-acme".to_string()),
+            ("invalid boundary hyphen-end", "acme-".to_string()),
+        ] {
+            let template = SandboxTemplate {
+                driver_config: Some(json_struct(serde_json::json!({
+                    "pod": {"image_pull_secrets": [name]}
+                }))),
+                ..SandboxTemplate::default()
+            };
+            let err = KubernetesSandboxDriverConfig::from_template(&template)
+                .expect_err(&format!("{label} must be rejected"));
+            assert!(
+                err.contains("pod.image_pull_secrets[]"),
+                "{label}: expected field path in error: {err}"
+            );
+        }
+    }
+
+    fn sandbox_with_image_pull_secrets(names: &[&str]) -> Sandbox {
+        Sandbox {
+            workspace: "team-a".into(),
+            name: "puller".into(),
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    image: "test".into(),
+                    driver_config: Some(json_struct(serde_json::json!({
+                        "pod": {"image_pull_secrets": names}
+                    }))),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn image_pull_secrets_gate_rejects_selection_when_flag_disabled() {
+        // allow_driver_config is on, so only the additional pull-Secret flag gates.
+        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+            allow_driver_config: true,
+            ..Default::default()
+        });
+        let sandbox = sandbox_with_image_pull_secrets(&["acme-registry"]);
+        let error = driver.validate_sandbox_create(&sandbox).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error
+                .message()
+                .contains("allow_driver_config_image_pull_secrets"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn image_pull_secrets_gate_rejects_managed_mode_before_lookup() {
+        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+            allow_driver_config: true,
+            allow_driver_config_image_pull_secrets: true,
+            workspace_mode: WorkspaceMode::Managed,
+            ..Default::default()
+        });
+        let sandbox = sandbox_with_image_pull_secrets(&["acme-registry"]);
+        let error = driver.validate_sandbox_create(&sandbox).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error.message().contains("managed workspace mode"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn image_pull_secrets_gate_allows_empty_selection_when_flag_disabled() {
+        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+            allow_driver_config: true,
+            workspace_mode: WorkspaceMode::Managed,
+            ..Default::default()
+        });
+        let sandbox = sandbox_with_image_pull_secrets(&[]);
+        // Empty selection must behave exactly as today regardless of the flag.
+        driver
+            .validate_sandbox_create(&sandbox)
+            .await
+            .expect("omitted pull-secret selection must not be gated");
+    }
+
+    #[test]
+    fn effective_image_pull_secrets_appends_caller_after_gateway_wide_deduped() {
+        let merged = KubernetesComputeDriver::effective_image_pull_secrets(
+            &["gateway-wide".into(), "shared".into()],
+            &["shared".into(), "acme-registry".into()],
+        );
+        // Gateway-wide names first in order, caller names appended, the
+        // overlapping "shared" kept once from its gateway-wide position.
+        assert_eq!(merged, vec!["gateway-wide", "shared", "acme-registry"]);
+    }
+
+    #[test]
+    fn render_appends_caller_image_pull_secrets_to_pod() {
+        let sandbox = sandbox_with_image_pull_secrets(&["shared", "acme-registry"]);
+        let merged = KubernetesComputeDriver::effective_image_pull_secrets(
+            &["gateway-wide".into(), "shared".into()],
+            &caller_image_pull_secrets(&sandbox),
+        );
+        let params = SandboxPodParams {
+            image_pull_secrets: &merged,
+            ..Default::default()
+        };
+        let rendered = sandbox_to_k8s_spec(sandbox.spec.as_ref(), &params)
+            .expect("render with caller pull secrets should succeed");
+        let names: Vec<&str> = rendered["spec"]["podTemplate"]["spec"]["imagePullSecrets"]
+            .as_array()
+            .expect("imagePullSecrets rendered")
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["gateway-wide", "shared", "acme-registry"]);
+    }
+
+    #[test]
     fn sandbox_driver_config_rejects_trusted_runtime_image_overrides() {
         for field in ["sandbox_runtime_image", "supervisor_image"] {
             let template = SandboxTemplate {
@@ -13203,7 +15258,7 @@ mod tests {
         };
 
         let config = KubernetesSandboxDriverConfig::from_template(&template)
-            .expect("DNS-1123 subdomain PVC names should validate");
+            .expect("valid Kubernetes resource-name PVC names should validate");
 
         assert_eq!(
             config.volumes[0].persistent_volume_claim.claim_name,
@@ -13239,9 +15294,14 @@ mod tests {
             };
 
             let err = KubernetesSandboxDriverConfig::from_template(&template).unwrap_err();
+            let expected_fragment = if field.contains("claim_name") {
+                "valid Kubernetes resource name"
+            } else {
+                "DNS-1123"
+            };
             assert!(
-                err.contains(field) && err.contains("DNS-1123"),
-                "expected invalid {field} to fail DNS-1123 validation, got {err}"
+                err.contains(field) && err.contains(expected_fragment),
+                "expected invalid {field} to fail validation, got {err}"
             );
         }
     }
@@ -13851,6 +15911,57 @@ mod tests {
     }
 
     #[test]
+    fn stored_workspace_seeder_keeps_its_command_and_mounts_when_normalizing_group() {
+        let mut init = vec![
+            serde_json::json!({"name":SANDBOX_BOOTSTRAP_CONTAINER_NAME,"command":["bootstrap"]}),
+            serde_json::json!({
+                "name":WORKSPACE_INIT_CONTAINER_NAME,
+                "command":["/runtime/openshell-sandbox","seed-private-workspace"],
+                "securityContext":{"runAsUser":1500,"runAsGroup":0,"capabilities":{"drop":["ALL"]}},
+                "volumeMounts":[{"name":WORKSPACE_VOLUME_NAME,"mountPath":WORKSPACE_INIT_MOUNT_PATH}]
+            }),
+            serde_json::json!({"name":"other-init","securityContext":{"runAsGroup":2000}}),
+        ];
+        let mut expected = init.clone();
+        expected[1]["securityContext"]["runAsGroup"] = serde_json::json!(1500);
+        set_workspace_seeder_group(&mut init, 1500);
+        assert_eq!(init, expected);
+        set_workspace_seeder_group(&mut init, 1500);
+        assert_eq!(init, expected, "normalization must be idempotent");
+    }
+
+    #[test]
+    fn trusted_sidecar_workspace_seeder_uses_non_root_group() {
+        let config = trusted_sidecar_test_config();
+        let params = SandboxPodParams {
+            sandbox_uid: 1500,
+            sandbox_gid: 1500,
+            trusted_sidecar: config.trusted_sidecar.as_ref(),
+            ..SandboxPodParams::default()
+        };
+        let template = sandbox_template_to_k8s(
+            &SandboxTemplate::default(),
+            false,
+            &std::collections::HashMap::new(),
+            true,
+            &params,
+        );
+        let seeder = template["spec"]["initContainers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|container| container["name"] == WORKSPACE_INIT_CONTAINER_NAME)
+            .unwrap();
+        assert_eq!(seeder["securityContext"]["runAsUser"], 1500);
+        assert_eq!(seeder["securityContext"]["runAsGroup"], 1500);
+        assert_eq!(seeder["securityContext"]["allowPrivilegeEscalation"], false);
+        assert_eq!(
+            seeder["securityContext"]["capabilities"],
+            serde_json::json!({"drop": ["ALL"]})
+        );
+    }
+
+    #[test]
     fn sandbox_runtime_renders_credential_free_boundary_workload() {
         let params = SandboxPodParams {
             default_image: "agent:latest",
@@ -13920,11 +16031,41 @@ mod tests {
             workspace_init["command"],
             serde_json::json!([
                 format!("{SANDBOX_RUNTIME_MOUNT_PATH}/openshell-sandbox"),
-                "seed-workspace"
+                "seed-private-workspace"
             ])
         );
         assert_eq!(workspace_init["securityContext"]["runAsUser"], 1500);
+        assert_eq!(
+            workspace_init["terminationMessagePolicy"],
+            "FallbackToLogsOnError"
+        );
+        assert_eq!(
+            rendered_env(workspace_init, openshell_core::sandbox_env::SANDBOX_GID),
+            Some("1500")
+        );
+        assert_eq!(workspace_init["securityContext"]["runAsGroup"], 0);
+        assert_eq!(workspace_init["securityContext"]["runAsNonRoot"], true);
+        assert_eq!(
+            workspace_init["securityContext"]["allowPrivilegeEscalation"],
+            false
+        );
+        let pod_security = &pod_template["spec"]["securityContext"];
+        assert_eq!(pod_security["runAsGroup"], 1500);
+        assert_eq!(pod_security["supplementalGroupsPolicy"], "Strict");
+        assert_eq!(pod_security["supplementalGroups"], serde_json::json!([]));
         assert_eq!(workspace_init["imagePullPolicy"], "Always");
+        let workspace_mount = agent["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mount| mount["name"] == WORKSPACE_VOLUME_NAME)
+            .unwrap();
+        assert_eq!(workspace_mount["mountPath"], WORKSPACE_MOUNT_PATH);
+        assert_eq!(workspace_mount["subPath"], WORKSPACE_SUB_PATH);
+        assert_eq!(
+            workspace_init["volumeMounts"][0],
+            serde_json::json!({"name": WORKSPACE_VOLUME_NAME, "mountPath": WORKSPACE_INIT_MOUNT_PATH})
+        );
         assert_eq!(
             workspace_init["securityContext"]["capabilities"],
             serde_json::json!({"drop": ["ALL"]})
@@ -14377,6 +16518,7 @@ mod tests {
             Some(crate::KubernetesImagePullPolicy::IfNotPresent),
             Some(1000), // sandbox_gid
             None,
+            &pvc_test_workspace(),
         );
 
         // Init container
@@ -14437,6 +16579,7 @@ mod tests {
             Some(crate::KubernetesImagePullPolicy::IfNotPresent),
             Some(1000),
             None,
+            &pvc_test_workspace(),
         );
 
         let init_image = pod_template["spec"]["initContainers"][0]["image"]
@@ -14465,6 +16608,7 @@ mod tests {
             Some(crate::KubernetesImagePullPolicy::Always),
             Some(1000),
             None,
+            &pvc_test_workspace(),
         );
 
         let cmd = pod_template["spec"]["initContainers"][0]["command"]
@@ -14521,6 +16665,337 @@ mod tests {
             !has_workspace_mount,
             "workspace mount must NOT be present when inject_workspace is false"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // empty_dir workspace volume tests
+    // -----------------------------------------------------------------------
+
+    fn empty_dir_params<'a>() -> SandboxPodParams<'a> {
+        SandboxPodParams {
+            workspace_volume: WorkspaceVolume::EmptyDir,
+            ..SandboxPodParams::default()
+        }
+    }
+
+    #[test]
+    fn empty_dir_omits_volume_claim_templates_and_declares_sized_emptydir() {
+        let spec = SandboxSpec {
+            template: Some(SandboxTemplate::default()),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &empty_dir_params());
+
+        assert!(
+            cr["spec"].get("volumeClaimTemplates").is_none(),
+            "empty_dir must not emit volumeClaimTemplates on the Sandbox CR"
+        );
+
+        let volumes = cr["spec"]["podTemplate"]["spec"]["volumes"]
+            .as_array()
+            .expect("podTemplate must declare pod-level volumes");
+        let workspace = volumes
+            .iter()
+            .find(|v| v["name"] == WORKSPACE_VOLUME_NAME)
+            .expect("empty_dir workspace volume must exist");
+        assert_eq!(
+            workspace["emptyDir"]["sizeLimit"], DEFAULT_WORKSPACE_STORAGE_SIZE,
+            "emptyDir must be capped at the default workspace size"
+        );
+        assert!(
+            workspace["emptyDir"].get("medium").is_none(),
+            "workspace emptyDir must be disk-backed, not tmpfs"
+        );
+    }
+
+    #[test]
+    fn empty_dir_still_seeds_via_init_container() {
+        let spec = SandboxSpec {
+            template: Some(SandboxTemplate::default()),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &empty_dir_params());
+
+        let init_containers = cr["spec"]["podTemplate"]["spec"]["initContainers"]
+            .as_array()
+            .expect("empty_dir must still run init containers");
+        assert!(
+            init_containers
+                .iter()
+                .any(|c| c["name"] == WORKSPACE_INIT_CONTAINER_NAME),
+            "empty_dir must still run the workspace-init container so /sandbox is seeded"
+        );
+    }
+
+    #[test]
+    fn default_pvc_mode_declares_no_pod_level_workspace_volume() {
+        let spec = SandboxSpec {
+            template: Some(SandboxTemplate::default()),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &SandboxPodParams::default());
+
+        let vcts = cr["spec"]["volumeClaimTemplates"]
+            .as_array()
+            .expect("PVC mode must emit volumeClaimTemplates");
+        assert_eq!(vcts[0]["metadata"]["name"], WORKSPACE_VOLUME_NAME);
+
+        // The pod-level workspace volume is injected by the controller from the
+        // claim template, not by apply_workspace_persistence.
+        let has_pod_volume = cr["spec"]["podTemplate"]["spec"]["volumes"]
+            .as_array()
+            .is_some_and(|vols| vols.iter().any(|v| v["name"] == WORKSPACE_VOLUME_NAME));
+        assert!(
+            !has_pod_volume,
+            "PVC mode must not declare a pod-level workspace volume"
+        );
+    }
+
+    #[test]
+    fn bootstrap_gate_release_deletes_only_its_own_gate() {
+        assert_eq!(
+            bootstrap_gate_release_patch(),
+            serde_json::json!({"spec": {"schedulingGates": [
+                {"name": "openshell.ai/bootstrap", "$patch": "delete"}
+            ]}})
+        );
+    }
+
+    #[test]
+    fn per_sandbox_empty_dir_overrides_gateway_pvc_default() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(
+                serde_json::json!({ "workspace_volume": "empty_dir" }),
+            )),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        // Gateway default is PVC.
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &SandboxPodParams::default());
+
+        assert!(
+            cr["spec"].get("volumeClaimTemplates").is_none(),
+            "per-sandbox empty_dir must override the gateway PVC default"
+        );
+        let has_pod_volume = cr["spec"]["podTemplate"]["spec"]["volumes"]
+            .as_array()
+            .is_some_and(|vols| {
+                vols.iter()
+                    .any(|v| v["name"] == WORKSPACE_VOLUME_NAME && v["emptyDir"].is_object())
+            });
+        assert!(
+            has_pod_volume,
+            "per-sandbox empty_dir must render an emptyDir workspace volume"
+        );
+    }
+
+    #[test]
+    fn per_sandbox_pvc_overrides_gateway_empty_dir_default() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(
+                serde_json::json!({ "workspace_volume": "persistent_volume_claim" }),
+            )),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &empty_dir_params());
+
+        assert!(
+            cr["spec"]["volumeClaimTemplates"].is_array(),
+            "per-sandbox persistent_volume_claim must override the gateway empty_dir default"
+        );
+    }
+
+    fn agent_ephemeral_storage_request(cr: &serde_json::Value) -> Option<String> {
+        cr["spec"]["podTemplate"]["spec"]["containers"]
+            .as_array()?
+            .iter()
+            .find(|c| c["name"] == "agent")?["resources"]["requests"]["ephemeral-storage"]
+            .as_str()
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn empty_dir_requests_ephemeral_storage_only_when_opted_in() {
+        let spec = SandboxSpec {
+            template: Some(SandboxTemplate::default()),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &empty_dir_params());
+        assert_eq!(agent_ephemeral_storage_request(&cr), None);
+
+        let opted_in = SandboxPodParams {
+            workspace_request_ephemeral_storage: true,
+            ..empty_dir_params()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &opted_in);
+        assert_eq!(
+            agent_ephemeral_storage_request(&cr).as_deref(),
+            Some(DEFAULT_WORKSPACE_STORAGE_SIZE)
+        );
+
+        let pvc_opted_in = SandboxPodParams {
+            workspace_request_ephemeral_storage: true,
+            ..SandboxPodParams::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &pvc_opted_in);
+        assert_eq!(agent_ephemeral_storage_request(&cr), None);
+    }
+
+    #[test]
+    fn explicit_agent_ephemeral_storage_request_wins_over_workspace_size() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(serde_json::json!({
+                "containers": {"agent": {"resources": {"requests": {"ephemeral-storage": "1Gi"}}}}
+            }))),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        let params = SandboxPodParams {
+            workspace_request_ephemeral_storage: true,
+            ..empty_dir_params()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &params);
+        assert_eq!(agent_ephemeral_storage_request(&cr).as_deref(), Some("1Gi"));
+    }
+
+    #[test]
+    fn per_sandbox_storage_size_sets_emptydir_size_limit() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(serde_json::json!({
+                "workspace_volume": "empty_dir",
+                "workspace_storage_size": "5Gi"
+            }))),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &empty_dir_params());
+
+        let volumes = cr["spec"]["podTemplate"]["spec"]["volumes"]
+            .as_array()
+            .expect("podTemplate must declare pod-level volumes");
+        let workspace = volumes
+            .iter()
+            .find(|v| v["name"] == WORKSPACE_VOLUME_NAME)
+            .expect("workspace volume must exist");
+        assert_eq!(workspace["emptyDir"]["sizeLimit"], "5Gi");
+    }
+
+    #[test]
+    fn per_sandbox_storage_size_sets_pvc_request() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(
+                serde_json::json!({ "workspace_storage_size": "7Gi" }),
+            )),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec), &SandboxPodParams::default());
+
+        let vcts = cr["spec"]["volumeClaimTemplates"]
+            .as_array()
+            .expect("PVC mode must emit volumeClaimTemplates");
+        assert_eq!(vcts[0]["spec"]["resources"]["requests"]["storage"], "7Gi");
+    }
+
+    #[test]
+    fn per_sandbox_storage_size_is_trimmed_and_zero_is_rejected() {
+        let spec_with = |size: &str| SandboxSpec {
+            template: Some(SandboxTemplate {
+                driver_config: Some(json_struct(serde_json::json!({
+                    "workspace_volume": "empty_dir",
+                    "workspace_storage_size": size
+                }))),
+                ..SandboxTemplate::default()
+            }),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec_for_test(Some(&spec_with(" 5Gi ")), &empty_dir_params());
+        let volume = cr["spec"]["podTemplate"]["spec"]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == WORKSPACE_VOLUME_NAME)
+            .unwrap()
+            .clone();
+        assert_eq!(volume["emptyDir"]["sizeLimit"], "5Gi");
+
+        for invalid in ["0", "1e3"] {
+            let err = sandbox_to_k8s_spec(Some(&spec_with(invalid)), &empty_dir_params())
+                .expect_err("invalid workspace size must be rejected");
+            assert!(err.contains("workspace_storage_size"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_render_uses_gateway_workspace_settings() {
+        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+            workspace_volume: WorkspaceVolume::EmptyDir,
+            workspace_max_storage_size: "50Gi".to_string(),
+            ..Default::default()
+        });
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(
+                serde_json::json!({ "workspace_storage_size": "20Gi" }),
+            )),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        let cr = sandbox_to_k8s_spec(Some(&spec), &driver.admission_pod_params())
+            .expect("a size under the gateway maximum must pass admission rendering");
+        assert!(cr["spec"].get("volumeClaimTemplates").is_none());
+    }
+
+    #[test]
+    fn per_sandbox_storage_size_above_max_is_rejected() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(
+                serde_json::json!({ "workspace_storage_size": "50Gi" }),
+            )),
+            ..SandboxTemplate::default()
+        };
+        let spec = SandboxSpec {
+            template: Some(template),
+            ..SandboxSpec::default()
+        };
+        // Default max is 10Gi.
+        let err = sandbox_to_k8s_spec(Some(&spec), &SandboxPodParams::default())
+            .expect_err("a size above the gateway maximum must be rejected");
+        assert!(
+            err.contains("exceeds the gateway maximum"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn driver_config_rejects_unknown_workspace_volume() {
+        let template = SandboxTemplate {
+            driver_config: Some(json_struct(
+                serde_json::json!({ "workspace_volume": "tmpfs" }),
+            )),
+            ..SandboxTemplate::default()
+        };
+        let err = KubernetesSandboxDriverConfig::from_template(&template)
+            .expect_err("unknown workspace_volume must be rejected");
+        assert!(err.contains("unknown variant"), "unexpected error: {err}");
     }
 
     // -----------------------------------------------------------------------
@@ -14864,6 +17339,80 @@ mod tests {
     }
 
     #[test]
+    fn gateway_node_selector_is_independent_of_runtime_class() {
+        let selector = BTreeMap::from([("example.com/pool".into(), "sandboxes".into())]);
+        let mut params = SandboxPodParams::default();
+        let unconfigured = sandbox_to_k8s_spec(None, &params).unwrap();
+        assert!(
+            unconfigured["spec"]["podTemplate"]["spec"]
+                .get("nodeSelector")
+                .is_none()
+        );
+
+        params.sandbox_node_selector = &selector;
+        let rendered = sandbox_to_k8s_spec(None, &params).unwrap();
+        let pod = &rendered["spec"]["podTemplate"]["spec"];
+        assert_eq!(
+            pod["nodeSelector"],
+            serde_json::json!({"example.com/pool": "sandboxes"})
+        );
+        assert!(pod.get("runtimeClassName").is_none());
+
+        params.default_runtime_class_name = "default-class";
+        let with_default = sandbox_to_k8s_spec(None, &params).unwrap();
+        let with_default = &with_default["spec"]["podTemplate"]["spec"];
+        assert_eq!(with_default["runtimeClassName"], "default-class");
+        assert_eq!(with_default["nodeSelector"], pod["nodeSelector"]);
+
+        let spec = SandboxSpec {
+            template: Some(SandboxTemplate {
+                driver_config: Some(json_struct(serde_json::json!({
+                    "pod": {
+                        "node_selector": {"example.com/pool": "sandboxes", "zone": "local"},
+                        "runtime_class_name": "caller-class"
+                    }
+                }))),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rendered = sandbox_to_k8s_spec(Some(&spec), &params).unwrap();
+        let pod = &rendered["spec"]["podTemplate"]["spec"];
+        assert_eq!(pod["runtimeClassName"], "caller-class");
+        assert_eq!(
+            pod["nodeSelector"],
+            serde_json::json!({"example.com/pool": "sandboxes", "zone": "local"})
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicting_caller_node_selector_is_rejected_before_create() {
+        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+            allow_driver_config: true,
+            sandbox_node_selector: BTreeMap::from([("pool".into(), "sandboxes".into())]),
+            ..Default::default()
+        });
+        let sandbox = Sandbox {
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    driver_config: Some(json_struct(
+                        serde_json::json!({"pod": {"node_selector": {"pool": "general"}}}),
+                    )),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let status = driver.validate_sandbox_create(&sandbox).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("key \"pool\" conflicts"));
+        assert!(
+            sandbox_to_k8s_spec(sandbox.spec.as_ref(), &driver.admission_pod_params()).is_err()
+        );
+    }
+
+    #[test]
     fn node_selector_from_platform_config() {
         let template = SandboxTemplate {
             platform_config: Some(Struct {
@@ -15068,20 +17617,6 @@ mod tests {
         assert!(validate_kubernetes_dns1123_label("my_sandbox", "sandbox name").is_err());
         assert!(validate_kubernetes_dns1123_label("MySandbox", "sandbox name").is_err());
         assert!(validate_kubernetes_dns1123_label("dotted.name", "sandbox name").is_err());
-    }
-
-    #[test]
-    fn kube_resource_name_length_validation_accepts_short_names() {
-        validate_kube_resource_name_length("default", "my-sandbox").unwrap();
-    }
-
-    #[test]
-    fn kube_resource_name_length_validation_rejects_oversized_names() {
-        let long_ws = "a".repeat(40);
-        let long_name = "b".repeat(25);
-        let err = validate_kube_resource_name_length(&long_ws, &long_name).unwrap_err();
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(err.message().contains("67"));
     }
 
     #[test]
@@ -15468,7 +18003,7 @@ mod tests {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config,
             network_trust_bundle: None,
             operator_allowlist: None,
@@ -15500,6 +18035,34 @@ mod tests {
         }
     }
 
+    const TEAM_A_HASHED_NAMESPACE: &str = "os-ws-v1-6lohameelgbtwpmv";
+    const TEAM_A_LEGACY_NAMESPACE: &str = "openshell-gateway-a-team-a";
+
+    fn managed_namespace_reads(
+        hashed: Option<serde_json::Value>,
+        legacy: Option<serde_json::Value>,
+    ) -> [KubeTestStep; 2] {
+        [
+            (
+                "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv",
+                TEAM_A_HASHED_NAMESPACE,
+                hashed,
+            ),
+            (
+                "/api/v1/namespaces/openshell-gateway-a-team-a",
+                TEAM_A_LEGACY_NAMESPACE,
+                legacy,
+            ),
+        ]
+        .map(|(path, name, namespace)| {
+            let response = namespace.map_or_else(
+                || kube_test_not_found("namespaces", name),
+                |namespace| kube_test_response(http::StatusCode::OK, namespace),
+            );
+            (http::Method::GET, path, response)
+        })
+    }
+
     async fn call_ensure_workspace(
         service: &crate::ComputeDriverService,
     ) -> Result<
@@ -15516,8 +18079,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_namespace_lookup_rejects_duplicate_ownership() {
+        let owned_namespace = |name: &str| {
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {
+                    "name": name,
+                    "labels": {
+                        LABEL_MANAGED_BY: LABEL_MANAGED_BY_VALUE,
+                        LABEL_GATEWAY_ID: "gateway-a",
+                        LABEL_SANDBOX_WORKSPACE: "team-a"
+                    }
+                }
+            })
+        };
+        let (driver, steps, _) = scripted_driver(
+            managed_config(&[]),
+            managed_namespace_reads(
+                Some(owned_namespace(TEAM_A_HASHED_NAMESPACE)),
+                Some(owned_namespace(TEAM_A_LEGACY_NAMESPACE)),
+            )
+            .into(),
+        );
+
+        let error = driver.find_managed_namespace("team-a").await.unwrap_err();
+        assert!(matches!(error, KubernetesDriverError::Precondition(_)));
+        assert!(steps.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_namespace_lookup_ignores_a_legacy_name_owned_by_another_gateway() {
+        let namespace = |name: &str, gateway: &str, workspace: &str| {
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {
+                    "name": name,
+                    "labels": {
+                        LABEL_MANAGED_BY: LABEL_MANAGED_BY_VALUE,
+                        LABEL_GATEWAY_ID: gateway,
+                        LABEL_SANDBOX_WORKSPACE: workspace,
+                    }
+                }
+            })
+        };
+        let (driver, steps, _) = scripted_driver(
+            managed_config(&[]),
+            managed_namespace_reads(
+                Some(namespace(TEAM_A_HASHED_NAMESPACE, "gateway-a", "team-a")),
+                Some(namespace(TEAM_A_LEGACY_NAMESPACE, "gateway", "a-team-a")),
+            )
+            .into(),
+        );
+        let owned = driver
+            .find_managed_namespace("team-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            owned.metadata.name.as_deref(),
+            Some(TEAM_A_HASHED_NAMESPACE)
+        );
+        assert!(steps.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_authentication_requires_owned_namespace_and_distinguishes_lookup_errors() {
+        let namespace = managed_namespace("gateway-a", "team-a");
+        let mut sandbox = DynamicObject {
+            types: None,
+            metadata: ObjectMeta::default(),
+            data: serde_json::Value::Null,
+        };
+        sandbox.metadata.labels = Some(BTreeMap::from([(
+            LABEL_SANDBOX_WORKSPACE.into(),
+            "team-a".into(),
+        )]));
+        let owned = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": namespace,
+                "labels": {
+                    LABEL_MANAGED_BY: LABEL_MANAGED_BY_VALUE,
+                    LABEL_GATEWAY_ID: "gateway-a",
+                    LABEL_SANDBOX_WORKSPACE: "team-a"
+                }
+            }
+        });
+        let unavailable = kube_test_response(
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "apiVersion": "v1", "kind": "Status",
+                "status": "Failure", "code": 503, "reason": "ServiceUnavailable"
+            }),
+        );
+        let (driver, steps, _) = scripted_driver(
+            managed_config(&[]),
+            managed_namespace_reads(Some(owned.clone()), None)
+                .into_iter()
+                .chain(managed_namespace_reads(Some(owned.clone()), None))
+                .chain([
+                    (
+                        http::Method::GET,
+                        "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv",
+                        kube_test_response(http::StatusCode::OK, owned),
+                    ),
+                    (
+                        http::Method::GET,
+                        "/api/v1/namespaces/openshell-gateway-a-team-a",
+                        unavailable,
+                    ),
+                ])
+                .collect(),
+        );
+        driver
+            .validate_managed_auth_namespace(&namespace, &sandbox)
+            .await
+            .unwrap();
+        let error = driver
+            .validate_managed_auth_namespace("os-ws-v1-other", &sandbox)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        let error = driver
+            .validate_managed_auth_namespace(&namespace, &sandbox)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert!(steps.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn managed_openshift_namespace_waits_for_allocator_without_copying_annotations() {
-        let namespace = "openshell-gateway-a-team-a";
+        let namespace = "os-ws-v1-6lohameelgbtwpmv";
         let gateway_namespace = serde_json::json!({
             "apiVersion": "v1",
             "kind": "Namespace",
@@ -15567,16 +18263,17 @@ mod tests {
                     ),
                 ),
             ];
+            steps.splice(1..1, managed_namespace_reads(None, None));
             if !allocated_on_create {
                 steps.push((
                     http::Method::GET,
-                    "/api/v1/namespaces/openshell-gateway-a-team-a",
+                    "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv",
                     kube_test_response(http::StatusCode::OK, allocated_namespace.clone()),
                 ));
             }
             steps.push((
                 http::Method::POST,
-                "/api/v1/namespaces/openshell-gateway-a-team-a/serviceaccounts",
+                "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv/serviceaccounts",
                 kube_test_response(
                     http::StatusCode::CREATED,
                     serde_json::json!({
@@ -15630,33 +18327,13 @@ mod tests {
         });
         let (driver, steps, _) = scripted_driver(
             managed_config(&[]),
-            vec![
-                (
-                    http::Method::GET,
-                    "/api/v1/namespaces/openshell",
-                    kube_test_response(http::StatusCode::OK, gateway_namespace),
-                ),
-                (
-                    http::Method::POST,
-                    "/api/v1/namespaces",
-                    kube_test_response(
-                        http::StatusCode::CONFLICT,
-                        serde_json::json!({
-                            "apiVersion": "v1",
-                            "kind": "Status",
-                            "status": "Failure",
-                            "reason": "AlreadyExists",
-                            "message": format!("namespaces {namespace:?} already exists"),
-                            "code": 409
-                        }),
-                    ),
-                ),
-                (
-                    http::Method::GET,
-                    "/api/v1/namespaces/openshell-gateway-a-team-a",
-                    kube_test_response(http::StatusCode::OK, existing_namespace),
-                ),
-            ],
+            std::iter::once((
+                http::Method::GET,
+                "/api/v1/namespaces/openshell",
+                kube_test_response(http::StatusCode::OK, gateway_namespace),
+            ))
+            .chain(managed_namespace_reads(None, Some(existing_namespace)))
+            .collect(),
         );
 
         let service = crate::ComputeDriverService::new(driver);
@@ -15686,12 +18363,13 @@ mod tests {
                 "/api/v1/namespaces/openshell",
                 kube_test_not_found("namespaces", "openshell"),
             )],
-            vec![
-                (
-                    http::Method::GET,
-                    "/api/v1/namespaces/openshell",
-                    kube_test_response(http::StatusCode::OK, gateway_namespace),
-                ),
+            std::iter::once((
+                http::Method::GET,
+                "/api/v1/namespaces/openshell",
+                kube_test_response(http::StatusCode::OK, gateway_namespace),
+            ))
+            .chain(managed_namespace_reads(None, None))
+            .chain([
                 (
                     http::Method::POST,
                     "/api/v1/namespaces",
@@ -15700,16 +18378,17 @@ mod tests {
                         serde_json::json!({
                             "apiVersion": "v1",
                             "kind": "Namespace",
-                            "metadata": {"name": "openshell-gateway-a-team-a"}
+                            "metadata": {"name": "os-ws-v1-6lohameelgbtwpmv"}
                         }),
                     ),
                 ),
                 (
                     http::Method::GET,
-                    "/api/v1/namespaces/openshell-gateway-a-team-a",
-                    kube_test_not_found("namespaces", "openshell-gateway-a-team-a"),
+                    "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv",
+                    kube_test_not_found("namespaces", "os-ws-v1-6lohameelgbtwpmv"),
                 ),
-            ],
+            ])
+            .collect(),
         ] {
             let (driver, steps, _) = scripted_driver(managed_config(&[]), steps);
             let service = crate::ComputeDriverService::new(driver);
@@ -15725,7 +18404,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn ensure_workspace_reports_scc_allocator_timeout_as_internal() {
-        let namespace = "openshell-gateway-a-team-a";
+        let namespace = "os-ws-v1-6lohameelgbtwpmv";
         let gateway_namespace = serde_json::json!({
             "apiVersion": "v1",
             "kind": "Namespace",
@@ -15755,11 +18434,16 @@ mod tests {
                         (&http::Method::GET, "/api/v1/namespaces/openshell") => {
                             kube_test_response(http::StatusCode::OK, gateway_namespace)
                         }
+                        (&http::Method::GET, "/api/v1/namespaces/openshell-gateway-a-team-a") => {
+                            kube_test_not_found("namespaces", TEAM_A_LEGACY_NAMESPACE)
+                        }
                         (&http::Method::POST, "/api/v1/namespaces") => {
                             kube_test_response(http::StatusCode::CREATED, pending_namespace)
                         }
-                        (&http::Method::GET, "/api/v1/namespaces/openshell-gateway-a-team-a") => {
-                            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        (&http::Method::GET, "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv") => {
+                            if reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                                return Ok(kube_test_not_found("namespaces", namespace));
+                            }
                             if stalled_get {
                                 std::future::pending::<()>().await;
                             }
@@ -15776,7 +18460,7 @@ mod tests {
                 watch_client: client,
                 sandbox_api_version: Arc::new(OnceCell::new()),
                 lifecycle_gates: Arc::default(),
-                app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
                 config: managed_config(&[]),
                 network_trust_bundle: None,
                 operator_allowlist: None,
@@ -15792,10 +18476,11 @@ mod tests {
             assert_eq!(error.code(), tonic::Code::Internal);
             assert!(error.message().contains("timed out"));
             let reads = reads.load(std::sync::atomic::Ordering::Relaxed);
+            // Count the initial existence check as well as allocator reads.
             if stalled_get {
-                assert_eq!(reads, 1);
+                assert_eq!(reads, 2);
             } else {
-                assert!(reads > 1);
+                assert!(reads > 2);
             }
         }
     }
@@ -16424,6 +19109,7 @@ mod tests {
             ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_SESSION,
             ANNOTATION_SANDBOX_RUNTIME_GENERATION,
             ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID,
+            ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION,
             ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID,
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_UID,
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_GENERATION,
@@ -16532,6 +19218,575 @@ mod tests {
             "stop".to_string(),
         );
         assert!(!sandbox_runtime_bootstrap_is_ready_to_complete(&sandbox));
+    }
+
+    fn workload_pod(status: serde_json::Value) -> Pod {
+        serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "sb", "uid": "workload-uid"},
+            "status": status,
+        }))
+        .expect("valid pod")
+    }
+
+    #[test]
+    fn workspace_failure_handles_missing_and_untrusted_output() {
+        for (message, expected) in [
+            (None, "OOMKilled (exit code 137)"),
+            (Some("  "), "OOMKilled (exit code 137)"),
+            (Some("bad\x1b[2J\nfile"), r"bad\u{1b}[2J\nfile"),
+        ] {
+            let pod = workload_pod(serde_json::json!({
+                "initContainerStatuses": [{
+                    "name": "workspace-init", "image": "i", "imageID": "", "ready": false, "restartCount": 0,
+                    "state": {"terminated": {"exitCode": 137, "reason": "OOMKilled", "message": message}}
+                }]
+            }));
+            assert_eq!(workspace_seed_failure(&pod).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn workspace_failure_before_controller_status_is_visible() {
+        let mut sandbox = Sandbox::default();
+        mark_sandbox_not_ready(&mut sandbox, "WorkspaceInitFailed", "cannot read /sandbox");
+        let status = sandbox
+            .status
+            .expect("workspace failure must create status");
+        assert_eq!(status.conditions[0].reason, "WorkspaceInitFailed");
+        assert_eq!(status.conditions[0].message, "cannot read /sandbox");
+    }
+
+    #[test]
+    fn workspace_failure_only_reports_a_current_failed_seed() {
+        fn init(pod: &mut Pod) -> &mut k8s_openapi::api::core::v1::ContainerStatus {
+            &mut pod
+                .status
+                .as_mut()
+                .unwrap()
+                .init_container_statuses
+                .as_mut()
+                .unwrap()[0]
+        }
+        let mut pod = workload_pod(serde_json::json!({
+            "initContainerStatuses": [{
+                "name": "workspace-init", "image": "i", "imageID": "", "ready": false, "restartCount": 1,
+                "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                "lastState": {"terminated": {"exitCode": 1, "message": "cannot read /sandbox as uid 1500 gid 0\n"}}
+            }]
+        }));
+        let expected = Some("cannot read /sandbox as uid 1500 gid 0");
+        assert_eq!(workspace_seed_failure(&pod).as_deref(), expected);
+        init(&mut pod).state = init(&mut pod).last_state.clone();
+        assert_eq!(workspace_seed_failure(&pod).as_deref(), expected);
+        init(&mut pod).name = "other".into();
+        assert_eq!(workspace_seed_failure(&pod), None);
+        init(&mut pod).name = WORKSPACE_INIT_CONTAINER_NAME.into();
+        init(&mut pod)
+            .state
+            .as_mut()
+            .unwrap()
+            .terminated
+            .as_mut()
+            .unwrap()
+            .exit_code = 0;
+        assert_eq!(workspace_seed_failure(&pod), None);
+        init(&mut pod).state = init(&mut pod).last_state.clone();
+        pod.metadata.deletion_timestamp =
+            Some(serde_json::from_str(r#""2026-12-10T12:00:05Z""#).unwrap());
+        assert_eq!(workspace_seed_failure(&pod), None);
+    }
+
+    #[test]
+    fn workload_runtime_termination_reports_an_oom_killed_agent() {
+        let pod = workload_pod(serde_json::json!({
+            "phase": "Failed",
+            "containerStatuses": [{
+                "name": "agent", "image": "i", "imageID": "", "ready": false, "restartCount": 0,
+                "state": {"terminated": {
+                    "exitCode": 137, "reason": "OOMKilled", "finishedAt": "2026-12-10T12:00:05Z"
+                }}
+            }]
+        }));
+        let termination = workload_runtime_termination(&pod).expect("termination");
+        assert_eq!(
+            termination.cause,
+            DriverRuntimeTerminationCause::OutOfMemory as i32
+        );
+        assert_eq!(termination.exit_code, 137);
+        assert_eq!(termination.reason, "OOMKilled");
+        assert_eq!(
+            termination.finished_at.map(|time| time.seconds),
+            Some(1_796_904_005)
+        );
+    }
+
+    #[test]
+    fn workload_runtime_termination_classifies_evictions_and_exits() {
+        let terminated = |exit_code: i32| {
+            serde_json::json!([{
+                "name": "agent", "image": "i", "imageID": "", "ready": false, "restartCount": 0,
+                "state": {"terminated": {"exitCode": exit_code, "reason": "Error"}}
+            }])
+        };
+        let evicted = workload_pod(serde_json::json!({
+            "phase": "Failed", "reason": "Evicted", "containerStatuses": terminated(143)
+        }));
+        let termination = workload_runtime_termination(&evicted).expect("termination");
+        assert_eq!(
+            termination.cause,
+            DriverRuntimeTerminationCause::Evicted as i32
+        );
+
+        let exited = workload_pod(serde_json::json!({
+            "phase": "Failed", "containerStatuses": terminated(1)
+        }));
+        let termination = workload_runtime_termination(&exited).expect("termination");
+        assert_eq!(
+            termination.cause,
+            DriverRuntimeTerminationCause::Exited as i32
+        );
+        assert_eq!(termination.exit_code, 1);
+    }
+
+    #[test]
+    fn workload_runtime_termination_ignores_running_and_deleted_pods() {
+        let running = workload_pod(serde_json::json!({
+            "phase": "Running",
+            "containerStatuses": [{
+                "name": "agent", "image": "i", "imageID": "", "ready": true, "restartCount": 0,
+                "state": {"running": {"startedAt": "2026-12-03T12:00:00Z"}}
+            }]
+        }));
+        assert!(workload_runtime_termination(&running).is_none());
+
+        let mut deleted = workload_pod(serde_json::json!({
+            "phase": "Failed",
+            "containerStatuses": [{
+                "name": "agent", "image": "i", "imageID": "", "ready": false, "restartCount": 0,
+                "state": {"terminated": {"exitCode": 143}}
+            }]
+        }));
+        assert!(workload_runtime_termination(&deleted).is_some());
+        deleted.metadata.deletion_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                "2026-12-03T12:00:00Z".parse().unwrap(),
+            ));
+        assert!(workload_runtime_termination(&deleted).is_none());
+    }
+
+    fn sandbox_with_ready(status: &str, reason: &str, message: &str) -> Sandbox {
+        Sandbox {
+            status: Some(SandboxStatus {
+                conditions: vec![SandboxCondition {
+                    r#type: "Ready".to_string(),
+                    status: status.to_string(),
+                    reason: reason.to_string(),
+                    message: message.to_string(),
+                    transition_time: None,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn ready_condition(sandbox: &Sandbox) -> &SandboxCondition {
+        sandbox
+            .status
+            .as_ref()
+            .expect("sandbox status")
+            .conditions
+            .iter()
+            .find(|condition| condition.r#type == "Ready")
+            .expect("ready condition")
+    }
+
+    fn enrich_test_sandbox(
+        pod_status: Option<serde_json::Value>,
+        deletion_timestamp: bool,
+    ) -> (Sandbox, Option<Pod>) {
+        let sandbox = sandbox_with_ready("False", CONDITION_POD_FAILED, "Pod failed");
+        let pod = pod_status.map(|status| {
+            let mut pod = workload_pod(status);
+            if deletion_timestamp {
+                pod.metadata.deletion_timestamp =
+                    Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                        "2026-12-10T12:00:30Z".parse().unwrap(),
+                    ));
+            }
+            pod
+        });
+        (sandbox, pod)
+    }
+
+    #[test]
+    fn eviction_enrichment_names_the_kubelet_reason_in_the_message() {
+        let (mut sandbox, pod) = enrich_test_sandbox(
+            Some(serde_json::json!({
+                "phase": "Failed",
+                "reason": CONDITION_POD_EVICTION,
+                "message": "The node was low on resource: memory.",
+                "containerStatuses": [{
+                    "name": "agent", "image": "i", "imageID": "", "ready": false,
+                    "restartCount": 0,
+                    "state": {"terminated": {"exitCode": 143, "reason": "Error"}}
+                }]
+            })),
+            false,
+        );
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        let ready = ready_condition(&sandbox);
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason, CONDITION_POD_FAILED);
+        assert_eq!(
+            ready.message,
+            "Evicted: The node was low on resource: memory."
+        );
+    }
+
+    #[test]
+    fn eviction_enrichment_covers_a_pod_already_mid_deletion() {
+        let (mut sandbox, pod) = enrich_test_sandbox(
+            Some(serde_json::json!({
+                "phase": "Failed",
+                "reason": CONDITION_POD_EVICTION,
+                "message": "The node was low on resource: memory."
+            })),
+            true,
+        );
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        assert_eq!(
+            ready_condition(&sandbox).message,
+            "Evicted: The node was low on resource: memory."
+        );
+    }
+
+    #[test]
+    fn eviction_enrichment_covers_the_grace_window_before_the_phase_flips() {
+        // kubelet stamps status.reason before the phase flips, so an
+        // eviction in flight reads phase=Running with reason=Evicted.
+        let (mut sandbox, pod) = enrich_test_sandbox(
+            Some(serde_json::json!({
+                "phase": "Running",
+                "reason": CONDITION_POD_EVICTION,
+                "message": "The node was low on resource: memory."
+            })),
+            false,
+        );
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        assert_eq!(
+            ready_condition(&sandbox).message,
+            "Evicted: The node was low on resource: memory."
+        );
+    }
+
+    #[test]
+    fn eviction_enrichment_admits_any_reason_on_a_failed_pod() {
+        let (mut sandbox, pod) = enrich_test_sandbox(
+            Some(serde_json::json!({
+                "phase": "Failed",
+                "reason": "Preempted",
+                "message": "Pod was preempted."
+            })),
+            false,
+        );
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        assert_eq!(
+            ready_condition(&sandbox).message,
+            "Preempted: Pod was preempted."
+        );
+    }
+
+    #[test]
+    fn eviction_enrichment_names_a_node_shutdown_failure() {
+        let (mut sandbox, pod) = enrich_test_sandbox(
+            Some(serde_json::json!({
+                "phase": "Failed",
+                "reason": "Terminated",
+                "message": "Pod was terminated in response to imminent node shutdown."
+            })),
+            false,
+        );
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        assert_eq!(
+            ready_condition(&sandbox).message,
+            "Terminated: Pod was terminated in response to imminent node shutdown."
+        );
+    }
+
+    #[test]
+    fn eviction_enrichment_ignores_a_pending_pod() {
+        // Unschedulable is a scheduler-transient state, not a terminal
+        // verdict: a Pending pod must not stamp it into a terminal
+        // classification.
+        let (mut sandbox, pod) = enrich_test_sandbox(
+            Some(serde_json::json!({
+                "phase": "Pending",
+                "reason": "Unschedulable",
+                "message": "0/3 nodes are available: pod has unbound immediate PersistentVolumeClaims."
+            })),
+            false,
+        );
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        assert_eq!(ready_condition(&sandbox).message, POD_FAILED_MESSAGE);
+    }
+
+    #[test]
+    fn eviction_enrichment_ignores_a_succeeded_pod() {
+        let (mut sandbox, pod) =
+            enrich_test_sandbox(Some(serde_json::json!({ "phase": "Succeeded" })), false);
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        assert_eq!(ready_condition(&sandbox).reason, CONDITION_POD_FAILED);
+    }
+
+    #[test]
+    fn eviction_enrichment_keeps_the_controller_reason_without_a_pod_reason() {
+        // A Failed pod without a reason keeps PodFailed; genuine container
+        // crashes must not be renamed.
+        let (mut sandbox, pod) = enrich_test_sandbox(
+            Some(serde_json::json!({
+                "phase": "Failed",
+                "containerStatuses": [{
+                    "name": "agent", "image": "i", "imageID": "", "ready": false,
+                    "restartCount": 0,
+                    "state": {"terminated": {"exitCode": 1, "reason": "Error"}}
+                }]
+            })),
+            false,
+        );
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        assert_eq!(ready_condition(&sandbox).reason, CONDITION_POD_FAILED);
+    }
+
+    #[test]
+    fn eviction_enrichment_uses_the_reason_without_a_pod_message() {
+        let (mut sandbox, pod) = enrich_test_sandbox(
+            Some(serde_json::json!({ "phase": "Failed", "reason": CONDITION_POD_EVICTION })),
+            false,
+        );
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        let ready = ready_condition(&sandbox);
+        assert_eq!(ready.reason, CONDITION_POD_FAILED);
+        assert_eq!(ready.message, CONDITION_POD_EVICTION);
+    }
+
+    #[test]
+    fn eviction_enrichment_keeps_a_specific_controller_message() {
+        let message = "Pod failed: Evicted: The node was low on resource: memory.";
+        let mut sandbox = sandbox_with_ready("False", CONDITION_POD_FAILED, message);
+        let controller_ready = ready_condition(&sandbox).clone();
+        let pod = workload_pod(serde_json::json!({
+            "phase": "Failed",
+            "reason": CONDITION_POD_EVICTION,
+            "message": "The node was low on resource: memory."
+        }));
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            Some(&pod),
+        );
+        let ready = ready_condition(&sandbox);
+        assert_eq!(ready.reason, CONDITION_POD_FAILED);
+        assert_eq!(ready.message, message);
+    }
+
+    #[test]
+    fn eviction_enrichment_leaves_other_captured_conditions_untouched() {
+        for (status, reason) in [
+            ("True", CONDITION_POD_FAILED),
+            ("False", "SandboxRuntimeLaunchFailed"),
+        ] {
+            let mut sandbox = sandbox_with_ready(status, reason, "verdict");
+            let controller_ready = ready_condition(&sandbox).clone();
+            let pod = workload_pod(serde_json::json!({
+                "phase": "Failed",
+                "reason": CONDITION_POD_EVICTION,
+                "message": "kubelet says no"
+            }));
+            enrich_pod_failed_condition_with_pod_status(
+                &mut sandbox,
+                Some(&controller_ready),
+                Some(&pod),
+            );
+            let ready = ready_condition(&sandbox);
+            assert_eq!(ready.reason, reason, "{status} {reason}");
+            assert_eq!(ready.message, "verdict", "{status} {reason}");
+        }
+    }
+
+    #[test]
+    fn eviction_enrichment_noops_without_a_pod() {
+        let mut sandbox = sandbox_with_ready("False", CONDITION_POD_FAILED, "Pod failed");
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(&mut sandbox, Some(&controller_ready), None);
+        let ready = ready_condition(&sandbox);
+        assert_eq!(ready.reason, CONDITION_POD_FAILED);
+        assert_eq!(ready.message, "Pod failed");
+    }
+
+    #[test]
+    fn eviction_enrichment_covers_preempted_and_shutdown_in_the_grace_window() {
+        // The kubelet stamps status.reason for eviction, preemption, and
+        // node shutdown while the phase can still read Running; all three
+        // known-terminal reasons admit the pod before the phase flips.
+        for reason in ["Preempted", "Shutdown"] {
+            let (mut sandbox, pod) = enrich_test_sandbox(
+                Some(serde_json::json!({
+                    "phase": "Running",
+                    "reason": reason,
+                    "message": "node reclaiming the pod"
+                })),
+                false,
+            );
+            let controller_ready = ready_condition(&sandbox).clone();
+            enrich_pod_failed_condition_with_pod_status(
+                &mut sandbox,
+                Some(&controller_ready),
+                pod.as_ref(),
+            );
+            let ready = ready_condition(&sandbox);
+            assert_eq!(ready.reason, CONDITION_POD_FAILED, "{reason}");
+            assert_eq!(
+                ready.message,
+                format!("{reason}: node reclaiming the pod"),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn eviction_enrichment_keeps_the_captured_transition_time() {
+        // The captured timestamp is CR-validated; a fresh one would be
+        // rejected by validate_driver_sandbox_timestamps.
+        let captured_time: prost_types::Timestamp =
+            "2026-12-10T12:00:00Z".parse().expect("valid timestamp");
+        let mut sandbox = sandbox_with_ready("False", CONDITION_POD_FAILED, "Pod failed");
+        sandbox.status.as_mut().expect("sandbox status").conditions[0].transition_time =
+            Some(captured_time);
+        let controller_ready = ready_condition(&sandbox).clone();
+        let pod = workload_pod(serde_json::json!({
+            "phase": "Failed",
+            "reason": CONDITION_POD_EVICTION,
+            "message": "The node was low on resource: memory."
+        }));
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            Some(&pod),
+        );
+        assert_eq!(
+            ready_condition(&sandbox).transition_time,
+            Some(captured_time)
+        );
+    }
+
+    #[test]
+    fn eviction_enrichment_skips_when_the_live_status_lost_the_ready_condition() {
+        // Nothing rewrites the condition list between capture and enrich
+        // today, so an absent Ready condition in the live status means
+        // there is nothing to enrich: return without fabricating one.
+        let captured_time: prost_types::Timestamp =
+            "2026-12-10T12:00:00Z".parse().expect("valid timestamp");
+        let mut sandbox = Sandbox {
+            status: Some(SandboxStatus {
+                conditions: Vec::new(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let controller_ready = SandboxCondition {
+            r#type: "Ready".to_string(),
+            status: "False".to_string(),
+            reason: CONDITION_POD_FAILED.to_string(),
+            message: "Pod failed".to_string(),
+            transition_time: Some(captured_time),
+        };
+        let pod = workload_pod(serde_json::json!({
+            "phase": "Failed",
+            "reason": CONDITION_POD_EVICTION,
+            "message": "The node was low on resource: memory."
+        }));
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            Some(&pod),
+        );
+        assert!(
+            sandbox
+                .status
+                .as_ref()
+                .is_some_and(|status| status.conditions.is_empty()),
+            "the enricher must not fabricate a Ready condition"
+        );
+    }
+
+    #[test]
+    fn eviction_enrichment_returns_quietly_without_a_status() {
+        // A sandbox record with no status at all: the enricher must not
+        // fabricate one.
+        let mut sandbox = Sandbox::default();
+        let controller_ready = SandboxCondition {
+            r#type: "Ready".to_string(),
+            status: "False".to_string(),
+            reason: CONDITION_POD_FAILED.to_string(),
+            message: "Pod failed".to_string(),
+            transition_time: None,
+        };
+        let pod = workload_pod(serde_json::json!({
+            "phase": "Failed",
+            "reason": CONDITION_POD_EVICTION
+        }));
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            Some(&pod),
+        );
+        assert!(sandbox.status.is_none());
     }
 
     #[test]
@@ -16761,7 +20016,3 @@ mod tests {
 
     include!("lifecycle_tests.rs");
 }
-
-#[cfg(test)]
-#[path = "app_endpoint_lookup_tests.rs"]
-mod app_endpoint_lookup_tests;

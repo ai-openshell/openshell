@@ -65,10 +65,9 @@ use openshell_core::proto::{
     L7RuleTarget as ProtoL7RuleTarget, ListSandboxPoliciesRequest, ListSandboxPoliciesResponse,
     PolicyChunk, PolicyMergeOperation, PolicySource, PolicyStatus, ProviderEnvironmentSnapshot,
     ProviderEnvironmentValue, ProviderEnvironmentValueClassification, ProviderReadinessReason,
-    PushSandboxLogsRequest, PushSandboxLogsResponse, RejectDraftChunkRequest,
-    RejectDraftChunkResponse, ReportPolicyStatusRequest, ReportPolicyStatusResponse,
-    SandboxConfigSnapshot, SandboxLogLine, SandboxPolicyRevision, SettingScope, SettingValue,
-    SubmitPolicyAnalysisRequest, SubmitPolicyAnalysisResponse, UndoDraftChunkRequest,
+    RejectDraftChunkRequest, RejectDraftChunkResponse, ReportPolicyStatusRequest,
+    ReportPolicyStatusResponse, SandboxConfigSnapshot, SandboxPolicyRevision, SettingScope,
+    SettingValue, SubmitPolicyAnalysisRequest, SubmitPolicyAnalysisResponse, UndoDraftChunkRequest,
     UndoDraftChunkResponse, UpdateConfigRequest, UpdateConfigResponse,
 };
 use openshell_core::proto::{
@@ -113,8 +112,8 @@ use tonic::{Code, Request, Response, Status};
 use tracing::{debug, info, warn};
 
 use super::validation::{
-    level_matches, require_gateway_cedar_support, source_matches, validate_and_canonicalize_policy,
-    validate_caller_annotations, validate_no_reserved_provider_policy_keys, validate_policy_safety,
+    require_gateway_cedar_support, validate_and_canonicalize_policy, validate_caller_annotations,
+    validate_no_reserved_provider_policy_keys, validate_policy_safety,
     validate_static_fields_unchanged,
 };
 use super::{StoredSettingValue, StoredSettings};
@@ -514,6 +513,9 @@ fn summarize_endpoint(endpoint: &NetworkEndpoint) -> String {
     }
     if endpoint.allow_uninspected_credentials {
         parts.push("allow_uninspected_credentials=true".to_string());
+    }
+    if endpoint.allow_plaintext_credentials {
+        parts.push("allow_plaintext_credentials=true".to_string());
     }
     if !endpoint.allowed_ips.is_empty() {
         parts.push(format!("allowed_ips={}", endpoint.allowed_ips.len()));
@@ -1900,6 +1902,7 @@ async fn auto_approve_chunk(
         }
     };
     crate::config_delivery::publish_sandbox(state, sandbox_id);
+    sync_children_after_commit(state, sandbox_id).await;
     let chunk_summary = summarize_draft_chunk_rule(&chunk)?;
 
     let now_ms = current_time_ms();
@@ -2867,13 +2870,50 @@ pub fn unadmitted_sandbox_config(
             .and_then(|status| status.configuration_admission.as_ref())
             .map_or_else(String::new, |admission| admission.instance_id.clone()),
         workspace: sandbox.object_workspace().to_string(),
-        policy_validation_failure_mode: state
-            .config
-            .policy_validation_failure_mode
-            .as_str()
-            .to_string(),
+        policy_validation_failure_mode: policy_failure_mode(state, sandbox).as_str().to_string(),
+        // Not part of the rejected configuration: a supervisor keeps serving
+        // `openshell.local/mcp` while its policy waits for a repair.
+        child_sandboxes_enabled: serves_mcp_door(state, sandbox),
+        captured_labels: captured_labels(state, sandbox),
         ..Default::default()
     }
+}
+
+/// Whether `sandbox`'s supervisor serves `openshell.local/mcp`: the gateway
+/// has child sandboxes on and the sandbox can have children. A child cannot,
+/// so it gets no door.
+fn serves_mcp_door(state: &ServerState, sandbox: &Sandbox) -> bool {
+    state.config.enable_child_sandboxes && sandbox.parent.is_none()
+}
+
+/// The failure mode a sandbox's supervisor applies when it rejects a policy.
+/// Children always fail closed: a child keeping its previous copy could keep
+/// access its parent just lost.
+fn policy_failure_mode(
+    state: &ServerState,
+    sandbox: &Sandbox,
+) -> openshell_core::PolicyValidationFailureMode {
+    if sandbox.parent.is_some() {
+        openshell_core::PolicyValidationFailureMode::FailClosed
+    } else {
+        state.config.policy_validation_failure_mode
+    }
+}
+
+/// The labels of `sandbox` the gateway captures in OCSF records.
+fn captured_labels(state: &ServerState, sandbox: &Sandbox) -> HashMap<String, String> {
+    sandbox
+        .metadata
+        .as_ref()
+        .map(|metadata| {
+            crate::gateway_ocsf::captured_labels(
+                &state.config.audit.capture_sandbox_labels,
+                &metadata.labels,
+            )
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn handle_get_sandbox_config_inner(
@@ -3107,7 +3147,7 @@ async fn build_sandbox_config_snapshot_with_sources(
         &settings,
         policy_source,
         &supervisor_middleware_services,
-        state.config.policy_validation_failure_mode,
+        policy_failure_mode(state, sandbox),
         state.extension_jwt_issuer.is_some(),
     );
     if let Some(policy) = policy.as_ref() {
@@ -3131,6 +3171,17 @@ async fn build_sandbox_config_snapshot_with_sources(
         Some(routes) => routes,
         None => super::service::configured_app_routes(state, sandbox).await?,
     };
+    // A gateway restart can turn child sandboxes on or off under a running
+    // sandbox. Mark the on state in the delivery identity so the change
+    // reaches its supervisor; with the feature off the revision is unchanged.
+    let child_sandboxes_enabled = serves_mcp_door(state, sandbox);
+    if child_sandboxes_enabled {
+        let mut bytes = config_revision.to_le_bytes().to_vec();
+        bytes.extend_from_slice(b"child_sandboxes_enabled");
+        let hash = openshell_crypto::sha256(&bytes)
+            .map_err(|_| Status::internal("child sandbox configuration fingerprint failed"))?;
+        config_revision = u64::from_le_bytes(hash[..8].try_into().expect("hash prefix"));
+    }
     // Include the allowlist in delivery identity so a service edit is not
     // coalesced away as a duplicate policy/settings snapshot.
     if !service_routes.is_empty() {
@@ -3146,6 +3197,7 @@ async fn build_sandbox_config_snapshot_with_sources(
     }
     Ok(SandboxConfigSnapshot {
         service_routes,
+        captured_labels: captured_labels(state, sandbox),
         configuration_instance_id: sandbox
             .status
             .as_ref()
@@ -3164,12 +3216,9 @@ async fn build_sandbox_config_snapshot_with_sources(
         provider_env_revision,
         supervisor_middleware_services,
         workspace,
-        policy_validation_failure_mode: state
-            .config
-            .policy_validation_failure_mode
-            .as_str()
-            .to_string(),
+        policy_validation_failure_mode: policy_failure_mode(state, sandbox).as_str().to_string(),
         extension_authentication_enabled: state.extension_jwt_issuer.is_some(),
+        child_sandboxes_enabled,
         provider_attachment_epoch: sandbox
             .spec
             .as_ref()
@@ -3181,6 +3230,7 @@ async fn build_sandbox_config_snapshot_with_sources(
 fn sandbox_config_response(snapshot: SandboxConfigSnapshot) -> GetSandboxConfigResponse {
     GetSandboxConfigResponse {
         service_routes: snapshot.service_routes,
+        captured_labels: snapshot.captured_labels,
         policy: snapshot.policy,
         version: snapshot.version,
         policy_hash: snapshot.policy_hash,
@@ -3194,6 +3244,7 @@ fn sandbox_config_response(snapshot: SandboxConfigSnapshot) -> GetSandboxConfigR
         workspace: snapshot.workspace,
         policy_validation_failure_mode: snapshot.policy_validation_failure_mode,
         extension_authentication_enabled: snapshot.extension_authentication_enabled,
+        child_sandboxes_enabled: snapshot.child_sandboxes_enabled,
         provider_attachment_epoch: snapshot.provider_attachment_epoch,
         configuration_admitted: snapshot.configuration_admitted,
         configuration_error: snapshot.configuration_error,
@@ -3778,14 +3829,25 @@ fn find_uninspected_credentialed_endpoint(
                 continue;
             }
 
-            let mode = if endpoint.protocol.trim().is_empty() {
+            if endpoint.allow_plaintext_credentials {
+                warn!(
+                    rule_name,
+                    host = %endpoint.host,
+                    ports = ?endpoint_ports(endpoint),
+                    "credentialed endpoint explicitly allows plaintext credentials"
+                );
+            }
+
+            let protocol = endpoint.protocol.trim();
+            let mode = if protocol.is_empty() {
                 "L4-only"
+            } else if protocol.eq_ignore_ascii_case("tcp") {
+                "protocol: tcp"
             } else if openshell_policy::network_tls_mode_to_str(endpoint.tls) == Some("skip") {
                 "tls: skip"
             } else {
                 continue;
             };
-
             if endpoint.allow_uninspected_credentials {
                 warn!(
                     rule_name,
@@ -4274,6 +4336,47 @@ pub(super) async fn handle_update_config(
     result
 }
 
+/// Why a child sandbox's own policy cannot be changed.
+const CHILD_POLICY_WRITE_REFUSED: &str =
+    "child sandboxes use their parent's policy; change the parent's policy instead";
+
+/// Refuse a caller's policy change on a child sandbox. Gateway-internal writes,
+/// such as copying the parent's policy, do not pass through here.
+fn refuse_child_policy_write(sandbox: &Sandbox) -> Result<(), Status> {
+    if sandbox.parent.is_some() {
+        return Err(Status::failed_precondition(CHILD_POLICY_WRITE_REFUSED));
+    }
+    Ok(())
+}
+
+/// Accept and drop a policy write from a child's own supervisor. The
+/// supervisor re-reads the stored policy after writing, so the child keeps
+/// exactly its parent's copy.
+async fn ignore_child_supervisor_policy_write(
+    state: &Arc<ServerState>,
+    sandbox: &Sandbox,
+) -> Result<Response<UpdateConfigResponse>, Status> {
+    debug!(
+        sandbox_id = %sandbox.object_id(),
+        "UpdateConfig: dropped startup policy write from child sandbox"
+    );
+    let latest = state
+        .store
+        .get_latest_policy(sandbox.object_id())
+        .await
+        .map_err(|e| Status::internal(format!("fetch latest policy failed: {e}")))?;
+    let (version, hash) = latest.map_or((0, String::new()), |record| {
+        (record.version, record.policy_hash)
+    });
+    Ok(update_config_response(
+        u32::try_from(version).unwrap_or(0),
+        hash,
+        0,
+        false,
+        HashMap::new(),
+    ))
+}
+
 async fn handle_update_config_inner(
     state: &Arc<ServerState>,
     request: Request<UpdateConfigRequest>,
@@ -4546,6 +4649,15 @@ async fn handle_update_config_inner(
     }
 
     let sandbox = sandbox.expect("non-global config update resolves a sandbox");
+    if has_policy || has_merge_ops {
+        // A child's supervisor writes back its startup paths like any other
+        // sandbox. Accept and drop the write so the child keeps exactly its
+        // parent's policy.
+        if sandbox_caller && sandbox.parent.is_some() {
+            return ignore_child_supervisor_policy_write(state, &sandbox).await;
+        }
+        refuse_child_policy_write(&sandbox)?;
+    }
     let sandbox_id = sandbox.object_id().to_string();
     replay_facts.resource(&sandbox)?;
     let mut response_annotations = sandbox_metadata_annotations(&sandbox);
@@ -4656,7 +4768,7 @@ async fn handle_update_config_inner(
         ));
     }
 
-    let _mutation_guard = state
+    let mutation_guard = state
         .compute
         .mutation_guard(MutationScope::sandbox(&workspace, &sandbox_id))
         .await
@@ -4757,6 +4869,8 @@ async fn handle_update_config_inner(
         emit_config_update_policy_success(sandbox_caller);
 
         publish_sandbox_config_update(state, &sandbox_id);
+        drop(mutation_guard);
+        sync_children_after_commit(state, &sandbox_id).await;
 
         return Ok(update_config_response(
             u32::try_from(version).unwrap_or(0),
@@ -4952,6 +5066,8 @@ async fn handle_update_config_inner(
     );
     spawn_pending_chunk_refresh(state, &workspace, &sandbox);
     emit_full_policy_update_success(sandbox_caller, next_version);
+    drop(mutation_guard);
+    sync_children_after_commit(state, &sandbox_id).await;
 
     Ok(update_config_response(
         u32::try_from(next_version).unwrap_or(0),
@@ -5366,6 +5482,19 @@ pub(super) async fn handle_report_policy_status(
     Ok(Response::new(ReportPolicyStatusResponse {}))
 }
 
+/// Copy a root's newly committed policy into its children, after the root's
+/// lock is released: each child copy takes the root's lock too. A copy this
+/// misses, such as on a cancelled request, is made by the next periodic scan.
+async fn sync_children_after_commit(state: &Arc<ServerState>, sandbox_id: &str) {
+    if let Err(error) = super::sandbox::sync_children(state, sandbox_id).await {
+        warn!(
+            parent_id = sandbox_id,
+            error = %error,
+            "failed to copy policy into child sandboxes"
+        );
+    }
+}
+
 /// Persist the exact sandbox policy revision attempted by a supervisor.
 /// Unary rollout reports and stream acknowledgements share this path.
 pub async fn record_policy_apply_result(
@@ -5489,239 +5618,76 @@ pub(super) async fn handle_get_sandbox_logs(
     request: Request<GetSandboxLogsRequest>,
 ) -> Result<Response<GetSandboxLogsResponse>, Status> {
     let principal = super::extract_principal(&request)?;
-    let req = request.into_inner();
-    let sandbox = super::sandbox::resolve_and_authorize_sandbox_name(
-        state,
-        &principal,
-        &req.sandbox,
-        selected_workspace_name(req.workspace_scope.as_ref())?,
-        MinWorkspaceRole::User,
-    )
-    .await?;
+    let mut req = request.into_inner();
+    let sandbox_caller = matches!(principal, Principal::Sandbox(_));
+    let requested_lines = if req.lines == 0 {
+        2000
+    } else {
+        req.lines.min(2000)
+    };
+    // A sandbox caller (only through `/mcp`) reads one of its own children,
+    // ready or not, and only the child's own supervisor lines: gateway lines about it
+    // can carry audit and internal detail.
+    let sandbox = if let Principal::Sandbox(caller) = &principal {
+        refuse_log_fields_for_sandbox_caller(&req)?;
+        req.sources = vec!["sandbox".to_string()];
+        super::sandbox::resolve_caller_child(state, caller, &req.sandbox).await?
+    } else {
+        super::sandbox::resolve_and_authorize_sandbox_name(
+            state,
+            &principal,
+            &req.sandbox,
+            selected_workspace_name(req.workspace_scope.as_ref())?,
+            MinWorkspaceRole::User,
+        )
+        .await?
+    };
     let sandbox_id = sandbox.object_id();
 
-    let lines = if req.lines == 0 { 2000 } else { req.lines };
-    let tail = state.tracing_log_bus.tail(sandbox_id, lines as usize);
-
-    let buffer_total = tail.len() as u32;
-
-    if let Some(since_time) = req.since_time.as_ref() {
-        openshell_core::time::validate_timestamp(since_time)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    if let Some(time) = &req.since_time {
+        openshell_core::time::validate_timestamp(time)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
     }
-    let since_time = req.since_time;
-
-    let logs: Vec<SandboxLogLine> = tail
-        .into_iter()
-        .filter_map(|evt| {
-            if let Some(openshell_core::proto::sandbox_stream_event::Payload::Log(log)) =
-                evt.event.payload
-            {
-                if let Some(since_time) = since_time.as_ref() {
-                    let event_time = log.event_time.as_ref()?;
-                    if openshell_core::time::compare_timestamps(event_time, since_time).ok()?
-                        == std::cmp::Ordering::Less
-                    {
-                        return None;
-                    }
-                }
-                if !req.sources.is_empty() && !source_matches(&log.source, &req.sources) {
-                    return None;
-                }
-                if !level_matches(&log.level, &req.min_level) {
-                    return None;
-                }
-                Some(log)
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    Ok(Response::new(GetSandboxLogsResponse { logs, buffer_total }))
+    // Preserve the child API's count after source filtering over the same
+    // bounded history window, so interleaved gateway records cannot crowd out
+    // the child's own lines.
+    if sandbox_caller {
+        req.lines = 2000;
+    }
+    let mut response = crate::log_proxy::history(state, sandbox_id, req).await?;
+    if sandbox_caller {
+        let keep_from = response.logs.len().saturating_sub(requested_lines as usize);
+        response.logs = response.logs.split_off(keep_from);
+    }
+    Ok(Response::new(response))
 }
 
-/// How often an open push stream re-reads its sandbox record to detect that
-/// the sandbox was deleted.
-///
-/// Batches flush every 500ms, so this costs roughly one primary-key read per
-/// stream per second, and only when a batch arrives.
-const LOG_STREAM_EXISTENCE_RECHECK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// Mutable state for one `PushSandboxLogs` stream.
-#[derive(Debug, Default)]
-struct LogStreamState {
-    /// Sandbox id the first batch validated as belonging to the caller.
-    validated_sandbox_id: Option<String>,
-    /// When the sandbox record was last confirmed to exist.
-    last_existence_check: Option<std::time::Instant>,
-}
-
-impl LogStreamState {
-    /// True when the cached existence proof is stale enough to re-read.
-    fn should_recheck(&self, now: std::time::Instant) -> bool {
-        self.last_existence_check.is_none_or(|checked_at| {
-            now.duration_since(checked_at) >= LOG_STREAM_EXISTENCE_RECHECK_PERIOD
-        })
+/// A sandbox caller's log request may set only the child, the line count and
+/// a start time.
+fn refuse_log_fields_for_sandbox_caller(request: &GetSandboxLogsRequest) -> Result<(), Status> {
+    let set = [
+        ("workspace_scope", request.workspace_scope.is_some()),
+        ("sources", !request.sources.is_empty()),
+        ("min_level", !request.min_level.is_empty()),
+    ];
+    if let Some((field, _)) = set.iter().find(|(_, is_set)| *is_set) {
+        return Err(Status::invalid_argument(format!(
+            "field '{field}' is not allowed for sandbox callers"
+        )));
     }
-
-    fn mark_checked(&mut self, now: std::time::Instant) {
-        self.last_existence_check = Some(now);
+    let allowed = GetSandboxLogsRequest {
+        sandbox: request.sandbox.clone(),
+        lines: request.lines,
+        since_time: request.since_time,
+        ..Default::default()
+    };
+    if *request == allowed {
+        Ok(())
+    } else {
+        Err(Status::invalid_argument(
+            "the request sets fields that are not allowed for sandbox callers",
+        ))
     }
-}
-
-pub(super) async fn handle_push_sandbox_logs(
-    state: &Arc<ServerState>,
-    request: Request<tonic::Streaming<PushSandboxLogsRequest>>,
-) -> Result<Response<PushSandboxLogsResponse>, Status> {
-    const MAX_BATCH_LINES: usize = 100;
-
-    let principal = request
-        .extensions()
-        .get::<Principal>()
-        .cloned()
-        .ok_or_else(|| Status::unauthenticated("missing principal"))?;
-    let mut stream = request.into_inner();
-    let mut stream_state = LogStreamState::default();
-
-    while let Some(batch) = stream
-        .message()
-        .await
-        .map_err(|e| Status::internal(format!("stream error: {e}")))?
-    {
-        if batch.sandbox_id.is_empty() {
-            continue;
-        }
-
-        // Auth first: a cross-sandbox push must keep the audited
-        // PermissionDenied rather than learn about existence.
-        ensure_log_stream_sandbox_scope(state, &principal, &batch.sandbox_id, &mut stream_state)
-            .await?;
-        ensure_log_stream_sandbox_exists(
-            state,
-            &mut stream_state,
-            &batch.sandbox_id,
-            std::time::Instant::now(),
-        )
-        .await?;
-
-        let received_lines = batch.logs.len();
-        let logs: Vec<_> = batch.logs.into_iter().take(MAX_BATCH_LINES).collect();
-        validate_sandbox_log_timestamps(&logs)?;
-
-        if received_lines > logs.len() {
-            warn!(
-                sandbox_id = %batch.sandbox_id,
-                received_lines,
-                accepted_lines = logs.len(),
-                dropped_lines = received_lines - logs.len(),
-                "Truncated sandbox log batch"
-            );
-        }
-
-        for log in logs {
-            let mut log = log;
-            log.source = "sandbox".to_string();
-            log.sandbox_id.clone_from(&batch.sandbox_id);
-            state.tracing_log_bus.publish_external(log);
-        }
-    }
-
-    Ok(Response::new(PushSandboxLogsResponse {}))
-}
-
-/// End an open push stream once the sandbox behind it is gone.
-///
-/// A tombstone from [`crate::tracing_bus::TracingLogBus::close`] is checked on
-/// every batch and costs no store read. It ends the stream on the replica that
-/// ran delete cleanup. The store is re-read at most once per
-/// [`LOG_STREAM_EXISTENCE_RECHECK_PERIOD`], which ends a stream whose record
-/// disappears while the stream is still open, as a best effort on the other
-/// replicas. Freeing another replica's buffers is a separate concern (#5401);
-/// only the replica that removed the record arms a permanent tombstone.
-///
-/// Only a missing record ends the stream. A transient store failure is not
-/// proof of absence, so it keeps the stream open and the next cadence retries.
-///
-/// A missing sandbox row means the sandbox is gone. Several readers make that
-/// inference with their own error policy -- delete cleanup, this recheck, and
-/// the `WatchSandbox` producer in grpc/sandbox.rs -- so a change to deletion
-/// semantics (soft delete, migration windows, record recreation) must update
-/// every one of them.
-async fn ensure_log_stream_sandbox_exists(
-    state: &Arc<ServerState>,
-    stream_state: &mut LogStreamState,
-    sandbox_id: &str,
-    now: std::time::Instant,
-) -> Result<(), Status> {
-    if state.tracing_log_bus.is_closed(sandbox_id) {
-        return Err(Status::not_found("sandbox not found"));
-    }
-    if !stream_state.should_recheck(now) {
-        return Ok(());
-    }
-
-    match state.store.get(Sandbox::object_type(), sandbox_id).await {
-        Ok(Some(_)) => {
-            stream_state.mark_checked(now);
-            Ok(())
-        }
-        Ok(None) => Err(Status::not_found("sandbox not found")),
-        Err(error) => {
-            warn!(
-                sandbox_id,
-                %error,
-                "Sandbox existence recheck failed; keeping the log stream open"
-            );
-            stream_state.mark_checked(now);
-            Ok(())
-        }
-    }
-}
-
-fn validate_sandbox_log_timestamps(logs: &[SandboxLogLine]) -> Result<(), Status> {
-    for (index, log) in logs.iter().enumerate() {
-        if let Some(event_time) = log.event_time.as_ref() {
-            openshell_core::time::validate_timestamp(event_time).map_err(|error| {
-                Status::invalid_argument(format!("logs[{index}].event_time: {error}"))
-            })?;
-        }
-    }
-    Ok(())
-}
-
-/// Validate one batch's sandbox scope and, on the first batch, its existence.
-///
-/// On the first batch this reads the sandbox record and marks the
-/// existence-recheck clock, so the already-paid read also seeds the cadence
-/// instead of the caller issuing a second one on the next batch.
-async fn ensure_log_stream_sandbox_scope(
-    state: &Arc<ServerState>,
-    principal: &Principal,
-    sandbox_id: &str,
-    stream_state: &mut LogStreamState,
-) -> Result<(), Status> {
-    // Guard every batch, so switching to another sandbox mid-stream is
-    // recorded like any other cross-sandbox attempt.
-    crate::auth::guard::ensure_sandbox_scope(principal, sandbox_id)?;
-    if let Some(validated) = stream_state.validated_sandbox_id.as_deref() {
-        if sandbox_id != validated {
-            return Err(Status::permission_denied(
-                "log stream sandbox_id changed after validation",
-            ));
-        }
-        return Ok(());
-    }
-
-    state
-        .store
-        .get_message::<Sandbox>(sandbox_id)
-        .await
-        .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
-        .ok_or_else(|| Status::not_found("sandbox not found"))?;
-    stream_state.validated_sandbox_id = Some(sandbox_id.to_string());
-    stream_state.mark_checked(std::time::Instant::now());
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -5769,6 +5735,20 @@ pub(super) async fn handle_submit_policy_analysis(
             accepted_chunks: 0,
             rejected_chunks: 0,
             rejection_reasons: Vec::new(),
+            accepted_chunk_ids: Vec::new(),
+        }));
+    }
+    // A child's proposals are rejected before they are stored, so no route
+    // can approve them later.
+    if sandbox.parent.is_some() {
+        return Ok(Response::new(SubmitPolicyAnalysisResponse {
+            accepted_chunks: 0,
+            rejected_chunks: u32::try_from(req.proposed_chunks.len()).unwrap_or(u32::MAX),
+            rejection_reasons: req
+                .proposed_chunks
+                .iter()
+                .map(|chunk| format!("chunk '{}': {CHILD_POLICY_WRITE_REFUSED}", chunk.rule_name))
+                .collect(),
             accepted_chunk_ids: Vec::new(),
         }));
     }
@@ -6272,6 +6252,7 @@ async fn handle_approve_draft_chunk_inner(
 
     require_no_global_policy(state).await?;
 
+    refuse_child_policy_write(&sandbox)?;
     let sandbox_id = sandbox.object_id().to_string();
     replay_facts.resource(&sandbox)?;
 
@@ -6337,6 +6318,7 @@ async fn handle_approve_draft_chunk_inner(
         }
     };
     crate::config_delivery::publish_sandbox(state, &sandbox_id);
+    sync_children_after_commit(state, &sandbox_id).await;
     let chunk_summary = summarize_draft_chunk_rule(&chunk)?;
 
     let now_ms = current_time_ms();
@@ -6451,9 +6433,14 @@ async fn handle_reject_draft_chunk_inner(
 
     if was_approved {
         require_no_global_policy(state).await?;
+        // A child has no approved chunk: its proposals are refused when they
+        // are submitted. Checked here too, as in the other handlers that
+        // write a policy.
+        refuse_child_policy_write(&sandbox)?;
         let (version, hash) =
             remove_chunk_from_policy(state, &sandbox_id, &workspace, &chunk).await?;
         crate::config_delivery::publish_sandbox(state, &sandbox_id);
+        sync_children_after_commit(state, &sandbox_id).await;
         emit_gateway_policy_audit_log(
             &sandbox_id,
             sandbox.object_name(),
@@ -6523,6 +6510,7 @@ async fn handle_approve_all_draft_chunks_inner(
 
     require_no_global_policy(state).await?;
 
+    refuse_child_policy_write(&sandbox)?;
     let sandbox_id = sandbox.object_id().to_string();
     replay_facts.resource(&sandbox)?;
 
@@ -6742,6 +6730,7 @@ async fn handle_approve_all_draft_chunks_inner(
 
     if !accepted.is_empty() {
         crate::config_delivery::publish_sandbox(state, &sandbox_id);
+        sync_children_after_commit(state, &sandbox_id).await;
     }
 
     for (chunk, _, chunk_summary) in &accepted {
@@ -6904,6 +6893,7 @@ async fn handle_undo_draft_chunk_inner(
         return Err(Status::invalid_argument("chunk_id is required"));
     }
 
+    refuse_child_policy_write(&sandbox)?;
     let sandbox_id = sandbox.object_id().to_string();
     replay_facts.resource(&sandbox)?;
 
@@ -6933,6 +6923,7 @@ async fn handle_undo_draft_chunk_inner(
 
     let (version, hash) = remove_chunk_from_policy(state, &sandbox_id, &workspace, &chunk).await?;
     crate::config_delivery::publish_sandbox(state, &sandbox_id);
+    sync_children_after_commit(state, &sandbox_id).await;
 
     // Clear any prior rejection_reason on the way back to "pending" so an
     // agent reading the chunk via policy.local cannot see a stale guidance
@@ -7088,7 +7079,7 @@ pub(super) async fn handle_get_draft_history(
 /// `PolicyRecord::policy_hash` is persisted metadata and cannot prove what the
 /// payload contains. Decode and validate every record before using its identity
 /// so legacy encodings deduplicate semantically and damaged rows fail closed.
-fn canonical_policy_record_identity(
+pub(super) fn canonical_policy_record_identity(
     record: &PolicyRecord,
 ) -> Result<(ProtoSandboxPolicy, String), Status> {
     let decoded = decode_stored_policy(record.policy_payload.as_slice())
@@ -7104,7 +7095,7 @@ fn canonical_policy_record_identity(
 /// policy. A full, already-validated replacement is different: treating an
 /// unreadable current row as non-matching lets the write path append a good
 /// revision instead of making the corrupt or legacy row permanently terminal.
-fn canonical_policy_record_matches_for_deduplication(
+pub(super) fn canonical_policy_record_matches_for_deduplication(
     record: &PolicyRecord,
     expected_hash: &str,
 ) -> bool {
@@ -7346,6 +7337,11 @@ fn generate_security_notes(rule: &NetworkPolicyRule) -> String {
         if endpoint.allow_uninspected_credentials {
             notes.push(format!(
                 "Endpoint '{host}' explicitly allows credentials on traffic OpenShell cannot inspect or rewrite."
+            ));
+        }
+        if endpoint.allow_plaintext_credentials {
+            notes.push(format!(
+                "Endpoint '{host}' explicitly allows provider credentials to be sent over plaintext HTTP."
             ));
         }
 
@@ -8191,6 +8187,13 @@ pub(super) async fn load_global_settings(store: &Store) -> Result<StoredSettings
     load_settings_record(store, GLOBAL_SETTINGS_OBJECT_TYPE, "", GLOBAL_SETTINGS_NAME).await
 }
 
+pub(super) async fn global_policy_is_set(store: &Store) -> Result<bool, Status> {
+    Ok(load_global_settings(store)
+        .await?
+        .settings
+        .contains_key(POLICY_SETTING_KEY))
+}
+
 pub(super) async fn save_global_settings(
     store: &Store,
     settings: &StoredSettings,
@@ -8511,485 +8514,6 @@ mod tests {
                 },
             }));
         request
-    }
-
-    #[tokio::test]
-    async fn push_sandbox_logs_accepts_batched_replay_and_warns_on_truncation() {
-        use openshell_core::proto::open_shell_client::OpenShellClient;
-        use openshell_core::proto::open_shell_server::OpenShellServer;
-        use tokio_stream::wrappers::TcpListenerStream;
-
-        let state = test_server_state().await;
-        let sandbox_id = "sb-log-replay";
-        state
-            .store
-            .put_message(&test_sandbox(
-                sandbox_id,
-                "log-replay",
-                ProtoSandboxPolicy::default(),
-                vec![],
-            ))
-            .await
-            .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let principal = crate::auth::principal::test_support::sandbox(sandbox_id);
-        let service = OpenShellServer::with_interceptor(
-            crate::grpc::OpenShellService::new(state.clone()),
-            move |mut request: Request<()>| {
-                request.extensions_mut().insert(principal.clone());
-                Ok(request)
-            },
-        );
-        let server = tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(service)
-                .serve_with_incoming(TcpListenerStream::new(listener)),
-        );
-        let mut client = OpenShellClient::connect(format!("http://{address}"))
-            .await
-            .unwrap();
-
-        let diagnostics = tempfile::NamedTempFile::new().unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .with_env_filter("off,openshell_server::grpc::policy=warn")
-            .with_writer(std::sync::Mutex::new(diagnostics.reopen().unwrap()))
-            .finish();
-        // This test uses a current-thread runtime, including the gateway tasks.
-        let _capture = tracing::subscriber::set_default(subscriber);
-        let mut seen_warnings = 0;
-
-        for (batch_size, count, accepted_count) in [
-            (200, 200, 100),
-            (1, 0, 0),
-            (1, 1, 1),
-            (50, 50, 50),
-            (100, 100, 100),
-            (101, 101, 100),
-            (199, 199, 100),
-            (201, 201, 100),
-            (50, 200, 200),
-            (50, 201, 201),
-        ] {
-            state.tracing_log_bus.remove(sandbox_id);
-            let logs: Vec<_> = (0..count)
-                .map(|index| SandboxLogLine {
-                    sandbox_id: "untrusted-id".to_string(),
-                    event_time: openshell_core::time::timestamp_from_millis(index).ok(),
-                    level: "INFO".to_string(),
-                    target: "reconnect-test".to_string(),
-                    message: format!("line {index}"),
-                    source: "gateway".to_string(),
-                    fields: HashMap::from([("index".to_string(), index.to_string())]),
-                })
-                .collect();
-            let expected: Vec<_> = logs
-                .iter()
-                .take(accepted_count)
-                .cloned()
-                .map(|mut log| {
-                    log.sandbox_id = sandbox_id.to_string();
-                    log.source = "sandbox".to_string();
-                    log
-                })
-                .collect();
-            let received_lines = logs.len();
-            let requests: Vec<_> = logs
-                .chunks(batch_size)
-                .map(|chunk| PushSandboxLogsRequest {
-                    sandbox_id: sandbox_id.to_string(),
-                    logs: chunk.to_vec(),
-                })
-                .collect();
-            client
-                .push_sandbox_logs(tokio_stream::iter(requests))
-                .await
-                .unwrap();
-
-            let received: Vec<_> = state
-                .tracing_log_bus
-                .tail(sandbox_id, 201)
-                .into_iter()
-                .map(|entry| {
-                    let Some(openshell_core::proto::sandbox_stream_event::Payload::Log(log)) =
-                        entry.event.payload
-                    else {
-                        panic!("expected a log event");
-                    };
-                    log
-                })
-                .collect();
-            assert_eq!(
-                received.len(),
-                expected.len(),
-                "gateway ingestion of {count} log lines in batches of {batch_size}"
-            );
-            assert_eq!(
-                received, expected,
-                "{count} log lines, batches of {batch_size}"
-            );
-
-            let warnings: Vec<serde_json::Value> = std::fs::read_to_string(diagnostics.path())
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
-            let emitted = &warnings[seen_warnings..];
-            assert_eq!(emitted.len(), usize::from(received_lines > accepted_count));
-            if let Some(warning) = emitted.first() {
-                assert_eq!(warning["level"], "WARN");
-                assert_eq!(
-                    warning["fields"],
-                    serde_json::json!({
-                        "message": "Truncated sandbox log batch",
-                        "sandbox_id": sandbox_id,
-                        "received_lines": received_lines,
-                        "accepted_lines": accepted_count,
-                        "dropped_lines": received_lines - accepted_count,
-                    })
-                );
-            }
-            seen_warnings = warnings.len();
-        }
-        server.abort();
-    }
-
-    #[test]
-    fn log_stream_state_rechecks_only_after_the_period() {
-        let mut stream_state = LogStreamState::default();
-        let now = std::time::Instant::now();
-        assert!(
-            stream_state.should_recheck(now),
-            "a stream that never read the record must check"
-        );
-
-        stream_state.mark_checked(now);
-        assert!(!stream_state.should_recheck(now));
-        let just_inside = now
-            + LOG_STREAM_EXISTENCE_RECHECK_PERIOD
-                .checked_sub(std::time::Duration::from_millis(1))
-                .expect("the recheck period must be at least a millisecond");
-        assert!(!stream_state.should_recheck(just_inside));
-        assert!(stream_state.should_recheck(now + LOG_STREAM_EXISTENCE_RECHECK_PERIOD));
-    }
-
-    #[tokio::test]
-    async fn log_stream_tombstone_ends_stream_without_a_store_read() {
-        // The record is present, so only the tombstone can end the stream: a
-        // path that consulted the store first would report it alive.
-        let state = test_server_state().await;
-        let sandbox_id = "sb-recheck-tombstone";
-        state
-            .store
-            .put_message(&test_sandbox(
-                sandbox_id,
-                "recheck-tombstone",
-                ProtoSandboxPolicy::default(),
-                vec![],
-            ))
-            .await
-            .unwrap();
-        let mut stream_state = LogStreamState::default();
-        let now = std::time::Instant::now();
-        stream_state.mark_checked(now);
-        state.tracing_log_bus.close(sandbox_id);
-
-        let error = ensure_log_stream_sandbox_exists(&state, &mut stream_state, sandbox_id, now)
-            .await
-            .expect_err("a tombstoned sandbox must end the stream on the next batch");
-
-        assert_eq!(error.code(), Code::NotFound);
-    }
-
-    #[tokio::test]
-    async fn log_stream_recheck_ends_stream_when_the_record_is_gone() {
-        let state = test_server_state().await;
-        let sandbox_id = "sb-recheck-gone";
-        let mut stream_state = LogStreamState::default();
-        let checked_at = std::time::Instant::now();
-        stream_state.mark_checked(checked_at);
-
-        let error = ensure_log_stream_sandbox_exists(
-            &state,
-            &mut stream_state,
-            sandbox_id,
-            checked_at + LOG_STREAM_EXISTENCE_RECHECK_PERIOD,
-        )
-        .await
-        .expect_err("a missing record must end the stream");
-
-        assert_eq!(error.code(), Code::NotFound);
-        assert!(
-            !state.tracing_log_bus.is_closed(sandbox_id),
-            "one absent sample must not arm a permanent tombstone"
-        );
-    }
-
-    #[tokio::test]
-    async fn log_stream_recheck_keeps_stream_when_the_record_still_exists() {
-        let state = test_server_state().await;
-        let sandbox_id = "sb-recheck-alive";
-        state
-            .store
-            .put_message(&test_sandbox(
-                sandbox_id,
-                "recheck-alive",
-                ProtoSandboxPolicy::default(),
-                vec![],
-            ))
-            .await
-            .unwrap();
-        let mut stream_state = LogStreamState::default();
-        let checked_at = std::time::Instant::now();
-        stream_state.mark_checked(checked_at);
-        let now = checked_at + LOG_STREAM_EXISTENCE_RECHECK_PERIOD;
-
-        ensure_log_stream_sandbox_exists(&state, &mut stream_state, sandbox_id, now)
-            .await
-            .expect("a present record keeps the stream open");
-
-        assert!(!state.tracing_log_bus.is_closed(sandbox_id));
-        assert!(
-            !stream_state.should_recheck(now),
-            "the confirmed read restarts the cadence"
-        );
-    }
-
-    #[tokio::test]
-    async fn log_stream_recheck_survives_a_transient_store_failure() {
-        let state = test_server_state().await;
-        let sandbox_id = "sb-recheck-transient";
-        state
-            .store
-            .put_message(&test_sandbox(
-                sandbox_id,
-                "recheck-transient",
-                ProtoSandboxPolicy::default(),
-                vec![],
-            ))
-            .await
-            .unwrap();
-        let mut stream_state = LogStreamState::default();
-        let checked_at = std::time::Instant::now();
-        stream_state.mark_checked(checked_at);
-        let now = checked_at + LOG_STREAM_EXISTENCE_RECHECK_PERIOD;
-
-        // A failed read is not proof of absence: every later read fails too.
-        state.store.close().await;
-
-        ensure_log_stream_sandbox_exists(&state, &mut stream_state, sandbox_id, now)
-            .await
-            .expect("a store failure must not end the stream");
-        assert!(!state.tracing_log_bus.is_closed(sandbox_id));
-
-        ensure_log_stream_sandbox_exists(
-            &state,
-            &mut stream_state,
-            sandbox_id,
-            now + LOG_STREAM_EXISTENCE_RECHECK_PERIOD,
-        )
-        .await
-        .expect("the stream must survive to the next batch");
-    }
-
-    #[tokio::test]
-    async fn push_sandbox_logs_stream_ends_not_found_after_sandbox_delete() {
-        use openshell_core::proto::open_shell_client::OpenShellClient;
-        use openshell_core::proto::open_shell_server::OpenShellServer;
-        use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
-
-        let state = test_server_state().await;
-        let sandbox_id = "sb-log-deleted";
-        state
-            .store
-            .put_message(&test_sandbox(
-                sandbox_id,
-                "log-deleted",
-                ProtoSandboxPolicy::default(),
-                vec![],
-            ))
-            .await
-            .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let principal = crate::auth::principal::test_support::sandbox(sandbox_id);
-        let service = OpenShellServer::with_interceptor(
-            crate::grpc::OpenShellService::new(state.clone()),
-            move |mut request: Request<()>| {
-                request.extensions_mut().insert(principal.clone());
-                Ok(request)
-            },
-        );
-        let server = tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(service)
-                .serve_with_incoming(TcpListenerStream::new(listener)),
-        );
-        let mut client = OpenShellClient::connect(format!("http://{address}"))
-            .await
-            .unwrap();
-
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        let call =
-            tokio::spawn(async move { client.push_sandbox_logs(ReceiverStream::new(rx)).await });
-
-        let batch = |message: &str, millis: i64| PushSandboxLogsRequest {
-            sandbox_id: sandbox_id.to_string(),
-            logs: vec![SandboxLogLine {
-                sandbox_id: sandbox_id.to_string(),
-                event_time: openshell_core::time::timestamp_from_millis(millis).ok(),
-                level: "INFO".to_string(),
-                target: "delete-test".to_string(),
-                message: message.to_string(),
-                source: "sandbox".to_string(),
-                fields: HashMap::new(),
-            }],
-        };
-
-        tx.send(batch("before delete", 1)).await.unwrap();
-        // Wait for the first batch to be ingested, so the second batch is the
-        // one that meets the tombstone.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while state.tracing_log_bus.tail(sandbox_id, 10).is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the first batch must be ingested");
-
-        // What `cleanup_sandbox_state` does on the replica that serves the
-        // delete.
-        state.tracing_log_bus.close(sandbox_id);
-
-        tx.send(batch("after delete", 2)).await.unwrap();
-
-        let error = call
-            .await
-            .expect("client task must not panic")
-            .expect_err("a deleted sandbox must end its push stream");
-        assert_eq!(error.code(), Code::NotFound);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn push_sandbox_logs_probes_a_sandbox_record_once_per_validated_batch() {
-        use crate::otel_tracing::test_exporter;
-        use openshell_core::proto::open_shell_client::OpenShellClient;
-        use openshell_core::proto::open_shell_server::OpenShellServer;
-        use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
-
-        let state = test_server_state().await;
-        let sandbox_id = "sb-log-seeded-recheck";
-        state
-            .store
-            .put_message(&test_sandbox(
-                sandbox_id,
-                "log-seeded-recheck",
-                ProtoSandboxPolicy::default(),
-                vec![],
-            ))
-            .await
-            .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let principal = crate::auth::principal::test_support::sandbox(sandbox_id);
-        let service = OpenShellServer::with_interceptor(
-            crate::grpc::OpenShellService::new(state.clone()),
-            move |mut request: Request<()>| {
-                request.extensions_mut().insert(principal.clone());
-                Ok(request)
-            },
-        );
-        let server = tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(service)
-                .serve_with_incoming(TcpListenerStream::new(listener)),
-        );
-        let mut client = OpenShellClient::connect(format!("http://{address}"))
-            .await
-            .unwrap();
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        let call =
-            tokio::spawn(async move { client.push_sandbox_logs(ReceiverStream::new(rx)).await });
-
-        // Count the sandbox-record reads the handler makes. The first batch's
-        // scope check already fetched the record, so the recheck clock must be
-        // seeded from it: a second read in the same batch would double what
-        // every open stream pays at startup.
-        let traced = test_exporter::install_traced();
-
-        tx.send(PushSandboxLogsRequest {
-            sandbox_id: sandbox_id.to_string(),
-            logs: vec![SandboxLogLine {
-                sandbox_id: sandbox_id.to_string(),
-                event_time: openshell_core::time::timestamp_from_millis(1).ok(),
-                level: "INFO".to_string(),
-                target: "seeded-recheck".to_string(),
-                message: "first batch".to_string(),
-                source: "sandbox".to_string(),
-                fields: HashMap::new(),
-            }],
-        })
-        .await
-        .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while state.tracing_log_bus.tail(sandbox_id, 10).is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the first batch must be ingested");
-
-        let record_reads: Vec<_> = traced
-            .wait_for_spans(|spans| {
-                spans.iter().any(|span| {
-                    span.name == "store.get"
-                        && test_exporter::attribute(span, "object.id").as_deref()
-                            == Some(sandbox_id)
-                })
-            })
-            .await
-            .into_iter()
-            .filter(|span| {
-                span.name == "store.get"
-                    && test_exporter::attribute(span, "object.id").as_deref() == Some(sandbox_id)
-            })
-            .collect();
-        assert_eq!(
-            record_reads.len(),
-            1,
-            "a validated batch must read the sandbox record once, not twice: the \
-             scope check proves existence, so only the recheck-cadence seed prevents \
-             a duplicate read per open stream"
-        );
-
-        drop(tx);
-        call.await
-            .expect("client task must not panic")
-            .expect("closing the client stream ends the push cleanly");
-        server.abort();
-    }
-
-    #[test]
-    fn sandbox_log_timestamp_validation_rejects_malformed_batches_atomically() {
-        let logs = vec![
-            SandboxLogLine {
-                event_time: openshell_core::time::timestamp_from_millis(0).ok(),
-                ..Default::default()
-            },
-            SandboxLogLine {
-                event_time: Some(prost_types::Timestamp {
-                    seconds: 0,
-                    nanos: -1,
-                }),
-                ..Default::default()
-            },
-        ];
-
-        let error = validate_sandbox_log_timestamps(&logs).unwrap_err();
-        assert_eq!(error.code(), Code::InvalidArgument);
-        assert!(error.message().contains("logs[1].event_time"));
     }
 
     #[test]
@@ -10957,8 +10481,15 @@ mod tests {
                 .is_err()
         );
         assert!(
-            validate_uninspected_credentialed_endpoints(&policy(endpoint("", "", true))).is_ok()
+            validate_uninspected_credentialed_endpoints(&policy(endpoint("tcp", "", false)))
+                .is_err()
         );
+        for protocol in ["", "tcp"] {
+            assert!(
+                validate_uninspected_credentialed_endpoints(&policy(endpoint(protocol, "", true)))
+                    .is_ok()
+            );
+        }
 
         let mut plain = endpoint("", "", false);
         plain.provider_credentialed = false;
@@ -10977,6 +10508,20 @@ mod tests {
             ..Default::default()
         });
         assert!(notes.contains("cannot inspect or rewrite"));
+    }
+
+    #[test]
+    fn security_notes_flag_allow_plaintext_credentials() {
+        let notes = generate_security_notes(&NetworkPolicyRule {
+            endpoints: vec![NetworkEndpoint {
+                host: "api.vendor.example".to_string(),
+                port: 8080,
+                allow_plaintext_credentials: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(notes.contains("over plaintext HTTP"));
     }
 
     #[test]
@@ -11285,105 +10830,6 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(error.code(), Code::InvalidArgument);
-    }
-
-    #[tokio::test]
-    async fn get_sandbox_logs_filters_with_nanosecond_precision() {
-        let state = test_server_state().await;
-        let sandbox = Sandbox {
-            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
-                id: "sandbox-id".to_string(),
-                name: "sandbox".to_string(),
-                workspace: "default".to_string(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        state.store.put_message(&sandbox).await.unwrap();
-
-        for (timestamp, message) in [
-            (
-                prost_types::Timestamp {
-                    seconds: -1,
-                    nanos: 999_999_999,
-                },
-                "pre-epoch",
-            ),
-            (
-                prost_types::Timestamp {
-                    seconds: 0,
-                    nanos: 0,
-                },
-                "epoch",
-            ),
-        ] {
-            state.tracing_log_bus.publish_external(SandboxLogLine {
-                sandbox_id: "sandbox-id".to_string(),
-                event_time: Some(timestamp),
-                message: message.to_string(),
-                ..Default::default()
-            });
-        }
-        for (nanos, message) in [(100, "before"), (900, "at-boundary"), (950, "after")] {
-            state.tracing_log_bus.publish_external(SandboxLogLine {
-                sandbox_id: "sandbox-id".to_string(),
-                event_time: Some(prost_types::Timestamp { seconds: 1, nanos }),
-                message: message.to_string(),
-                ..Default::default()
-            });
-        }
-
-        let response = handle_get_sandbox_logs(
-            &state,
-            with_user(Request::new(GetSandboxLogsRequest {
-                sandbox: "sandbox".to_string(),
-                since_time: Some(prost_types::Timestamp {
-                    seconds: 1,
-                    nanos: 900,
-                }),
-                workspace_scope: Some(openshell_core::proto::workspace_selector(
-                    "default".to_string(),
-                )),
-                ..Default::default()
-            })),
-        )
-        .await
-        .unwrap()
-        .into_inner();
-
-        assert_eq!(
-            response
-                .logs
-                .iter()
-                .map(|log| log.message.as_str())
-                .collect::<Vec<_>>(),
-            vec!["at-boundary", "after"]
-        );
-
-        let response = handle_get_sandbox_logs(
-            &state,
-            with_user(Request::new(GetSandboxLogsRequest {
-                sandbox: "sandbox".to_string(),
-                since_time: Some(prost_types::Timestamp {
-                    seconds: 0,
-                    nanos: 0,
-                }),
-                workspace_scope: Some(openshell_core::proto::workspace_selector(
-                    "default".to_string(),
-                )),
-                ..Default::default()
-            })),
-        )
-        .await
-        .unwrap()
-        .into_inner();
-        let messages = response
-            .logs
-            .iter()
-            .map(|log| log.message.as_str())
-            .collect::<Vec<_>>();
-        assert!(!messages.contains(&"pre-epoch"));
-        assert!(messages.contains(&"epoch"));
     }
 
     #[tokio::test]
@@ -12497,48 +11943,6 @@ mod tests {
         handle_get_sandbox_config(&state, req)
             .await
             .expect("user principal must succeed");
-    }
-
-    #[tokio::test]
-    async fn log_stream_scope_rejects_sandbox_id_change_after_validation() {
-        let state = test_server_state().await;
-        for id in ["sb-a", "sb-b"] {
-            let sandbox = test_sandbox(id, id, ProtoSandboxPolicy::default(), vec![]);
-            state.store.put_message(&sandbox).await.unwrap();
-        }
-        let req = with_sandbox(Request::new(()), "sb-a");
-        let principal = req.extensions().get::<Principal>().unwrap().clone();
-        let mut stream_state = LogStreamState::default();
-        let capture = openshell_ocsf::test_support::OcsfCapture::default();
-        let _guard = capture.install();
-
-        ensure_log_stream_sandbox_scope(&state, &principal, "sb-a", &mut stream_state)
-            .await
-            .expect("first frame should validate");
-        assert!(capture.events().is_empty(), "own sandbox is not a denial");
-        let err = ensure_log_stream_sandbox_scope(&state, &principal, "sb-b", &mut stream_state)
-            .await
-            .expect_err("later frame must not switch sandbox ids");
-
-        assert_eq!(err.code(), Code::PermissionDenied);
-        let events = capture.json_events();
-        assert_eq!(events.len(), 2, "{events:?}");
-        assert_eq!(events[0]["status_detail"], "cross_sandbox");
-        assert_boundary_finding(&events[0], &events[1]);
-    }
-
-    #[tokio::test]
-    async fn log_stream_scope_rejects_missing_sandbox() {
-        let state = test_server_state().await;
-        let req = with_sandbox(Request::new(()), "sb-a");
-        let principal = req.extensions().get::<Principal>().unwrap().clone();
-        let mut stream_state = LogStreamState::default();
-
-        let err = ensure_log_stream_sandbox_scope(&state, &principal, "sb-a", &mut stream_state)
-            .await
-            .expect_err("missing sandbox must not validate");
-
-        assert_eq!(err.code(), Code::NotFound);
     }
 
     #[test]
@@ -14638,6 +14042,71 @@ mod tests {
         assert_eq!(error.code(), Code::FailedPrecondition);
         assert!(error.message().contains("provider composition"));
         assert!(error.message().contains("tls: skip"));
+    }
+
+    /// A sandbox's supervisor learns from its configuration whether the
+    /// gateway has child sandboxes on, and a change gives a new revision so
+    /// it reaches a sandbox that is already running.
+    #[tokio::test]
+    async fn sandbox_config_tells_the_supervisor_whether_child_sandboxes_are_on() {
+        let mut state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_sandbox(
+                "sb-door",
+                "door",
+                test_policy_with_rule("sandbox_only", "sandbox.example.com"),
+                vec![],
+            ))
+            .await
+            .unwrap();
+        let sandbox = state
+            .store
+            .get_message::<Sandbox>("sb-door")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let off = build_sandbox_config_snapshot(&state, &sandbox)
+            .await
+            .unwrap();
+        assert!(!off.child_sandboxes_enabled);
+
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .enable_child_sandboxes = true;
+        let on = build_sandbox_config_snapshot(&state, &sandbox)
+            .await
+            .unwrap();
+        assert!(on.child_sandboxes_enabled);
+        assert_ne!(on.config_revision, off.config_revision);
+        assert!(sandbox_config_response(on).child_sandboxes_enabled);
+
+        // A rejected configuration still carries the gateway's setting.
+        let rejected = unadmitted_sandbox_config(
+            &state,
+            &sandbox,
+            &Status::failed_precondition("stored policy is invalid"),
+        );
+        assert!(!rejected.configuration_admitted);
+        assert!(rejected.child_sandboxes_enabled);
+
+        // A child cannot have children, so its supervisor gets no door, and
+        // its configuration is the one it would get with the setting off.
+        let mut child = sandbox.clone();
+        child.parent = Some(openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: "sb-lead".to_string(),
+        });
+        assert!(
+            !unadmitted_sandbox_config(
+                &state,
+                &child,
+                &Status::failed_precondition("stored policy is invalid"),
+            )
+            .child_sandboxes_enabled
+        );
     }
 
     #[tokio::test]
@@ -21592,8 +21061,8 @@ mod tests {
     /// (`host|port|binary`) is wrong for agent intent: the redraft loop
     /// relies on the second submission landing as its own chunk so the
     /// reviewer can decide on it independently. Regression test for the bug
-    /// where Flow B of `e2e/policy-advisor/wait-smoke.sh` saw a fresh
-    /// `chunk_id` returned from submit but `RejectDraftChunk` could not
+    /// where a second submit returned a fresh `chunk_id` but
+    /// `RejectDraftChunk` could not
     /// find it because the SQL ON CONFLICT had silently kept the prior row.
     #[tokio::test]
     async fn agent_authored_submits_for_same_endpoint_do_not_dedup() {
@@ -25155,6 +24624,53 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(beta_resp.workspace, "beta");
+    }
+
+    #[tokio::test]
+    async fn sandbox_config_carries_the_captured_labels() {
+        use openshell_core::proto::{SandboxPhase, SandboxSpec};
+        let mut state = test_server_state().await;
+        Arc::get_mut(&mut state)
+            .expect("unshared test state")
+            .config
+            .audit
+            .capture_sandbox_labels = vec!["team".into(), "run".into()];
+        let mut sandbox = Sandbox {
+            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                id: "sb-labels".to_string(),
+                name: "labelled".to_string(),
+                labels: HashMap::from([
+                    ("team".to_string(), "agents".to_string()),
+                    ("owner".to_string(), "alice".to_string()),
+                ]),
+                workspace: "default".to_string(),
+                ..Default::default()
+            }),
+            spec: Some(SandboxSpec::default()),
+            ..Default::default()
+        };
+        sandbox.set_phase(SandboxPhase::Provisioning as i32);
+        state.store.put_message(&sandbox).await.unwrap();
+        let captured = HashMap::from([("team".to_string(), "agents".to_string())]);
+
+        let config = handle_get_sandbox_config(
+            &state,
+            with_sandbox(
+                Request::new(GetSandboxConfigRequest {
+                    name: "labelled".to_string(),
+                    ..Default::default()
+                }),
+                "sb-labels",
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let unadmitted =
+            unadmitted_sandbox_config(&state, &sandbox, &Status::internal("not admitted"));
+
+        assert_eq!(config.captured_labels, captured);
+        assert_eq!(unadmitted.captured_labels, captured);
     }
 
     #[test]

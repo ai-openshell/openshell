@@ -6,14 +6,13 @@
 //! Each event class has a builder that takes a `EventContext` reference
 //! and provides chainable methods for setting event fields.
 
-/// Generate the shared `severity`, `status`, and `message` setter methods that
-/// appear identically on every OCSF event builder in this crate.
+/// Generate the setters for [`CommonFields`] on a builder with a `common`
+/// field.
 ///
 /// # Usage
 /// ```ignore
-/// impl_builder_setters!(MyBuilder);            // severity + status + message
-/// impl_builder_setters!(MyBuilder, no_status); // severity + message only
-/// impl_builder_setters!(MyBuilder<State>);     // for a type-state builder
+/// impl_builder_setters!(MyBuilder);
+/// impl_builder_setters!(MyBuilder<State>); // for a type-state builder
 /// ```
 macro_rules! impl_builder_setters {
     ($builder:ident $(<$state:ident>)?) => {
@@ -21,35 +20,31 @@ macro_rules! impl_builder_setters {
             /// Set the event severity.
             #[must_use]
             pub fn severity(mut self, id: $crate::enums::SeverityId) -> Self {
-                self.severity = id;
+                self.common.severity = id;
                 self
             }
             /// Set the overall event status.
             #[must_use]
             pub fn status(mut self, id: $crate::enums::StatusId) -> Self {
-                self.status = Some(id);
+                self.common.status = Some(id);
+                self
+            }
+            /// Set the status detail.
+            #[must_use]
+            pub fn status_detail(mut self, detail: impl Into<String>) -> Self {
+                self.common.status_detail = Some(detail.into());
                 self
             }
             /// Set a human-readable event message.
             #[must_use]
             pub fn message(mut self, msg: impl Into<String>) -> Self {
-                self.message = Some(msg.into());
+                self.common.message = Some(msg.into());
                 self
             }
-        }
-    };
-    ($builder:ident $(<$state:ident>)?, no_status) => {
-        impl<'a $(, $state)?> $builder<'a $(, $state)?> {
-            /// Set the event severity.
+            /// Add an unmapped field.
             #[must_use]
-            pub fn severity(mut self, id: $crate::enums::SeverityId) -> Self {
-                self.severity = id;
-                self
-            }
-            /// Set a human-readable event message.
-            #[must_use]
-            pub fn message(mut self, msg: impl Into<String>) -> Self {
-                self.message = Some(msg.into());
+            pub fn unmapped(mut self, key: &str, value: impl Into<serde_json::Value>) -> Self {
+                self.common.unmapped.insert(key.to_string(), value.into());
                 self
             }
         }
@@ -115,12 +110,37 @@ pub use process::ProcessActivityBuilder;
 pub use ssh::SshActivityBuilder;
 
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::OCSF_VERSION;
 use crate::enums::StatusId;
+use crate::events::EventClass;
 use crate::events::base_event::BaseEventData;
-use crate::objects::{Container, Device, Endpoint, Image, Metadata, Product};
+use crate::objects::{
+    Container, Device, Endpoint, Image, KeyValue, Metadata, Process, Product, User,
+};
+
+/// Fields every builder sets on its base event.
+#[derive(Debug)]
+pub(crate) struct CommonFields {
+    pub(crate) severity: crate::enums::SeverityId,
+    pub(crate) status: Option<StatusId>,
+    pub(crate) status_detail: Option<String>,
+    pub(crate) message: Option<String>,
+    pub(crate) unmapped: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Default for CommonFields {
+    fn default() -> Self {
+        Self {
+            severity: crate::enums::SeverityId::Informational,
+            status: None,
+            status_detail: None,
+            message: None,
+            unmapped: serde_json::Map::new(),
+        }
+    }
+}
 
 /// Which `OpenShell` component produced an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +178,26 @@ pub struct EventContext {
     pub proxy_port: u16,
     /// Which component is emitting.
     pub origin: EventOrigin,
+    /// The account sandbox processes run as. Clones share it.
+    pub workload_user: Arc<OnceLock<User>>,
+    /// Tags of the sandbox container, learned after the context is built.
+    pub container_tags: SandboxTags,
+}
+
+/// Tags of a sandbox container, set once. Clones of a context share them, so
+/// a context bound before the gateway delivers them still records them.
+#[derive(Debug, Clone, Default)]
+pub struct SandboxTags(Arc<OnceLock<Vec<KeyValue>>>);
+
+impl SandboxTags {
+    /// Set the tags. Returns `false` if they were already set.
+    pub fn set(&self, tags: Vec<KeyValue>) -> bool {
+        self.0.set(tags).is_ok()
+    }
+
+    fn get(&self) -> Option<Vec<KeyValue>> {
+        self.0.get().filter(|tags| !tags.is_empty()).cloned()
+    }
 }
 
 /// Event context borrowed from the caller or shared by a hosted sandbox
@@ -218,7 +258,6 @@ impl EventContext {
             product,
             profiles,
             uid: Some(uuid::Uuid::new_v4().to_string()),
-            log_source: None,
             correlation_uid: None,
         }
     }
@@ -241,6 +280,7 @@ impl EventContext {
                     name: (!self.container_image.trim().is_empty())
                         .then(|| self.container_image.clone()),
                 }),
+            tags: self.container_tags.get(),
         })
     }
 
@@ -262,19 +302,48 @@ impl EventContext {
         Endpoint::from_ip(self.proxy_ip, self.proxy_port)
     }
 
-    /// Apply the fields common to every builder's `build()` method onto `base`:
-    /// optional status, optional message, device info, and container info.
-    pub fn apply_common_fields(
-        &self,
-        base: &mut BaseEventData,
-        status: Option<StatusId>,
-        message: Option<String>,
-    ) {
-        if let Some(s) = status {
-            base.set_status(s);
+    /// Returns false if one is already set.
+    pub fn set_workload_user(&self, user: User) -> bool {
+        self.workload_user.set(user).is_ok()
+    }
+
+    /// Skips processes without a pid, which were never identified.
+    pub(crate) fn attribute_process(&self, process: &mut Process) {
+        let Some(user) = self.workload_user.get() else {
+            return;
+        };
+        let mut next = Some(process);
+        while let Some(process) = next {
+            if process.pid > 0 {
+                process.user.get_or_insert_with(|| user.clone());
+            }
+            next = process.parent_process.as_deref_mut();
         }
-        if let Some(m) = message {
-            base.set_message(m);
+    }
+
+    pub(crate) fn attribute_actor(&self, actor: &mut Option<crate::objects::Actor>) {
+        if let Some(process) = actor.as_mut().and_then(|actor| actor.process.as_mut()) {
+            self.attribute_process(process);
+        }
+    }
+
+    /// Build the base event from a builder's class, activity, metadata and
+    /// common fields, adding the device and context identity.
+    pub(crate) fn base_event(
+        &self,
+        class: EventClass,
+        activity_id: u8,
+        activity_name: &str,
+        metadata: Metadata,
+        common: CommonFields,
+    ) -> BaseEventData {
+        let mut base =
+            BaseEventData::new(class, activity_id, activity_name, common.severity, metadata);
+        base.status = common.status;
+        base.status_detail = common.status_detail;
+        base.message = common.message;
+        if !common.unmapped.is_empty() {
+            base.unmapped = Some(serde_json::Value::Object(common.unmapped));
         }
         base.set_device(self.device());
         // Only trusted context identity may route an event to a sandbox.
@@ -293,6 +362,7 @@ impl EventContext {
         {
             base.add_unmapped("container_image", self.container_image.clone());
         }
+        base
     }
 }
 
@@ -308,6 +378,8 @@ pub(crate) fn test_sandbox_context() -> EventContext {
         proxy_ip: "10.42.0.1".parse().unwrap(),
         proxy_port: 3128,
         origin: EventOrigin::Supervisor,
+        workload_user: Arc::default(),
+        container_tags: SandboxTags::default(),
     }
 }
 
@@ -373,16 +445,9 @@ pub(crate) fn sample_events(ctx: &EventContext) -> Vec<(&'static str, crate::Ocs
                 .severity(SeverityId::High)
                 .is_alert(true)
                 .confidence(crate::ConfidenceId::High)
-                .risk_level(crate::RiskLevelId::High)
                 .finding_info(FindingInfo::new("finding-1", "Nonce replay"))
                 .evidence_pairs(&[("nonce", "0xdeadbeef"), ("peer", "10.0.0.5")])
                 .remediation("Rotate the sandbox SSH keys.")
-                .attack(crate::Attack::mitre(
-                    "T1550",
-                    "Use Alternate Authentication Material",
-                    "TA0008",
-                    "Lateral Movement",
-                ))
                 .message("Nonce replay detected")
                 .build(),
         ),
@@ -433,12 +498,126 @@ pub(crate) fn test_gateway_context() -> EventContext {
         origin: EventOrigin::Gateway {
             name: "openshell".to_string(),
         },
+        workload_user: Arc::default(),
+        container_tags: SandboxTags::default(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn process_users(json: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
+        let mut users = Vec::new();
+        for (path, process) in [
+            ("process", &json["process"]),
+            ("actor.process", &json["actor"]["process"]),
+        ] {
+            let mut path = path.to_string();
+            let mut process = process;
+            while !process.is_null() {
+                users.push((path.clone(), process["user"].clone()));
+                path.push_str(".parent_process");
+                process = &process["parent_process"];
+            }
+        }
+        users
+    }
+
+    #[test]
+    fn workload_user_attributes_every_sandbox_process() {
+        let ctx = test_sandbox_context();
+        // Dedicated supervisors copy the context before the user is known.
+        let shared = ctx.clone();
+        assert!(ctx.set_workload_user(User::workload(1000, 1000, [44])));
+        assert!(!ctx.set_workload_user(User::workload(1001, 1001, [])));
+        let expected = serde_json::json!({
+            "uid": "1000",
+            "type_id": 1,
+            "type": "User",
+            "groups": [
+                {"uid": "1000", "type": "Primary"},
+                {"uid": "44", "type": "Supplementary"},
+            ],
+        });
+        let chained = ProcessActivityBuilder::new(&shared)
+            .activity(crate::ActivityId::Open)
+            .severity(crate::SeverityId::Informational)
+            .process(
+                Process::new("/usr/bin/true", 80).with_parent(Process::new("/usr/bin/dash", 78)),
+            )
+            .actor_process(
+                Process::new("/usr/bin/dash", 80).with_parent(Process::new("/usr/bin/bash", 77)),
+            )
+            .build();
+        let mut seen = std::collections::BTreeSet::new();
+        for (class, event) in sample_events(&shared)
+            .into_iter()
+            .chain([("process_activity", chained)])
+        {
+            let json = event.to_json().unwrap();
+            openshell_ocsf_validate::validate_event(&json)
+                .unwrap_or_else(|error| panic!("{class}: {error}"));
+            for (path, user) in process_users(&json) {
+                // API Activity's actor is the supervisor.
+                if class == "api_activity" {
+                    assert!(user.is_null(), "{class} {path}");
+                } else {
+                    assert_eq!(user, expected, "{class} {path}");
+                    seen.insert(class);
+                }
+            }
+        }
+        assert_eq!(
+            seen,
+            ["http_activity", "network_activity", "process_activity"].into()
+        );
+    }
+
+    #[test]
+    fn unidentified_processes_carry_no_user() {
+        let ctx = test_sandbox_context();
+        ctx.set_workload_user(User::workload(1000, 1000, []));
+        let unnamed = ProcessActivityBuilder::new(&ctx)
+            .activity(crate::ActivityId::Open)
+            .severity(crate::SeverityId::Informational)
+            .actor_process(Process::new("/usr/bin/dash", 78))
+            .build();
+        let unresolved = NetworkActivityBuilder::new(&ctx)
+            .activity(crate::ActivityId::Open)
+            .severity(crate::SeverityId::Medium)
+            .dst_endpoint(Endpoint::from_domain("example.com", 443))
+            .actor_process(Process::from_bypass("-", "-", "-"))
+            .build();
+        let unresolved_parent = NetworkActivityBuilder::new(&ctx)
+            .activity(crate::ActivityId::Open)
+            .severity(crate::SeverityId::Medium)
+            .dst_endpoint(Endpoint::from_domain("example.com", 443))
+            .actor_process(Process::from_bypass("/usr/bin/curl", "42", "-"))
+            .build();
+        for event in [unnamed, unresolved, unresolved_parent] {
+            let json = event.to_json().unwrap();
+            for (path, user) in process_users(&json) {
+                let pid = path
+                    .split('.')
+                    .try_fold(&json, |value, key| value.get(key))
+                    .and_then(|process| process["pid"].as_i64());
+                assert_eq!(user.is_null(), pid == Some(0), "{path}: {user}");
+            }
+        }
+    }
+
+    #[test]
+    fn processes_carry_no_user_without_a_workload_user() {
+        for ctx in [test_sandbox_context(), test_gateway_context()] {
+            for (class, event) in sample_events(&ctx) {
+                let json = event.to_json().unwrap();
+                for (path, user) in process_users(&json) {
+                    assert!(user.is_null(), "{class} {path}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn image_identity_preserves_references_and_omits_missing_names() {
@@ -560,12 +739,31 @@ mod tests {
     #[test]
     fn every_builder_emits_schema_conformant_events() {
         let ctx = test_sandbox_context();
+        assert!(
+            ctx.container_tags
+                .set(KeyValue::tags([("team", "agents"), ("tier", "")]))
+        );
         let events = sample_events(&ctx);
         for (class, event) in &events {
             let json = event.to_json().unwrap();
             openshell_ocsf_validate::validate_event(&json)
                 .unwrap_or_else(|e| panic!("{class}: {e}"));
         }
+    }
+
+    #[test]
+    fn sandbox_tags_reach_every_clone_of_the_context() {
+        let ctx = test_sandbox_context();
+        let bound = ctx.clone();
+        assert_eq!(bound.container().unwrap().tags, None);
+
+        assert!(ctx.container_tags.set(KeyValue::tags([("team", "agents")])));
+
+        assert_eq!(
+            serde_json::to_value(bound.container().unwrap()).unwrap()["tags"],
+            serde_json::json!([{"name": "team", "value": "agents"}])
+        );
+        assert!(!ctx.container_tags.set(Vec::new()));
     }
 
     #[test]

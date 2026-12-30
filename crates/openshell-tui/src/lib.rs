@@ -722,96 +722,87 @@ fn gateway_mtls_dir(name: &str) -> Option<PathBuf> {
 
 /// Spawn a background task that streams logs for the currently selected sandbox.
 ///
-/// Uses `WatchSandbox` with `follow_logs: true` for live streaming. Initial
-/// history is fetched via `GetSandboxLogs`, then live events are appended.
+/// One `WatchSandbox` request supplies history and live logs with one handoff.
 fn spawn_log_stream(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
-    // Cancel any previous stream.
     app.cancel_log_stream();
-
-    let sandbox_name = match app.selected_sandbox_name() {
-        Some(name) => name.to_string(),
-        None => return,
+    let Some(sandbox_name) = app.selected_sandbox_name().map(str::to_owned) else {
+        return;
     };
     let workspace = app.selected_sandbox_workspace();
-
     let mut client = app.client.clone();
     let handle = tokio::spawn(async move {
-        // Phase 1: Fetch initial history via unary RPC.
-        let req = openshell_core::proto::GetSandboxLogsRequest {
-            sandbox: sandbox_name.clone(),
-            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace.clone())),
-            lines: 500,
-            since_time: None,
-            sources: vec![],
-            min_level: String::new(),
-        };
-
-        match tokio::time::timeout(Duration::from_secs(5), client.get_sandbox_logs(req)).await {
-            Ok(Ok(resp)) => {
-                let logs = resp.into_inner().logs;
-                let lines: Vec<LogLine> = logs.into_iter().map(proto_to_log_line).collect();
-                if !lines.is_empty() {
-                    let _ = tx.send(Event::LogLines(lines));
-                }
-            }
-            Ok(Err(e)) => {
-                let _ = tx.send(Event::LogLines(vec![LogLine {
-                    timestamp_ms: 0,
-                    level: "ERROR".into(),
-                    source: String::new(),
-                    target: String::new(),
-                    message: format!("Failed to fetch logs: {}", e.message()),
-                    fields: HashMap::default(),
-                }]));
-                return;
-            }
-            Err(_) => {
-                let _ = tx.send(Event::LogLines(vec![LogLine {
-                    timestamp_ms: 0,
-                    level: "ERROR".into(),
-                    source: String::new(),
-                    target: String::new(),
-                    message: "Timed out fetching logs.".into(),
-                    fields: HashMap::default(),
-                }]));
-                return;
-            }
-        }
-
-        // Phase 2: Stream live logs via WatchSandbox.
-        let req = openshell_core::proto::WatchSandboxRequest {
+        let request = openshell_core::proto::WatchSandboxRequest {
             sandbox: sandbox_name,
-            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace.clone())),
-            follow_status: false,
+            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
             follow_logs: true,
-            follow_events: false,
-            log_tail_lines: 0, // Don't re-fetch tail, we already have history.
+            log_tail_lines: 500,
             ..Default::default()
         };
-
-        // Silently stop — user can re-enter logs.
-        let Ok(Ok(resp)) =
-            tokio::time::timeout(Duration::from_secs(5), client.watch_sandbox(req)).await
-        else {
-            return;
-        };
-
-        let mut stream = resp.into_inner();
-        while let Ok(Some(event)) = stream.message().await {
-            if let Some(openshell_core::proto::sandbox_stream_event::Payload::Log(log)) =
-                event.payload
+        let mut stream =
+            match tokio::time::timeout(Duration::from_secs(5), client.watch_sandbox(request)).await
             {
-                let line = proto_to_log_line(log);
-                let _ = tx.send(Event::LogLines(vec![line]));
+                Ok(Ok(response)) => response.into_inner(),
+                Ok(Err(error)) => {
+                    let _ = tx.send(Event::LogLines(vec![log_stream_notice(
+                        "ERROR",
+                        format!("Logs unavailable: {}", error.message()),
+                    )]));
+                    return;
+                }
+                Err(_) => {
+                    let _ = tx.send(Event::LogLines(vec![log_stream_notice(
+                        "ERROR",
+                        "Timed out opening logs.".into(),
+                    )]));
+                    return;
+                }
+            };
+        loop {
+            let line = match stream.message().await {
+                Ok(Some(event)) => match event.payload {
+                    Some(openshell_core::proto::sandbox_stream_event::Payload::Log(log)) => {
+                        proto_to_log_line(log)
+                    }
+                    Some(openshell_core::proto::sandbox_stream_event::Payload::Warning(
+                        warning,
+                    )) => log_stream_notice("WARN", warning.message),
+                    _ => continue,
+                },
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = tx.send(Event::LogLines(vec![log_stream_notice(
+                        "ERROR",
+                        format!("Log stream ended: {}", error.message()),
+                    )]));
+                    return;
+                }
+            };
+            if tx.send(Event::LogLines(vec![line])).is_err() {
+                return;
             }
         }
     });
-
     app.log_stream_handle = Some(handle);
 }
 
+fn log_stream_notice(level: &str, message: String) -> LogLine {
+    LogLine {
+        timestamp_ms: 0,
+        level: level.into(),
+        source: "gateway".into(),
+        target: "log_stream".into(),
+        message,
+        fields: HashMap::default(),
+    }
+}
+
 /// Convert a proto `SandboxLogLine` to our display `LogLine`.
-fn proto_to_log_line(log: openshell_core::proto::SandboxLogLine) -> LogLine {
+fn proto_to_log_line(mut log: openshell_core::proto::SandboxLogLine) -> LogLine {
+    if log.provenance == openshell_core::proto::SandboxLogProvenance::RecoveredUnverified as i32 {
+        log.message = format!("[RECOVERED/UNVERIFIED] {}", log.message);
+        log.fields
+            .insert("log_provenance".into(), "recovered_unverified".into());
+    }
     let source = if log.source.is_empty() {
         "gateway".to_string()
     } else {
@@ -828,6 +819,20 @@ fn proto_to_log_line(log: openshell_core::proto::SandboxLogLine) -> LogLine {
         target: log.target,
         message: log.message,
         fields: log.fields,
+    }
+}
+
+#[cfg(test)]
+mod log_provenance_tests {
+    #[test]
+    fn recovered_logs_are_identifiable_in_the_log_panel_and_fields() {
+        let log = super::proto_to_log_line(openshell_core::proto::SandboxLogLine {
+            message: "historical record".into(),
+            provenance: openshell_core::proto::SandboxLogProvenance::RecoveredUnverified as i32,
+            ..Default::default()
+        });
+        assert_eq!(log.message, "[RECOVERED/UNVERIFIED] historical record");
+        assert_eq!(log.fields["log_provenance"], "recovered_unverified");
     }
 }
 
@@ -1401,6 +1406,7 @@ fn spawn_create_sandbox(
         };
 
         let req = openshell_core::proto::CreateSandboxRequest {
+            parent: String::new(),
             request_id: String::new(),
             name,
             spec: Some(openshell_core::proto::SandboxSpec {
@@ -2049,17 +2055,18 @@ fn apply_list_refresh(app: &mut App, result: ListRefreshResult) {
         return;
     }
     app.cancel_draft_counts_refresh();
+    let follow_selection = !std::mem::take(&mut app.reset_list_selection);
 
     match result.workspaces {
         Ok(workspaces) => app.workspace_names = workspaces,
         Err(message) => app.status_text = message,
     }
     match result.providers {
-        Ok(providers) => apply_provider_refresh(app, providers),
+        Ok(providers) => apply_provider_refresh(app, providers, follow_selection),
         Err(message) => app.status_text = message,
     }
     match result.sandboxes {
-        Ok(sandboxes) => apply_sandbox_refresh(app, sandboxes),
+        Ok(sandboxes) => apply_sandbox_refresh(app, sandboxes, follow_selection),
         Err(message) => app.status_text = message,
     }
 }
@@ -2227,12 +2234,17 @@ async fn fetch_providers(
     })
 }
 
-fn apply_provider_refresh(app: &mut App, refresh: ProviderListRefresh) {
+fn apply_provider_refresh(app: &mut App, refresh: ProviderListRefresh, follow_selection: bool) {
     let ProviderListRefresh {
         providers,
         profiles,
         workspace_profiles,
     } = refresh;
+    let previous_id = app
+        .provider_entries
+        .get(app.provider_selected)
+        .filter(|_| follow_selection)
+        .map(|entry| entry.provider.object_id().to_string());
     app.provider_profiles = workspace_profiles;
     app.sync_create_provider_types();
 
@@ -2264,9 +2276,7 @@ fn apply_provider_refresh(app: &mut App, refresh: ProviderListRefresh) {
         .iter()
         .map(|p| p.object_workspace().to_string())
         .collect();
-    if app.provider_selected >= app.provider_count && app.provider_count > 0 {
-        app.provider_selected = app.provider_count - 1;
-    }
+    app.reselect_provider(previous_id.as_deref());
 }
 
 async fn collect_provider_profile_pages<F, Fut>(
@@ -2587,6 +2597,7 @@ async fn fetch_sandboxes(
             page_size: 100,
             page_token,
             label_selector: String::new(),
+            parent: String::new(),
             workspace_scope: Some(list_workspace_scope(&current_workspace, all_workspaces)),
         };
         let result = tokio::time::timeout(Duration::from_secs(5), client.list_sandboxes(req)).await;
@@ -2670,7 +2681,16 @@ fn sandbox_notes_for_view(
     notes
 }
 
-fn apply_sandbox_refresh(app: &mut App, sandboxes: Vec<openshell_core::proto::Sandbox>) {
+fn apply_sandbox_refresh(
+    app: &mut App,
+    sandboxes: Vec<openshell_core::proto::Sandbox>,
+    follow_selection: bool,
+) {
+    let previous_id = app
+        .sandbox_ids
+        .get(app.sandbox_selected)
+        .filter(|_| follow_selection)
+        .cloned();
     app.sandbox_count = sandboxes.len();
     app.sandbox_ids = sandboxes
         .iter()
@@ -2804,9 +2824,7 @@ fn apply_sandbox_refresh(app: &mut App, sandboxes: Vec<openshell_core::proto::Sa
         .map(|s| s.object_workspace().to_string())
         .collect();
 
-    if app.sandbox_selected >= app.sandbox_count && app.sandbox_count > 0 {
-        app.sandbox_selected = app.sandbox_count - 1;
-    }
+    app.reselect_sandbox(previous_id.as_deref());
 }
 
 /// Re-fetch only the sandbox policy when a version change is detected.
@@ -3534,5 +3552,73 @@ network_policies:
             text.iter()
                 .any(|line| line == "      Allow: GET    /repos/**")
         );
+    }
+}
+
+#[cfg(test)]
+mod list_refresh_tests {
+    use super::*;
+
+    fn test_app() -> App {
+        let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let client = OpenShellClient::with_interceptor(channel, EdgeAuthInterceptor::noop());
+        App::new(
+            client,
+            "test".to_string(),
+            "http://127.0.0.1:1".to_string(),
+            "default".to_string(),
+            theme::Theme::dark(),
+        )
+    }
+
+    fn sandbox(id: &str) -> openshell_core::proto::Sandbox {
+        openshell_core::proto::Sandbox {
+            metadata: Some(openshell_core::proto::ObjectMeta {
+                id: id.to_string(),
+                name: format!("{id}-name"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn refresh(app: &App, ids: &[&str]) -> ListRefreshResult {
+        ListRefreshResult {
+            generation: app.list_refresh_generation,
+            gateway_name: app.gateway_name.clone(),
+            workspace: app.current_workspace.clone(),
+            all_workspaces: app.all_workspaces,
+            workspaces: Ok(app.workspace_names.clone()),
+            providers: Err(String::new()),
+            sandboxes: Ok(ids.iter().map(|id| sandbox(id)).collect()),
+        }
+    }
+
+    #[tokio::test]
+    async fn list_refresh_follows_the_selected_sandbox() {
+        let mut app = test_app();
+        let result = refresh(&app, &["a", "b", "c"]);
+        apply_list_refresh(&mut app, result);
+        app.sandbox_selected = 1;
+
+        let result = refresh(&app, &["new", "a", "b", "c"]);
+        apply_list_refresh(&mut app, result);
+
+        assert_eq!(app.sandbox_selected, 2);
+    }
+
+    #[tokio::test]
+    async fn list_refresh_after_workspace_change_keeps_the_cursor_at_the_top() {
+        let mut app = test_app();
+        app.workspace_names = vec!["default".to_string()];
+        let result = refresh(&app, &["a", "b"]);
+        apply_list_refresh(&mut app, result);
+
+        app.cycle_workspace();
+        assert!(app.all_workspaces);
+        let result = refresh(&app, &["other", "a", "b"]);
+        apply_list_refresh(&mut app, result);
+
+        assert_eq!(app.sandbox_selected, 0);
     }
 }

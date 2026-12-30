@@ -58,10 +58,10 @@ pub use context::{
     Context, DELETE_TIMEOUT, EXEC_TIMEOUT, ExecOutput, MAX_SANDBOX_NAME_LEN, READY_TIMEOUT,
     STOP_TIMEOUT, Sandbox, SandboxBuilder,
 };
-pub use env::required_env;
+pub use env::{DISPOSABLE_GATEWAY_ENV, require_disposable_gateway, required_env};
 pub use error::{Error, Result, ResultExt};
 pub use gateway::Gateway;
-pub use image::{PYTHON_BINARIES, base_image, python_image};
+pub use image::{PYTHON_BINARIES, base_image, image_from_env, python_image};
 pub use logs::{LOGS_TIMEOUT, Logs};
 pub use openshell_sdk as sdk;
 pub use poll::{Poll, poll_until, with_deadline};

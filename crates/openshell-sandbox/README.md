@@ -26,6 +26,37 @@ the last workload reference to a listener removes it without waiting for registr
 collection. Broker source descriptors always use close-on-exec independently of
 the workload's requested descriptor flags.
 
+Protected bootstrap can carry an administrator-owned `protected_ports` list.
+The broker rejects workload connects to these ports before local TCP handling
+or supervisor relaying, across all destination addresses. This also reserves
+those port numbers on otherwise permitted remote services. The control port
+remains protected independently. The list defaults to empty, excludes port 53
+used by the workload DNS relay, and cannot be changed by workload policy or
+provider environment updates. Empty lists are omitted from the serialized
+bootstrap; older runtimes reject a nonempty field instead of silently allowing
+those connections.
+
+External TCP connects run their connect-time identity resolution on a
+per-connect `openshell-network-open` worker, not on the broker thread. The broker
+performs the registry and protected-port checks plus a slot-saturation
+pre-check, acquires one of the bounded resolution permits, and spawns the
+worker; the worker resolves the connecting binary
+(procfs ancestry plus a cold SHA-256 per executable), acquires one of the
+bounded open slots, and queues the open for the supervisor. Three bounds
+apply: the resolution permit, acquired before the spawn, caps concurrent
+open workers; at most eight workers resolve at once, each holding at most
+two descriptors because the resolver captures the whole ancestry first and
+then opens one executable at a time to hash it, which bounds the
+descriptors and CPU spent on identity work; and the open slots, acquired
+after the resolve, cap opens queued awaiting supervisor decisions, so a
+held slot is bounded by the decision timeout. The resolver hashes each
+uncached executable once across overlapping resolves, so a burst of
+connects from one uncached binary pays one cold hash, while connects from
+other binaries resolve in parallel instead of waiting behind it.
+Mediated opens therefore never
+queue behind connect-time identity work. Permit, slot, or queue pressure is
+answered with `EAGAIN`, and the resolve stays inside the
+`notification_to_queue` telemetry window.
 A boundary configured with `RuntimeInitiatedTlsTcp` binds no listener. It dials
 only the driver-provided supervisor addresses, which must be concrete,
 non-loopback, and share one port, and serves TLS and gRPC over that outbound

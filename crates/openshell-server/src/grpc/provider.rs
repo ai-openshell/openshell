@@ -243,7 +243,8 @@ async fn create_provider_record_validating(
     }
 
     // Validate field sizes before any I/O.
-    validate_provider_fields(&provider)?;
+    let broker_keys = broker_only_provider_credential_keys_for_provider(catalog, &provider);
+    validate_provider_fields(&provider, &broker_keys)?;
 
     // Generate UUID for database row and update metadata.id to match
     let provider_id = uuid::Uuid::new_v4().to_string();
@@ -260,7 +261,7 @@ async fn create_provider_record_validating(
         &HashMap::new(),
     )
     .await?;
-    validate_provider_fields(&provider)?;
+    validate_provider_fields(&provider, &broker_keys)?;
 
     // Create with MustCreate condition to prevent duplicate creation race
     let labels_map = provider.object_labels();
@@ -586,7 +587,8 @@ async fn update_provider_record_validating(
         .extend(credential_update.pre_stored_handles.clone());
 
     let cas_result = async {
-        validate_provider_mutable_fields(&candidate)?;
+        let broker_keys = broker_only_provider_credential_keys_for_provider(catalog, &candidate);
+        validate_provider_mutable_fields(&candidate, &broker_keys)?;
         if let Some(profile) = get_provider_type_profile_for_scope(
             catalog,
             &candidate.r#type,
@@ -4858,14 +4860,14 @@ async fn exchange_provider_subject_token_inner(
         .map_err(|_| token_grant_store_status())?
         .ok_or_else(|| token_grant_configuration_status(tonic::Code::NotFound))?;
     let workspace = sandbox.object_workspace().to_string();
-    let spec = sandbox
+    sandbox
         .spec
         .as_ref()
         .ok_or_else(|| token_grant_configuration_status(tonic::Code::Internal))?;
-    if !spec
-        .providers
-        .iter()
-        .any(|provider| provider == &req.provider)
+    // For a child, the provider must still be attached to its parent too.
+    if !super::sandbox::provider_attached_for_delivery(state, &sandbox, &req.provider)
+        .await
+        .map_err(|_| token_grant_store_status())?
     {
         return Err(token_grant_configuration_status(
             tonic::Code::PermissionDenied,
@@ -5543,9 +5545,12 @@ pub(super) async fn handle_configure_provider_refresh(
     )
     .await?;
     let credential_key = resolved_key.as_str();
-    if !is_valid_env_key(credential_key) {
+    if !is_valid_env_key(credential_key)
+        && !broker_only_provider_credential_keys_for_provider(&catalog, &provider)
+            .contains(credential_key)
+    {
         return Err(Status::invalid_argument(
-            "credential_key must resolve to a valid environment variable name",
+            "credential_key must resolve to a valid environment variable name or a declared broker-only subject",
         ));
     }
     validate_provider_credential_key_available_for_attached_sandboxes_with_catalog(
@@ -5582,6 +5587,39 @@ pub(super) async fn handle_configure_provider_refresh(
         &additional_output_keys,
     )?;
     validate_refresh_material(&supplied_material, refresh_defaults.as_ref())?;
+    if strategy == ProviderCredentialRefreshStrategy::Oauth2JwtBearer {
+        if refresh_defaults
+            .as_ref()
+            .is_none_or(|r| r.strategy != strategy)
+        {
+            return Err(Status::failed_precondition(
+                "oauth2_jwt_bearer requires a matching provider profile refresh declaration",
+            ));
+        }
+        for name in ["issuer", "subject", "private_key"] {
+            if supplied_material
+                .get(name)
+                .is_none_or(|value| value.trim().is_empty())
+            {
+                return Err(Status::invalid_argument(format!(
+                    "{name} material is required"
+                )));
+            }
+        }
+        for name in [
+            "audience",
+            "scope_placement",
+            "scope",
+            "scopes",
+            "tenant_id",
+        ] {
+            if supplied_material.contains_key(name) {
+                return Err(Status::invalid_argument(format!(
+                    "oauth2_jwt_bearer does not accept {name} material"
+                )));
+            }
+        }
+    }
     if strategy == ProviderCredentialRefreshStrategy::GithubAppInstallation {
         let defaults = refresh_defaults.as_ref().filter(|defaults| defaults.strategy == strategy)
             .ok_or_else(|| Status::failed_precondition(
@@ -5740,6 +5778,14 @@ pub(super) async fn handle_configure_provider_refresh(
             secret_material_keys,
             expires_at_ms: expiration.unwrap_or_default(),
             token_url,
+            audience: refresh_defaults
+                .as_ref()
+                .map(|r| r.audience.clone())
+                .unwrap_or_default(),
+            scope_placement: refresh_defaults
+                .as_ref()
+                .and_then(|r| r.scope_placement)
+                .unwrap_or_default() as i32,
             scopes,
             refresh_before,
             max_lifetime,
@@ -6440,10 +6486,10 @@ pub(super) mod tests {
         AttachSandboxProviderRequest, ConfigureProviderRefreshRequest, CreateProviderRequest,
         CreateWorkspaceRequest, DeleteProviderProfileRequest, DeleteProviderRefreshRequest,
         DeleteProviderRequest, GetProviderProfileRequest, GetProviderRefreshStatusRequest,
-        GetProviderRequest, ImportProviderProfilesRequest, L7Allow, L7Rule,
-        LintProviderProfilesRequest, ListProviderProfilesRequest, ListProvidersRequest,
-        NetworkBinary, NetworkEndpoint, NetworkPolicyRule, ProviderCredentialRefresh,
-        ProviderCredentialRefreshMaterial, ProviderCredentialTokenGrant,
+        GetProviderRequest, GraphqlOperation, ImportProviderProfilesRequest, L7Allow, L7DenyRule,
+        L7Rule, LintProviderProfilesRequest, ListProviderProfilesRequest, ListProvidersRequest,
+        NetworkBinary, NetworkEndpoint, NetworkEnforcementMode, NetworkPolicyRule,
+        ProviderCredentialRefresh, ProviderCredentialRefreshMaterial, ProviderCredentialTokenGrant,
         ProviderCredentialTokenGrantAudienceOverride, ProviderCredentialTokenGrantSubjectToken,
         ProviderCredentialTokenGrantType, ProviderProfile, ProviderProfileCategory,
         ProviderProfileCredential, ProviderProfileImportItem, RotateProviderCredentialRequest,
@@ -7734,6 +7780,299 @@ pub(super) mod tests {
         );
     }
 
+    /// A profile stored before deny rules required `method` and `path` must not
+    /// take the catalog down: every profile call, and every sandbox that can see
+    /// the profile, reads the whole catalog first.
+    #[tokio::test]
+    async fn legacy_incomplete_deny_rules_remain_visible_and_can_be_repaired() {
+        let id = "legacy-deny";
+        let profile = |path: &str| {
+            let mut profile = custom_profile(id);
+            profile.endpoints.push(NetworkEndpoint {
+                host: "api.example.com".into(),
+                port: 443,
+                protocol: "rest".into(),
+                enforcement: NetworkEnforcementMode::Enforce as i32,
+                access: openshell_core::proto::NetworkAccessPreset::Full as i32,
+                deny_rules: vec![L7DenyRule {
+                    method: "DELETE".into(),
+                    path: path.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            profile
+        };
+        let scope = || Some(default_workspace_selector());
+
+        for workspace in ["default", ""] {
+            let state = test_server_state().await;
+            state
+                .store
+                .put_message(&stored_provider_profile_for_workspace(
+                    profile(""),
+                    workspace,
+                ))
+                .await
+                .unwrap();
+
+            let listed = handle_list_provider_profiles(
+                &state,
+                authed_request(ListProviderProfilesRequest {
+                    page_size: 100,
+                    workspace_scope: scope(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("a legacy profile must not block the listing")
+            .into_inner()
+            .profiles;
+            assert!(listed.iter().any(|profile| profile.id == "github"));
+            let fetched = listed.into_iter().find(|profile| profile.id == id).unwrap();
+
+            let sandbox = sandbox_in_default_workspace("unrelated", Vec::new());
+            state.store.put_message(&sandbox).await.unwrap();
+            crate::grpc::policy::load_sandbox_config_inputs(&state, sandbox)
+                .await
+                .expect("a sandbox that does not use the profile must keep its configuration");
+
+            if workspace.is_empty() {
+                continue;
+            }
+            let update = |path: &str| {
+                authed_request(UpdateProviderProfilesRequest {
+                    id: id.into(),
+                    workspace_scope: scope(),
+                    expected_resource_version: fetched.resource_version,
+                    profile: Some(ProviderProfileImportItem {
+                        profile: Some(profile(path)),
+                        source: "repair.yaml".into(),
+                    }),
+                    ..Default::default()
+                })
+            };
+            let rejected = handle_update_provider_profiles(&state, update(""))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(!rejected.updated, "the incomplete rule must stay refused");
+            assert_eq!(rejected.diagnostics.len(), 1, "{:?}", rejected.diagnostics);
+
+            let repaired = handle_update_provider_profiles(&state, update("**"))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(repaired.updated, "{:?}", repaired.diagnostics);
+
+            // An unused legacy profile can also simply be deleted.
+            let state = test_server_state().await;
+            state
+                .store
+                .put_message(&stored_provider_profile(profile("")))
+                .await
+                .unwrap();
+            handle_delete_provider_profile(
+                &state,
+                authed_request(DeleteProviderProfileRequest {
+                    request_id: String::new(),
+                    allow_missing: false,
+                    id: id.into(),
+                    workspace_scope: scope(),
+                }),
+            )
+            .await
+            .expect("a legacy profile must stay deletable");
+        }
+    }
+
+    /// A profile with a registry entry the supervisor would refuse must not
+    /// reach the catalog through any of the three gateway handlers.
+    ///
+    /// The gateway receives a profile already decoded from proto, so its
+    /// handlers run the endpoint checks themselves. A refused update leaves the
+    /// profile that was already stored in place.
+    #[tokio::test]
+    async fn profile_handlers_reject_a_registry_the_supervisor_would_refuse() {
+        fn graphql_profile(id: &str, protocol: &str, entry: GraphqlOperation) -> ProviderProfile {
+            let mut profile = custom_profile(id);
+            profile.endpoints.push(NetworkEndpoint {
+                host: "api.example.com".to_string(),
+                port: 443,
+                protocol: protocol.to_string(),
+                enforcement: NetworkEnforcementMode::Enforce as i32,
+                persisted_queries: "allow_registered".to_string(),
+                graphql_persisted_queries: HashMap::from([("abc123".to_string(), entry)]),
+                deny_rules: vec![L7DenyRule {
+                    operation_type: "query".to_string(),
+                    fields: vec!["payroll".to_string()],
+                    ..Default::default()
+                }],
+                rules: vec![L7Rule {
+                    allow: Some(L7Allow {
+                        operation_type: "query".to_string(),
+                        ..Default::default()
+                    }),
+                }],
+                ..Default::default()
+            });
+            profile
+        }
+
+        let incomplete = GraphqlOperation {
+            operation_type: "query".to_string(),
+            operation_name: String::new(),
+            fields: Vec::new(),
+        };
+        let wildcard = GraphqlOperation {
+            operation_type: "*".to_string(),
+            operation_name: String::new(),
+            fields: vec!["payroll".to_string()],
+        };
+        let complete = GraphqlOperation {
+            operation_type: "query".to_string(),
+            operation_name: String::new(),
+            fields: vec!["payroll".to_string()],
+        };
+
+        // Both protocols, because a `websocket` endpoint carries GraphQL
+        // operation policy too.
+        for (protocol, entry, reason) in [
+            ("graphql", incomplete.clone(), "declares no fields"),
+            ("graphql", wildcard.clone(), "operation_type must be"),
+            ("websocket", incomplete.clone(), "declares no fields"),
+            ("websocket", wildcard.clone(), "operation_type must be"),
+        ] {
+            let state = test_server_state().await;
+            let item = ProviderProfileImportItem {
+                profile: Some(graphql_profile("custom-api", protocol, entry.clone())),
+                source: "custom-api.yaml".to_string(),
+            };
+
+            let linted = handle_lint_provider_profiles(
+                &state,
+                authed_request(LintProviderProfilesRequest {
+                    profiles: vec![item.clone()],
+                    workspace_scope: Some(openshell_core::proto::workspace_selector(
+                        "default".to_string(),
+                    )),
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert!(
+                !linted.valid,
+                "lint must refuse the {protocol} profile: {reason}"
+            );
+            assert!(
+                linted
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message.contains(reason)),
+                "lint must say why on {protocol} ({reason}): {:?}",
+                linted.diagnostics
+            );
+
+            let imported = handle_import_provider_profiles(
+                &state,
+                authed_request(ImportProviderProfilesRequest {
+                    request_id: String::new(),
+                    profiles: vec![item],
+                    workspace_scope: Some(openshell_core::proto::workspace_selector(
+                        "default".to_string(),
+                    )),
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert!(
+                !imported.imported,
+                "import must refuse the profile: {reason}"
+            );
+            assert!(
+                state
+                    .store
+                    .get_message_by_name::<StoredProviderProfile>("default", "custom-api")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "a refused import must leave no entry behind on {protocol}: {reason}"
+            );
+        }
+
+        // The control, and the update leg: a valid profile imports, and an
+        // update carrying the bad registry is refused without disturbing it.
+        let state = test_server_state().await;
+        let valid = graphql_profile("custom-api", "graphql", complete);
+        let imported = handle_import_provider_profiles(
+            &state,
+            authed_request(ImportProviderProfilesRequest {
+                request_id: String::new(),
+                profiles: vec![ProviderProfileImportItem {
+                    profile: Some(valid.clone()),
+                    source: "custom-api.yaml".to_string(),
+                }],
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    "default".to_string(),
+                )),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(
+            imported.imported,
+            "the completed registry must import, or the refusals above prove nothing: {:?}",
+            imported.diagnostics
+        );
+        let before: StoredProviderProfile = state
+            .store
+            .get_message_by_name("default", "custom-api")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut bad_update = graphql_profile("custom-api", "graphql", incomplete);
+        bad_update.resource_version = before.metadata.as_ref().unwrap().resource_version;
+        let updated = handle_update_provider_profiles(
+            &state,
+            authed_request(UpdateProviderProfilesRequest {
+                request_id: String::new(),
+                profile: Some(ProviderProfileImportItem {
+                    profile: Some(bad_update),
+                    source: "custom-api.yaml".to_string(),
+                }),
+                expected_resource_version: 0,
+                id: "custom-api".to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    "default".to_string(),
+                )),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(!updated.updated, "update must refuse the bad registry");
+        let after: StoredProviderProfile = state
+            .store
+            .get_message_by_name("default", "custom-api")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after.profile.unwrap().endpoints[0].graphql_persisted_queries["abc123"].fields,
+            vec!["payroll".to_string()],
+            "a refused update must preserve the last valid profile"
+        );
+        assert_eq!(
+            after.metadata.unwrap().resource_version,
+            before.metadata.unwrap().resource_version,
+            "a refused update must not bump the resource version"
+        );
+    }
+
     #[tokio::test]
     async fn update_provider_profile_rejects_source_managed_and_missing_profiles() {
         let state = test_server_state_with_source_managed_profile("vended-api").await;
@@ -8230,6 +8569,8 @@ pub(super) mod tests {
             path_template: String::new(),
             refresh: Some(ProviderCredentialRefresh {
                 strategy: ProviderCredentialRefreshStrategy::Oauth2ClientCredentials as i32,
+                audience: String::new(),
+                scope_placement: 0,
                 token_url: "https://auth.example.com/token".to_string(),
                 scopes: Vec::new(),
                 refresh_before: Some(prost_types::Duration {
@@ -10054,6 +10395,8 @@ pub(super) mod tests {
                         material: request.material.clone(),
                         secret_material_keys: vec!["private_key".into()],
                         expires_at_ms: 0,
+                        audience: String::new(),
+                        scope_placement: 0,
                         token_url: format!(
                             "{}/app/installations/{{installation_id}}/access_tokens",
                             server.uri()
@@ -10729,7 +11072,7 @@ pub(super) mod tests {
                 crate::compute::new_test_runtime(Arc::clone(&first_state.store)).await,
                 crate::sandbox_index::SandboxIndex::new(),
                 crate::sandbox_watch::SandboxWatchBus::new(),
-                crate::tracing_bus::TracingLogBus::new(),
+                crate::record_forwarder::SandboxRecordForwarder::new(),
                 Arc::new(crate::supervisor_session::SupervisorSessionRegistry::new()),
                 None,
                 first_state.credentials.clone(),
@@ -10949,6 +11292,8 @@ pub(super) mod tests {
                 material: HashMap::new(),
                 secret_material_keys: Vec::new(),
                 expires_at_ms,
+                audience: String::new(),
+                scope_placement: 0,
                 token_url: String::new(),
                 scopes: Vec::new(),
                 refresh_before: None,
@@ -11804,6 +12149,107 @@ pub(super) mod tests {
         .await
         .unwrap_err();
         assert_eq!(missing.code(), Code::NotFound);
+    }
+
+    /// Earlier releases accepted this profile. It must not block the catalog,
+    /// and its owner must still be able to fix or remove it.
+    #[tokio::test]
+    async fn stored_native_tcp_profile_without_opt_in_can_be_read_repaired_and_deleted() {
+        let state = test_server_state().await;
+        let mut legacy = custom_profile("legacy-db");
+        legacy.credentials = vec![ProviderProfileCredential {
+            name: "password".to_string(),
+            env_vars: vec!["PGPASSWORD".to_string()],
+            ..Default::default()
+        }];
+        legacy.endpoints = vec![NetworkEndpoint {
+            host: "db.example.com".to_string(),
+            port: 5432,
+            protocol: "tcp".to_string(),
+            ..Default::default()
+        }];
+        for profile in [legacy.clone(), custom_profile("unrelated")] {
+            state
+                .store
+                .put_message(&stored_provider_profile(profile))
+                .await
+                .unwrap();
+        }
+        let workspace = || {
+            Some(openshell_core::proto::workspace_selector(
+                "default".to_string(),
+            ))
+        };
+
+        let mut stored = None;
+        for id in ["unrelated", "legacy-db"] {
+            stored = handle_get_provider_profile(
+                &state,
+                authed_request(GetProviderProfileRequest {
+                    id: id.to_string(),
+                    workspace_scope: workspace(),
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner()
+            .profile;
+        }
+
+        let update = |opt_in: bool| {
+            let mut profile = legacy.clone();
+            profile.resource_version = stored.as_ref().unwrap().resource_version;
+            profile.endpoints[0].allow_uninspected_credentials = opt_in;
+            handle_update_provider_profiles(
+                &state,
+                authed_request(UpdateProviderProfilesRequest {
+                    request_id: String::new(),
+                    profile: Some(ProviderProfileImportItem {
+                        profile: Some(profile),
+                        source: "legacy-db.yaml".to_string(),
+                    }),
+                    expected_resource_version: 0,
+                    id: "legacy-db".to_string(),
+                    workspace_scope: workspace(),
+                }),
+            )
+        };
+        let refused = update(false).await.unwrap().into_inner();
+        assert!(!refused.updated, "{:?}", refused.diagnostics);
+        assert!(
+            refused.diagnostics.iter().any(|diagnostic| {
+                diagnostic.field == "endpoints[0].allow_uninspected_credentials"
+            }),
+            "{:?}",
+            refused.diagnostics
+        );
+        let repaired = update(true).await.unwrap().into_inner();
+        assert!(repaired.updated, "{:?}", repaired.diagnostics);
+
+        state
+            .store
+            .put_message(&stored_provider_profile(ProviderProfile {
+                id: "legacy-db-2".to_string(),
+                ..legacy.clone()
+            }))
+            .await
+            .unwrap();
+        let deleted = handle_delete_provider_profile(
+            &state,
+            authed_request(DeleteProviderProfileRequest {
+                request_id: String::new(),
+                allow_missing: false,
+                id: "legacy-db-2".to_string(),
+                workspace_scope: workspace(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            deleted.outcome(),
+            openshell_core::proto::DeletionOutcome::Completed
+        );
     }
 
     #[tokio::test]
@@ -13270,22 +13716,19 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn handle_create_provider_accepts_broker_only_subject_token() {
-        let mut state = test_server_state().await;
-        let config = state
-            .config
-            .clone()
-            .with_credential_drivers(["test-static"]);
-        let credentials = crate::credentials::CredentialRuntime::from_config(&config).unwrap();
-        let state_mut = Arc::get_mut(&mut state).unwrap();
-        state_mut.config = config;
-        state_mut.credentials = credentials;
+    async fn broker_only_subject_accepts_logical_key_for_storage_and_refresh() {
+        let issuer = wiremock::MockServer::start().await;
+        let state = test_server_state().await;
 
         let mut profile = custom_profile("spiffe-token-exchange-demo");
         profile.credentials = vec![
             ProviderProfileCredential {
-                name: "subject_token".to_string(),
-                description: "Broker-only subject token".to_string(),
+                name: "user-token".to_string(),
+                refresh: Some(ProviderCredentialRefresh {
+                    strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
+                    token_url: format!("{}/token", issuer.uri()),
+                    ..Default::default()
+                }),
                 required: true,
                 ..Default::default()
             },
@@ -13302,7 +13745,7 @@ pub(super) mod tests {
                         .to_string(),
                     subject_token: Some(ProviderCredentialTokenGrantSubjectToken {
                         source: "provider_credential".to_string(),
-                        credential: "subject_token".to_string(),
+                        credential: "user-token".to_string(),
                         subject_token_type: "urn:ietf:params:oauth:token-type:access_token"
                             .to_string(),
                     }),
@@ -13342,7 +13785,7 @@ pub(super) mod tests {
                 provider: Some(provider_with_credential_value(
                     "exchange",
                     "spiffe-token-exchange-demo",
-                    "subject_token",
+                    "user-token",
                     "test-token",
                 )),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
@@ -13360,7 +13803,69 @@ pub(super) mod tests {
             .unwrap()
             .unwrap();
         assert!(stored.credentials.is_empty());
-        assert!(stored.credential_handles.contains_key("subject_token"));
+        assert!(stored.credential_handles.contains_key("user-token"));
+
+        let mut request = ConfigureProviderRefreshRequest {
+            provider: "exchange".into(),
+            credential_key: "other-token".into(),
+            strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
+            material: HashMap::from([
+                ("client_id".into(), "client".into()),
+                ("refresh_token".into(), "refresh".into()),
+            ]),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                "default".to_string(),
+            )),
+            expiration_time: Some(prost_types::Timestamp {
+                seconds: 1,
+                nanos: 0,
+            }),
+            ..Default::default()
+        };
+        let error = handle_configure_provider_refresh(&state, authed_request(request.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
+        request.credential_key = "user-token".into();
+        let status = handle_configure_provider_refresh(&state, authed_request(request))
+            .await
+            .unwrap()
+            .into_inner()
+            .status
+            .unwrap();
+        assert_eq!(status.credential_key, "user-token");
+        wiremock::Mock::given(wiremock::matchers::path("/token"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "renewed", "expires_in": 3600
+                })),
+            )
+            .expect(1)
+            .mount(&issuer)
+            .await;
+        handle_rotate_provider_credential(
+            &state,
+            authed_request(RotateProviderCredentialRequest {
+                provider: "exchange".into(),
+                credential_key: "user-token".into(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let provider = state
+            .store
+            .get_message_by_name::<Provider>("default", "exchange")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolve_subject_token_credential(&state.credentials, &provider, "user-token")
+                .await
+                .unwrap(),
+            "renewed"
+        );
     }
 
     #[tokio::test]
@@ -13427,6 +13932,8 @@ pub(super) mod tests {
                 )]),
                 secret_material_keys: vec!["client_secret".to_string()],
                 expires_at_ms: 123_456,
+                audience: String::new(),
+                scope_placement: 0,
                 token_url: "https://refresh.example.com/token".to_string(),
                 scopes: Vec::new(),
                 refresh_before: Some(prost_types::Duration {
@@ -13669,6 +14176,8 @@ pub(super) mod tests {
                             refresh: Some(ProviderCredentialRefresh {
                                 strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken
                                     as i32,
+                                audience: String::new(),
+                                scope_placement: 0,
                                 token_url: "https://login.example/token".to_string(),
                                 scopes: vec!["https://example.test/.default".to_string()],
                                 refresh_before: Some(prost_types::Duration {
@@ -17661,6 +18170,8 @@ pub(super) mod tests {
                 material: HashMap::new(),
                 secret_material_keys: Vec::new(),
                 expires_at_ms: 0,
+                audience: String::new(),
+                scope_placement: 0,
                 token_url: String::new(),
                 scopes: Vec::new(),
                 refresh_before: None,

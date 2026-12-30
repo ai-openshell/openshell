@@ -13,7 +13,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 suites="${root}/tests/suites"
 conformance="${suites}/conformance/Cargo.toml"
-manifests=("${suites}/features/Cargo.toml" "${suites}"/drivers/*/Cargo.toml)
+manifests=("${suites}/features/Cargo.toml" "${suites}"/drivers/*/Cargo.toml "${suites}/destructive/Cargo.toml")
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
@@ -111,6 +111,34 @@ nextest="$(command -v cargo-nextest)"
 ) > "${work}/prebuilt"
 grep -q '^conformance::bin/openshell-conformance ' "${work}/prebuilt"
 awk '{print $2}' "${work}/prebuilt" | sort | diff -u "${work}/program" -
+
+# Exercise the shortcut outside the checkout without contacting a gateway.
+(
+    cd "${work}"
+    mkdir empty scratch
+    PATH="$PWD/empty" ./test-program list > /dev/null
+    status=0
+    TMPDIR="$PWD/scratch" PATH="$PWD/empty" ./test-program nextest 2> missing || status=$?
+    [[ $status == 2 ]]
+    # The error must explain both ways forward: install nextest or run directly.
+    grep -Fq 'https://nexte.st/docs/installation/' missing
+    grep -Fq 'openshell-conformance run' missing
+
+    # Use the guest profile with a local absolute report path.
+    sed "s|/var/tmp/openshell-tests/junit.xml|$PWD/junit.xml|" \
+        "${root}/tests/runner/src/program-nextest.toml" > nextest.toml
+    status=0
+    TMPDIR="$PWD/scratch" PATH="$(dirname "${nextest}"):/usr/bin:/bin" \
+        ./test-program nextest --test-threads 4 -E 'none()' --no-tests=fail \
+        --config-file "$PWD/nextest.toml" --profile openshell || status=$?
+    [[ $status == 4 ]] # nextest's no-tests-selected exit code
+    [[ -s junit.xml ]]
+    status=0
+    TMPDIR="$PWD/scratch" PATH="$(dirname "${nextest}"):/usr/bin:/bin" \
+        ./test-program nextest -- --exact nonexistent || status=$?
+    [[ $status == 4 ]]
+    [[ -z "$(ls -A scratch)" ]]
+)
 
 if [[ -n "${unsupported}" ]]; then
     for manifest in "${manifests[@]}"; do

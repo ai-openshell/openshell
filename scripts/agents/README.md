@@ -32,7 +32,8 @@ subagents. They should not contain `harnesses/codex`, `harnesses/opencode`, or
 similar runtime code.
 
 Sandbox names supplied through `--name`, `GATOR_SANDBOX_NAME`, or generated
-from the manifest prefix must be DNS-1123 labels of at most 19 characters.
+from the manifest prefix must be DNS-1123 labels of at most 19 characters for
+compatibility with older gateways.
 The launcher validates them before building images or changing gateway state.
 For example, use `gtr-pr-4633-watch` for a supervised Gator watcher. Generated
 names append a hyphen and a 14-digit timestamp, leaving four characters for
@@ -105,7 +106,8 @@ Manifest paths support these prefixes:
     gateway to delete it after the canonical process exits.
 17. Apply manifest-declared settings to the new sandbox. The launcher never
     changes gateway-global settings. A gateway-global value for the same key
-    takes precedence, and the launcher warns instead of overriding it.
+    takes precedence: the launcher skips that key, and warns only when the
+    global value differs from the manifest's.
 18. Inside the sandbox, run `/etc/openshell/agent-payload/runtime/entrypoint.sh`.
 19. The runtime entrypoint starts
     `/etc/openshell/agent-payload/runtime/supervisor.sh`.

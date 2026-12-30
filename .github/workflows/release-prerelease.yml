@@ -108,6 +108,7 @@ jobs:
       advisory: true
     secrets:
       LLM_INFERENCE_API_KEY: ${{ secrets.LLM_INFERENCE_API_KEY }}
+      LLM_INFERENCE_OAUTH_TOKEN: ${{ secrets.LLM_INFERENCE_OAUTH_TOKEN }}
 
   publish:
     name: Publish
@@ -125,8 +126,6 @@ jobs:
       source-sha: ${{ needs.build.outputs.source_sha }}
       semver: ${{ needs.build.outputs.semver }}
       is-prerelease: true
-    secrets:
-      SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
 
   qualify:
     name: Qualify

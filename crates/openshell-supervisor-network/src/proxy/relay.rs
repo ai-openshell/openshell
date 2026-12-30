@@ -117,6 +117,7 @@ pub(super) fn http_context(
         agent_proposals,
         workspace,
         endpoint_observation_tx: signals.endpoint_observation,
+        allow_plaintext_credentials: false,
     }
 }
 
@@ -516,6 +517,7 @@ mod tests {
             agent_proposals: openshell_core::proposals::AgentProposals::default(),
             workspace: String::new(),
             endpoint_observation_tx: None,
+            allow_plaintext_credentials: false,
         }
     }
 
@@ -677,6 +679,7 @@ mod tests {
                     request_body_credential_rewrite: false,
                     allow_uninspected_credentials: false,
                     provider_credentialed: false,
+                    propagation: crate::l7::UpstreamPropagation::default(),
                     websocket_graphql_policy: false,
                     credential_signing: crate::l7::CredentialSigning::None,
                     signing_service: String::new(),

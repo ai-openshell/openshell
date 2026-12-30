@@ -21,6 +21,8 @@ changing existing APIs; generated SDK naming follows from these definitions.
   `driver_name`, `runtime_class_name`, `rule_name`, and `middleware_name`.
 - Public callers reference entities by canonical name. Keep immutable IDs at
   authentication, persistence, compute-driver, and other internal boundaries.
+  The one exception is the experimental `SandboxParent.id`, returned next to
+  the parent's name, because a name can be reused after a delete.
 
 For example:
 
@@ -59,7 +61,9 @@ identifies the service being exposed.
 - Requests whose primary resource is a workspace use `name`, not
   `workspace_scope`.
 - Document every request that permits an omitted selector. Current exceptions
-  are platform provider-profile scope and authenticated sandbox bootstrap.
+  are platform provider-profile scope, authenticated sandbox bootstrap, and
+  the experimental requests a sandbox makes for its own children through the
+  gateway's `/mcp` endpoint, which act in the sandbox's own workspace.
 
 ## Field and message design
 
@@ -90,17 +94,41 @@ identifies the service being exposed.
   Run `mise run pre-commit`, the affected SDK checks, and relevant server tests
   before submitting the change.
 
-## Compute-driver application endpoints
+## Supervisor application endpoints
 
-`compute_driver.proto` is the internal gateway/driver contract. Ordinary
-`GetSandbox` observation does not resolve application routing endpoints.
-The optional `ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint` service
-returns the current trusted supervisor listener
-and its runtime/ownership binding for advertisement validation. Drivers without
-support return `UNIMPLEMENTED`; a successful response with no endpoint means no
-safe endpoint is currently available. Neither result authorizes publication.
-The gateway owns installation validation and the public discovery API.
-The baseline `ComputeDriver` service and generated server trait stay unchanged.
+Supervisor application endpoints identify the host and port of an application
+listener on a supervisor process. In the shared topology, registration uses the
+authenticated `SupervisorHost.Attach` session, independently of the workload
+compute driver. The gateway combines the IP in `PoolMember.runtime_address` with
+its configured application-listener port. Both listeners must be reachable on
+the same IP.
+The host hello also confirms the successfully bound application-listener port.
+The gateway persists confirmation with the member/process identity and listener
+endpoint. The same process may reuse it across control-stream reconnects for the
+same configured port. A different process or port needs fresh confirmation. Sandbox
+assignment delivery continues while confirmation is unavailable.
+Loopback and link-local addresses are rejected, including IPv4-mapped IPv6
+forms. Private network addresses remain supported.
+The supervisor credential authorizes this address claim; registration does not
+resolve Kubernetes Pods or Services. Keep these credentials outside workloads
+and restrict supervisor and ingress connectivity to the intended network.
+
+The gateway persists the listener with the member's process identity. A process
+cannot change its runtime address on reconnect; replacement processes register
+again. Sandbox identity, runtime generation, assignment ownership and installed
+declarations determine which services a registered supervisor may advertise.
+Dedicated Kubernetes supervisors register after binding their listener using
+the existing driver-authenticated bootstrap exchange. `AuthenticateSandboxResponse`
+may return an application endpoint observed on the authenticated supervisor Pod.
+The gateway binds it to the sandbox's recorded runtime identity, generation and
+credential epoch; installation reports still cannot select an address. This
+observation happens at registration, never on discovery or routing requests.
+Registration retries independently of startup. `IssueSandboxToken` still returns
+a token when the optional endpoint write fails; its response metadata includes
+`x-openshell-application-endpoint-registered: true` only after registration succeeds.
+Dedicated endpoints must match both the Pod's startup listener port and the
+current gateway port. Old-port installations are withheld until replacement Pods
+register and report their routes.
 
 ## Supervisor host protocol
 

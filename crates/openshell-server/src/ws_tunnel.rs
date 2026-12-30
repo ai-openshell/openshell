@@ -20,8 +20,9 @@
 
 use axum::{
     Router,
-    extract::{State, WebSocketUpgrade, ws::Message},
-    response::IntoResponse,
+    extract::{Request, State, WebSocketUpgrade, ws::Message},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use futures::{SinkExt, StreamExt};
@@ -43,8 +44,15 @@ pub fn router(state: Arc<ServerState>) -> Router {
 async fn ws_tunnel_handler(
     State(state): State<Arc<ServerState>>,
     ws: WebSocketUpgrade,
-) -> impl IntoResponse {
+    request: Request,
+) -> Response {
+    // The native tunnel clients omit Origin. Browsers always send it.
+    if request.headers().contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let connection = state.gateway_connections.track();
     ws.on_upgrade(move |socket| async move {
+        let _connection = connection;
         if let Err(e) = handle_ws_tunnel(socket, state).await {
             warn!(error = %e, "WebSocket tunnel connection failed");
         }

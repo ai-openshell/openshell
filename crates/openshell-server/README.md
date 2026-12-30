@@ -9,6 +9,29 @@ The server owns control-plane RPCs, authentication, provider credential delivery
 and sandbox lifecycle orchestration. The `openshell-gateway` crate composes the
 server with selected compute drivers.
 
+Sandbox log forwarding uses live local supervisor sessions and the existing
+three-second peer owner cache. Cache misses read persistence; peer delivery
+uses the receiving gateway's local session without another owner read. A peer
+failure evicts the route for the next record without retrying a potentially
+delivered record. This is best-effort routing; authorization and readiness
+reports continue to validate durable ownership.
+
+Pre-session driver platform events use a separate database outbox, keyed by
+immutable sandbox ID. Each sandbox retains at most 50 events of at most 8 KiB
+each for one hour. Native-event fingerprints deduplicate observations from
+different gateway replicas. Driver watches persist these events directly,
+without competing with tracing in the best-effort forwarding queue. Ordinary
+gateway OCSF/tracing records still use direct forwarding.
+
+Any gateway can serve pending startup progress. An opaque watch cursor carries
+both the database position and the original supervisor cursor. The authenticated
+log relay imports events idempotently into supervisor disk history and syncs
+before acknowledging them. Database copies expire one minute after handoff;
+unacknowledged entries remain eligible for retry until retention expires. A
+bounded, paginated sweep retries unattended outboxes. Deleting the sandbox
+cascades to its journal in the database, including bulk/workspace deletion;
+late events cannot recreate entries for a deleted or deleting sandbox.
+
 ## Sandbox launch identity
 
 A new start, including an automatic restart, commits a fresh runtime generation
@@ -25,7 +48,30 @@ The gateway-facing token keeps its ordinary logical identity claims, with a new
 lineage that revokes the proposed launch's token. A fresh start clears the prepared
 identity and resumes the ordinary session derivation.
 
+## Gateway session transfers
+
+`supervisor_spread` uses durable member placement and capacity charges to pace
+idle shared-host transfers after gateway membership stabilizes. Hosts keep their
+physical supervisor and sandbox ownership terms. Dedicated sessions instead
+follow the gateway ring. Both paths use the session registry's idle handoff
+barrier, which fences relay/configuration admission before queuing redirects.
+Session cleanup retains the old owner record while the replacement publishes.
+
+`supervisor_drain` tracks relay setup and both transport halves with one shared
+lease, including relays opened through another gateway. Moving a control session
+does not cancel those transports. Gateway shutdown closes ownership admission,
+leaves placement, hands off control sessions, then waits for relay leases within
+the configured deadline before ending the runtime.
+
 ## Shared supervisor pool
+
+The autoscaling membership guard requires an unchanged gateway or supervisor
+membership view for `openshell.gateway.membership_settle_secs`
+(default 30 seconds). Both membership trackers use this setting; observation
+failures clear their state without changing the configured delay. Zero skips
+the timed wait, while ownership and capacity checks still gate scale-in.
+Membership expiry is independent. HPA stabilization also applies after guard
+holds, so lowering the settling delay alone may not produce faster removals.
 
 The `SharedSupervision` the gateway hands a compute driver that asks for it
 always coordinates a pool of shared supervisor hosts, at any member count; the
@@ -34,6 +80,16 @@ driver itself is unchanged. `[openshell.gateway.supervisor_pool]` only tunes it
 driver uses the shared supervisor. `supervisor_pool` keeps the
 pool's durable state and reconciles it every two seconds on every gateway
 replica, independent of which replica runs the compute driver's watch:
+
+Successful passes also publish the pool-wide membership, charged slot count,
+configured per-member limits, ownership stability, and snapshot timestamp as
+`openshell_server_supervisor_pool_*` gauges. Counts reuse the pass's membership
+and capacity rows, including prepared runtime reservations; scrapes do not
+query the store. Each gateway exports the replicated view, so capacity queries
+deduplicate fresh snapshots instead of adding them. Failed passes leave the
+last snapshot timestamp unchanged.
+
+The durable records cover the following state.
 
 - **Membership.** The replica serving a member's host stream refreshes its
   `supervisor_pool_member` record from a task of its own, every two seconds and
@@ -97,6 +153,16 @@ replica, independent of which replica runs the compute driver's watch:
   the route's previous member, whose record already lists it, so a member
   whose process restarted re-adopts its instances even when every member is
   full.
+- **Autoscaling observations.** Gateway discovery publishes its live member
+  count, freshness, and membership stability during existing refreshes. Pool
+  reconciliation publishes charged slots and marks scale-in unsafe until member
+  identities (including process and serving gateway) settle for 30 seconds and
+  ownership resolves. Neither path performs extra store reads for metrics.
+  The chart combines an absolute capacity recommendation with a separate HPA
+  `Value` guard: one holds the HPA's current count and zero permits scale-in.
+  The guard requires enough live capacity to remove any one member. One-Pod
+  removal policies leave time for membership expiry and cached observations
+  before another removal, without reading Kubernetes Deployment state.
 - **Takeover.** Only an instance whose owner failed or left moves. A replica
   records the intent (new owner, next term, the process the runtime will pin,
   a new token lineage), advances the sandbox's persisted epoch with
@@ -142,13 +208,13 @@ replica, independent of which replica runs the compute driver's watch:
   atomically with a version check of its live journal entry and bootstrap epoch,
   so delayed requests cannot recreate a collected route. Existing preparations
   remain recoverable without a new admission.
-  The Kubernetes driver's warm pooling is disabled by default. When enabled, its
-  reconciler derives capacity from templates with startup tuning. It stores bounded
-  creation intents in `warm_pool_journal`, scoped by workspace and immutable
-  template ID. Template deletion leaves drain targets for restart-safe cleanup; sandbox creates are
+  The Kubernetes driver's warm-pool reconciler derives capacity from templates
+  with startup tuning and acts only while the compute runtime holds the
+  reconciler lease. It stores bounded creation intents in `warm_pool_journal`,
+  scoped by workspace and immutable template ID. Template deletion leaves
+  draining journals for restart-safe cleanup that never revert; sandbox creates are
   restricted to their original template ID, recorded in a gateway-owned annotation.
-  Compare-and-swap updates and monotonically increasing configuration revisions
-  prevent replica overfill and stale configuration rollback. Public runtime
+  Compare-and-swap updates prevent overfill when the lease moves. Public runtime
   trust comes from the session authority without minting tenant credentials.
   These journals do not authorize claims; the existing assignment/owner
   transaction remains authoritative. Kubernetes creation journals its claim
@@ -366,7 +432,8 @@ implements only its three exercised RPCs. Streaming overrides return
 ## Sandbox identity broker
 
 `openshell.gateway.spiffe_broker` enables gateway-owned SPIFFE Broker API
-acquisition over mTLS for the Kubernetes shared supervisor. The gateway obtains
+acquisition over mTLS for shared Kubernetes supervisors and dedicated supervisors
+that select `provider_spiffe_identity_source = "gateway"`. The gateway obtains
 its own X.509-SVID through the CSI Workload API socket. `GetSandboxProviderAccessToken` accepts an
 endpoint-bound configured credential key; sandbox identity comes from the
 verified, currently authorized session JWT. The key must equal one of the
@@ -415,15 +482,69 @@ Supervisors send complete installed-route snapshots on their authenticated sandb
 session when the attachment/configuration changes and after reconnecting. They
 retry an unacknowledged report; acknowledged installations need no periodic
 renewal. The gateway checks declarations, configuration-instance and runtime
-identity, current session ownership, and the trusted driver-resolved app endpoint
+identity, current session ownership, and the registered app endpoint
 under the sandbox mutation guard before acknowledging durable acceptance.
 
-The private `ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint` extension
-resolves application endpoints separately from ordinary `GetSandbox` observation.
-Unsupported drivers return `UNIMPLEMENTED`; an absent endpoint prevents a new
-installation. In-process factories register the extension with
-`ComputeDriverBuildContext::register_app_endpoints`; standalone drivers register
-it on their existing endpoint. Supervisors cannot supply backend addresses.
+The gateway registers supervisor application endpoints through the authenticated
+host assignment stream in the shared topology. It derives the endpoint from the IP
+in the host's advertised runtime address and its configured application-listener
+port. Runtime and
+application listeners must share a reachable IP. The host confirms its bound app
+port in its hello. The gateway persists that confirmation with the member's process
+identity and listener endpoint. Reconnects of the same process reuse confirmation
+for the same configured port, without matching control-connection timestamps.
+Changing the process or port requires a new confirmation; assignment delivery
+continues while confirmation is unavailable. Acknowledged
+installations survive control-stream interruptions. Loopback and link-local backend
+IPs, including IPv4-mapped IPv6 forms, are rejected. Supervisor credentials authorize
+this address claim; no compute-driver RPC or Kubernetes Pod/Service lookup is
+involved. Keep supervisor credentials outside workloads and restrict connectivity
+to the intended supervisor network.
+
+The gateway persists the address with the member's process identity and reuses it
+on reconnects from that process. A process cannot change its runtime address.
+Replacement processes register again. Expired membership records retain their
+registration while assignments still charge that member; unused records remain
+eligible for normal pool cleanup.
+
+The gateway resolves the assignment from the authenticated sandbox's immutable
+ID and runtime generation. A durable `supervisor_application_assignment` lookup
+is published and withdrawn atomically with the assignment, including warm
+activation. Installation reports contain installed configuration without an
+assignment handle. The gateway joins the derived assignment, its ownership term,
+the host's acknowledged attachment, and the registered listener. Workload compute
+drivers do not participate in supervisor application endpoint registration.
+
+```mermaid
+flowchart TB
+    subgraph Control[Control plane]
+        Host[Shared supervisor host]
+        Gateway[Gateway]
+        Store[(Gateway DB: registrations, generation-scoped assignments and installations)]
+        Consumer[Discovery consumer]
+        Host -->|Authenticated host attach, runtime IP and installation reports| Gateway
+        Gateway -->|Desired assignments and service configuration| Host
+        Gateway <-->|Resolve sandbox ID and generation and validate attachment evidence| Store
+        Gateway -->|ServiceDiscovery snapshots and watch| Consumer
+    end
+    subgraph Data[Data plane]
+        Client[Application client]
+        Proxy[Ingress proxy]
+        Listener[Supervisor app listener]
+        Service[Sandbox service]
+        Client -->|Application HTTPS| Proxy
+        Proxy -->|TLS with service hostname as SNI| Listener
+        Listener -->|Sandbox Protocol loopback connector| Service
+    end
+    Consumer -.->|Configure hostname to registered listener mapping| Proxy
+    Host -.->|Same supervisor process| Listener
+```
+
+Discovery can rebuild its materialized view from persisted installation and
+assignment evidence. Direct Kubernetes resource deletion continues through the
+driver's normal lifecycle reconciliation; it does not independently revoke a
+supervisor's routes. A full supervisor snapshot resync after lost installation
+evidence is not implemented by endpoint registration.
 
 Records use the generic `service-installation:` key without changing sandbox
 protobufs. Their lifetime follows the sandbox attachment and ownership generation,
@@ -450,6 +571,11 @@ workspace locally and through authenticated peer notifications, even when the
 request disconnects while its lifecycle worker completes.
 
 These records establish neither application health nor external ingress readiness.
+
+PostgreSQL indexes sandbox-label selectors by object type, workspace, sandbox
+name and pagination order. The explicit sandbox-key predicate lets prepared
+configuration queries select matching endpoints without scanning all service
+declarations in the workspace.
 
 ## Workspace service discovery
 
@@ -487,7 +613,7 @@ This path does not rebuild policy, provider or settings configuration. Authority
 records omit duplicate workload configuration. Storage/synchronization errors
 remain errors rather than empty replacements.
 
-The index retains at most 16 workspaces and allows four concurrent refreshes.
+The index bounds retained workspaces by a target budget of `16 * auth.discovery.max_workspace_cache_bytes` (including 4 KiB per-slot overhead plus workspace key length), evicting stopped unreferenced slots first, allowing temporary overshoot while all candidates are actively referenced (retrying eviction on refresh, reader release, and idle worker exit), and allowing four concurrent refreshes.
 Committed declarations, installation reports, and session changes invalidate
 the affected workspace's local index and send coalesced, authenticated workspace
 notifications to peer gateways, independently of configuration-push mode.
@@ -571,6 +697,46 @@ OPENSHELL_BROWSER_E2E_CHROME='/Applications/Google Chrome.app/Contents/MacOS/Goo
   mise run test:gateway-service-auth:browser
 ```
 
+## Child sandboxes and `/mcp`
+
+Experimental, behind `experimental_enable_child_sandboxes`. With the setting
+off the gateway routes no `/mcp`, builds no MCP connection state, runs no child
+sync, refuses a list by parent, and a delete or a provider detach takes no
+extra lock and reads nothing extra.
+
+A list by parent names that parent in its reply (`ListSandboxesResponse.parent`),
+which a gateway without child sandboxes cannot do, so the CLI uses it to
+tell a filtered list from an unfiltered one.
+
+A child records its parent's name and id, copies its parent's latest policy
+when it is created, and may use only providers its parent has. Creating a
+child, or attaching a provider to one, takes the parent's sandbox key with the
+child's (`MutationScope::ChildSandbox`), so the per-parent child limit holds
+across replicas. A parent's delete takes the same key and is refused while a
+child exists or is still being deleted. A parent's policy commit copies the new
+revision into every child; the same pass runs at startup and every 30 seconds.
+Detaching a provider from a parent removes it from its children in the same
+store write, under the workspace key, so a later attach does not return it to
+them and a refused detach changes none of them. Each record is written at the
+version that was read, so a child whose delete has started is left alone.
+Configuration, readiness and provider token requests all treat a child's
+provider as attached only while its parent has it.
+
+`/mcp` (`mcp.rs`) is plain HTTP JSON-RPC. Each tool call is rebuilt as a gRPC
+request and sent through the connection's own gRPC stack, so authentication,
+authorization, rate limits and interceptors apply as for any caller. A sandbox
+caller reaches six methods (create, list, list templates, exec, delete, logs),
+only on requests that carry the in-process `McpOrigin` marker, and only for its
+own children. A user's request names its workspace in the
+`x-openshell-workspace` header, which `openshell mcp serve` sends. Every `/mcp`
+request that passes the Origin and protocol-version checks takes one unit of a
+counter of its own, with the gRPC rate limit's count and window, before it is
+authenticated, and answers 429 when that is used up; each RPC a tool call makes
+takes one unit of the gRPC rate limit. A request body must arrive within 30
+seconds or the request answers 408. Each tool call the endpoint runs emits one
+API Activity event, besides any record of the RPC it invokes; an exec's
+arguments are recorded only with `capture_exec_command`.
+
 ## Application URL publication
 
 See [Supervisor application listener](../../docs/how-it-works/gateways/configuration.mdx#supervisor-application-listener)
@@ -584,14 +750,15 @@ until the supervisor acknowledges the replacement. Hash inputs and encoding are
 shared with gateway-mediated routing in `openshell-core::app_listener`.
 
 Discovery accepts an explicit workspace or the existing all-workspaces selector;
-omission fails. Consumers of a finite grant open one watch per granted workspace
-and combine the resulting views, replacing only the updated workspace's routes.
-Workspace users retain role/scope/membership authorization for every requested
-workspace; all-workspaces access requires platform administration or a dedicated
-certificate grant. Discovery certificates carry `OU=discovery`, use the configured
-TLS client CA, and receive authority only through the operator-managed fingerprint
-mapping at `gateway.auth.discovery_grants_file`. They never become user/operator
-principals. Certificate expiry and grant removal are rechecked on active watches.
+omission fails. Consumers may combine separate workspace watches as query filters.
+Workspace users retain role/scope/membership authorization; all-workspaces access
+requires platform administration or a dedicated discovery identity.
+`gateway.mtls_auth.discovery_enabled` defaults to false. When enabled, verified
+client certificates with `OU=discovery` may read snapshots and watches across
+all workspaces, using the configured TLS client CA. They never become user/operator
+principals, even when discovery authentication is disabled. Active watches recheck
+certificate expiry. Certificate issuance and renewal use the same external
+management process as operator certificates.
 
 `gateway.auth.discovery.max_watches` (128) and `max_watches_per_principal` (64)
 bound concurrent watches per gateway process. Size these for the number of
@@ -609,3 +776,75 @@ Each refresh has the same ten-second deadline. Each workspace scan retains its
 4-MiB installation payload bound. Overflow and storage failures are errors, never
 partial successful views. A workspace-set change during collection requires a
 retry; this is not a cross-resource transactional snapshot.
+
+## Legacy sandbox logging compatibility
+
+`PushSandboxLogs` is deprecated but retains its original wire contract. Authenticated pushes or an accepted legacy supervisor allocate bounded gateway history; ordinary forwarding does not create buffers. An accepted legacy session starts with empty history so watches can subscribe before its first push, including after gateway restart or rollback. Gateway-origin records can join that history immediately. `GetSandboxLogs` and `WatchSandbox` prefer that history before routing to the owning dedicated or shared supervisor. Filtering happens after source selection. An accepted supervisor supporting log retrieval retires existing gateway history and fences late legacy writes; an accepted legacy supervisor reopens ingestion on rollback. Gateway history and supervisor history have separate cursor spaces and are not merged.
+
+The compatibility bus retains up to 2,000 log lines and 50 platform events per sandbox, limited to 1 MiB of encoded records per sandbox and 64 MiB per gateway. It shares records between replay and broadcast, limits concurrent stream readers to 64, rejects records over 32 KiB and reconciles deleted idle histories. Gateway-origin records join existing compatibility histories. Peer gateways route legacy ingestion and reads through the supervisor owner when one is available. With no owner, history remains on the receiving replica; it is not replicated or durable.
+
+Upgrade gateways before supervisors and roll back in reverse order. New supervisors do not use the deprecated ingestion RPC. Follow the [Windows migration](https://github.com/ai-openshell/windows/issues/1) before retiring compatibility support.
+
+## Sandbox logging metrics
+
+Gateway-origin sandbox logs and driver/platform events are forwarded to the owning
+supervisor. Supervisor-generated logs stay local to the supervisor. These metrics
+describe the bounded forwarding transport, which holds no sandbox history.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `openshell_log_forward_submitted_total{kind}` | Counter | Records offered, including enqueue rejections. |
+| `openshell_log_forward_submitted_bytes_total{kind}` | Counter | Encoded protobuf event bytes offered. |
+| `openshell_log_forward_records_total{kind,outcome,stage,code}` | Counter | Control-stream handoff or forwarding failure outcomes. |
+| `openshell_log_forward_sent_bytes_total{kind}` | Counter | Encoded event bytes handed to the supervisor control stream; not a receipt or storage guarantee. |
+| `openshell_log_forward_queue_wait_seconds{kind}` | Histogram | Queue wait for dequeued records. |
+| `openshell_log_forward_duration_seconds{kind,outcome}` | Histogram | Enqueue-to-terminal duration for attempted deliveries, including queue wait. |
+| `openshell_log_forward_queue_depth` | Gauge | Queued records across all sandboxes. |
+| `openshell_log_forward_in_flight` | Gauge | Active forwarding attempts. |
+| `openshell_log_forward_queue_capacity` | Gauge | Queue capacity, currently 64 records per gateway process. |
+| `openshell_log_forward_concurrency_limit` | Gauge | Forwarding concurrency limit, currently 8 per gateway process. |
+| `openshell_log_forward_dropped_total{reason}` | Counter | Compatibility counter for rejected or unconfirmed outcomes. Overlaps terminal outcomes. |
+
+`kind` is `log`, `event`, or `other`. `code` is the gRPC status name.
+`outcome="sent"` means the owning gateway accepted the record into its supervisor
+control-stream queue, its deprecated gateway history, or the provisioning journal. Local compatibility writes use `stage="legacy_buffer"`; remote owner handoffs use `stage="peer"`. It does not confirm supervisor receipt or storage. Records
+use the existing authenticated stream without a per-record acknowledgment or
+reverse relay. A remote owner is reached through an authenticated gateway-peer
+request; its response confirms queue admission only.
+
+`outcome="rejected"` covers validation, unavailable owners, full/closed queues,
+and shutdown. `outcome="unconfirmed"` covers peer transport failures, forwarding
+timeouts, or cancellation where queue admission may already have happened.
+The compatibility drop counter overlaps these failure outcomes. Compare sender
+handoffs with supervisor receipt, stored-record, and drop counters; do not add
+these overlapping counters as unique lost records.
+
+`stage` identifies `invalid_record`, `owner_lookup`, `peer`, `control_stream`,
+`legacy_buffer`, `provisioning_journal`, `journal`, `sandbox_deleted`, `no_owner`, `shutdown`, `oversize`, `not_started`, `queue_full`, `queue_closed`,
+`forward_timeout`, or `cancelled`. The compatibility drop counter's `reason`
+uses the same stage value for rejected and unconfirmed outcomes.
+
+Pre-session driver events are persisted directly to the provisioning journal.
+Database operation metrics classify its calls as
+`object_type="sandbox_provisioning_event"`, with operations `journal_append`,
+`journal_read`, `journal_pending`, and `journal_ack`.
+`openshell_provisioning_journal_events_total{outcome}` counts `retained` and
+`duplicate` observations; `openshell_provisioning_journal_trimmed_total` counts
+entries removed by append-time retention enforcement.
+`openshell_provisioning_journal_handoffs_total{outcome}` counts `synced`, `retry`,
+and `database_error` handoff outcomes. A `synced` handoff confirms supervisor
+disk persistence, unlike ordinary control-stream forwarding. A platform event
+which races with session loss can also reach the journal through the forwarding
+pipeline, using `stage="provisioning_journal"`; it is not counted as sent bytes
+to a supervisor.
+
+A forwarding failure fraction is:
+
+```promql
+sum(rate(openshell_log_forward_records_total{outcome!="sent"}[5m]))
+  / clamp_min(sum(rate(openshell_log_forward_records_total[5m])), 0.000001)
+```
+
+### Deprecated gateway history
+
+Only `PushSandboxLogs` ingestion creates compatibility buffers. `openshell_gateway_legacy_log_sandboxes` counts retained sandbox histories and `openshell_gateway_legacy_log_buffer_bytes` reports their encoded record bytes, excluding container and broadcast overhead. `openshell_gateway_legacy_log_records_total{kind}` counts retained log/event appends, and `openshell_gateway_legacy_log_reads_total{operation}` counts history/watch reads. `openshell_gateway_legacy_log_push_streams_total` counts opened ingestion streams. `openshell_gateway_legacy_log_dropped_total{reason}` counts oversize records and batch truncation; `openshell_gateway_legacy_log_evictions_total{reason}` counts whole histories evicted for `capacity` or retired on `upgrade`. These counters have no sandbox labels. Gateway buffers are memory-only; supervisor logging metrics describe the separate supervisor-owned path.

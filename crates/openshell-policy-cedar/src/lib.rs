@@ -25,8 +25,21 @@ pub use analysis::{AnalysisWarning, L7Endpoint, L7Enforcement, L7Protocol, Netwo
 pub use error::CedarEngineError;
 pub use limits::{
     MAX_POLICY_EXPRESSION_DEPTH, MAX_POLICY_NESTING, MAX_POLICY_SOURCE_BYTES,
-    MAX_REQUEST_FIELD_BYTES,
+    MAX_REQUEST_FIELD_BYTES, with_stack,
 };
+
+/// The stack that loading `src` needs, after checking its source bounds.
+///
+/// Callers that parse or compile policy text outside the engine run that work
+/// with at least this much stack; see [`with_stack`].
+///
+/// # Errors
+///
+/// Returns an error if `src` is over [`MAX_POLICY_SOURCE_BYTES`],
+/// [`MAX_POLICY_NESTING`], or [`MAX_POLICY_EXPRESSION_DEPTH`].
+pub fn load_stack_for(src: &str) -> Result<usize, CedarEngineError> {
+    Ok(limits::check_policy_source(src)?.load_stack())
+}
 pub use token_grants::{
     Handling, ProviderEndpoint, ProviderPolicy, RuleLocation, RuleMatcher,
     TOKEN_GRANT_OWNER_ANNOTATION, TokenGrantRules, UntranslatedRule, ValueMatcher,
@@ -394,7 +407,7 @@ impl CedarEngine {
         // Bounded before parsing, so every recursion below fits the stack
         // sized from the bound, which is grown when the caller's is smaller.
         let shape = limits::check_policy_source(policy_src)?;
-        limits::with_stack(shape.load_stack(), || Self::load(policy_src, shape))
+        with_stack(shape.load_stack(), || Self::load(policy_src, shape))
     }
 
     fn load(policy_src: &str, shape: SourceShape) -> Result<Self, CedarEngineError> {
@@ -450,6 +463,12 @@ impl CedarEngine {
     #[must_use]
     pub fn has_network_permits(&self) -> bool {
         !self.analysis.network_permits.is_empty()
+    }
+
+    /// Whether a deciding policy reads HTTP query parameters.
+    #[must_use]
+    pub fn reads_http_query(&self) -> bool {
+        !self.analysis.query_keys.is_empty()
     }
 
     /// Returns the `NetworkConnect` hosts and host globs eligible for policy DNS.
@@ -607,7 +626,7 @@ impl CedarEngine {
                 names_endpoint: false,
             });
         }
-        limits::with_stack(self.shape.eval_stack(longest), || {
+        with_stack(self.shape.eval_stack(longest), || {
             self.authorize_network_unchecked(request)
         })
     }
@@ -700,9 +719,13 @@ impl CedarEngine {
     /// decision is computed for the deciding policies (every policy but the
     /// staged ones) and, when the endpoint has staged policies, with them.
     ///
+    /// Only permits whose resolved protocol uses the request transport can
+    /// contribute a decision or an evaluation error. WebSocket upgrades and
+    /// messages share one transport. All other HTTP requests share the other.
+    ///
     /// A request the proxy parsed as GraphQL (`graphql_request`) on a
-    /// `graphql` or `websocket-graphql` path is decided without the permits
-    /// attached to other paths of the endpoint that neither read a
+    /// `graphql` or `websocket-graphql` path is decided without the
+    /// permits attached to other paths of the endpoint that neither read a
     /// `graphql_*` field nor test `resource.protocol`, as a YAML GraphQL
     /// endpoint is authoritative for the requests it parses. Forbids always
     /// apply. A host with an empty DNS label is denied without evaluation,
@@ -717,8 +740,8 @@ impl CedarEngine {
     /// policy set, [`MAX_QUERY_POLICY_EVALUATIONS`] allow, and another
     /// [`CedarEngineError`] if the request cannot be represented in the
     /// loaded schema, or if Cedar reports an error while evaluating any
-    /// deciding policy. Errors in the staged comparison are logged without
-    /// changing the enforced decision.
+    /// deciding policy that is not excluded. Errors in the staged comparison
+    /// are logged without changing the enforced decision.
     pub fn evaluate_l7(
         &self,
         request: &HttpRequestInput,
@@ -732,7 +755,7 @@ impl CedarEngine {
                 staged: None,
             });
         }
-        limits::with_stack(self.shape.eval_stack(longest), || {
+        with_stack(self.shape.eval_stack(longest), || {
             self.evaluate_l7_unchecked(request)
         })
     }
@@ -743,6 +766,7 @@ impl CedarEngine {
     ) -> Result<L7Evaluation, CedarEngineError> {
         let endpoint = self.l7_endpoint_at(&request.host, request.port, &request.endpoint_path);
         let protocol = endpoint.map_or("", |endpoint| endpoint.protocol.as_str());
+        let websocket = endpoint.is_some_and(|endpoint| endpoint.protocol.is_websocket());
         let query = QueryCombinations::new(
             &request.query,
             &self.analysis.query_keys,
@@ -765,7 +789,12 @@ impl CedarEngine {
             })
             .flatten();
         let excluded = |id: &PolicyId| {
-            graphql.is_some_and(|exclusion| exclusion.excludes(&self.analysis.http_permits, id))
+            self.analysis
+                .http_permits
+                .get(id)
+                .is_some_and(|permit| !permit.applies_to_transport(websocket))
+                || graphql
+                    .is_some_and(|exclusion| exclusion.excludes(&self.analysis.http_permits, id))
         };
         let decision = self.decide_l7(
             &self.deciding_policies,
@@ -1307,6 +1336,18 @@ mod tests {
         all: PolicySet,
     }
 
+    /// Whether `policy` is a permit that does not apply to the transport.
+    fn crosses_transport(
+        analysis: &PolicyAnalysis,
+        policy: &cedar_policy::Policy,
+        websocket: bool,
+    ) -> bool {
+        analysis
+            .http_permits
+            .get(policy.id())
+            .is_some_and(|permit| !permit.applies_to_transport(websocket))
+    }
+
     /// Builds the per-path copies as the engine once did.
     fn copied_sets(engine: &CedarEngine) -> HashMap<(String, u16, String), CopiedSets> {
         let analysis = &engine.analysis;
@@ -1382,9 +1423,20 @@ mod tests {
                     })
             })
             .flatten();
+        let websocket = endpoint.is_some_and(|endpoint| endpoint.protocol.is_websocket());
+        let applicable_permits = |policies: &PolicySet| {
+            PolicySet::from_policies(
+                policies
+                    .policies()
+                    .filter(|policy| !crosses_transport(&engine.analysis, policy, websocket))
+                    .cloned(),
+            )
+            .unwrap()
+        };
         let (deciding, all) = sets.map_or((&engine.deciding_policies, &engine.policies), |sets| {
             (&sets.deciding, &sets.all)
         });
+        let (deciding, all) = (&applicable_permits(deciding), &applicable_permits(all));
         let decision = engine.decide_l7(deciding, request, protocol, &query, &|_| false)?;
         let staged = if endpoint.is_some_and(|endpoint| endpoint.staged) {
             QueryCombinations::new(
