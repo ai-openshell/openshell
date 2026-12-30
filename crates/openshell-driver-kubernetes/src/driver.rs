@@ -5983,11 +5983,13 @@ impl KubernetesComputeDriver {
             )
             .await;
             if desired_running && availability == SandboxRuntimeControlAvailability::Unavailable {
-                // A warm claim ends its bootstrap while a rejected configuration
-                // waits for a repair, so the supervisor can still refuse the
-                // launch after it. Back in its bootstrap, the sandbox keeps the
-                // reason and is then removed like any create that fails. Read
-                // after the availability, this cannot miss the refusal.
+                // The supervisor can refuse a launch whose bootstrap already
+                // ended: a warm claim ends it while a rejected configuration
+                // waits for a repair, and the task that completes a create can
+                // complete a restart that follows at once. Back in its
+                // bootstrap, the sandbox keeps the reason and is then cleaned
+                // up like any launch that fails. Read after the availability,
+                // this cannot miss the refusal.
                 let (supervisor, refusal) = sandbox_runtime_supervisor_generation(
                     &self.client,
                     self.shared_supervisor.as_ref(),
@@ -6000,12 +6002,17 @@ impl KubernetesComputeDriver {
                     // The Pod could not be read. The next pass tries again.
                     continue;
                 }
-                if refusal.is_some() && warm_pool::runs_claimed_generation(&object) {
-                    self.patch_sandbox_runtime_bootstrap(
-                        &lookup_api,
-                        &object,
-                        sandbox_runtime_bootstrap_reopening_patch,
-                    )
+                if refusal.is_some() {
+                    // A failed create is deleted, a failed restart suspended.
+                    // Only the first launch of a sandbox has no user data.
+                    let operation = if warm_pool::runs_claimed_generation(&object) {
+                        "create"
+                    } else {
+                        "restart"
+                    };
+                    self.patch_sandbox_runtime_bootstrap(&lookup_api, &object, |version| {
+                        sandbox_runtime_bootstrap_reopening_patch(version, operation)
+                    })
                     .await;
                     continue;
                 }
@@ -6495,7 +6502,7 @@ impl KubernetesComputeDriver {
         &self,
         lookup_api: &AgentSandboxApi,
         object: &DynamicObject,
-        patch: fn(&str) -> serde_json::Value,
+        patch: impl FnOnce(&str) -> serde_json::Value,
     ) {
         let (Some(name), Some(resource_version)) = (
             object.metadata.name.as_deref(),
@@ -6849,12 +6856,15 @@ fn sandbox_runtime_bootstrap_completion_patch(resource_version: &str) -> serde_j
     })
 }
 
-fn sandbox_runtime_bootstrap_reopening_patch(resource_version: &str) -> serde_json::Value {
+fn sandbox_runtime_bootstrap_reopening_patch(
+    resource_version: &str,
+    operation: &str,
+) -> serde_json::Value {
     serde_json::json!({
         "metadata": {
             "resourceVersion": resource_version,
             "annotations": sandbox_runtime_bootstrap_claim(
-                "create",
+                operation,
                 SandboxRuntimeBootstrapPhase::Released,
                 None,
             ),
