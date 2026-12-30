@@ -12,6 +12,242 @@ fn peer(runtime: &ComputeRuntime, driver: SharedComputeDriver) -> ComputeRuntime
 }
 
 #[tokio::test]
+async fn create_cancelled_during_archive_preparation_is_proven_unsent() {
+    let driver = ControlledDriver::new();
+    driver.set_delete_outcome(ControlledDeleteOutcome::Ok(false));
+    let mut runtime = test_runtime(driver.clone()).await;
+    let other = peer(&runtime, driver.clone());
+    let mut sandbox = sandbox_record("sb-marker", "marker", SandboxPhase::Provisioning);
+    sandbox.status.as_mut().unwrap().provisioning =
+        Some(provisioning_deadline::new_preparation_record(
+            openshell_core::time::now_ms(),
+            1800,
+            300_000,
+        ));
+    let root = tempfile::tempdir().unwrap();
+    let upload = stage_create_test_upload(&mut runtime, &mut sandbox, root.path());
+    let preparing = runtime.rootfs_tar_staging.pause_dispatch();
+    let creating = runtime.clone();
+    let create = tokio::spawn(async move { creating.create_sandbox(sandbox, None, false).await });
+    tokio::time::timeout(Duration::from_secs(3), preparing.notified())
+        .await
+        .unwrap();
+    runtime.prepare_lifecycle_shutdown().await;
+    assert!(create.await.unwrap().is_err());
+    assert_eq!(driver.create_calls.load(Ordering::SeqCst), 0);
+    wait_driver_pending(&runtime, "sb-marker", false).await;
+    other.delete_sandbox("default", "marker").await.unwrap();
+    assert!(
+        other
+            .store
+            .get_message::<Sandbox>("sb-marker")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while upload.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn local_restore_continues_past_a_long_lived_lease_and_rechecks_deferred_intent() {
+    for stop_deferred in [false, true] {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime_with_gateway_managed_lifecycle(driver.clone(), "local").await;
+        let other = peer(&runtime, driver.clone());
+        for (id, name) in [("a-contended", "contended"), ("b-free", "free")] {
+            runtime
+                .store
+                .put_message(&sandbox_record(id, name, SandboxPhase::Ready))
+                .await
+                .unwrap();
+        }
+        let held = other.lifecycle_guard("a-contended").await.unwrap();
+        let restoring = runtime.clone();
+        let restore = tokio::spawn(async move { restoring.start_persisted_sandboxes().await });
+        // The held lease has a 30-second TTL and keeps renewing; the free
+        // sandbox must start before the 10-second request admission budget.
+        tokio::time::timeout(Duration::from_secs(2), driver.start_started.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            driver.start_requests(),
+            vec![("b-free".into(), "free".into())]
+        );
+        if stop_deferred {
+            runtime
+                .store
+                .update_message_cas::<Sandbox, _>("a-contended", 0, |sandbox| {
+                    sandbox.set_phase(SandboxPhase::Stopped as i32);
+                })
+                .await
+                .unwrap();
+        }
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), restore)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(driver.start_calls(), if stop_deferred { 1 } else { 2 });
+    }
+}
+
+#[tokio::test]
+async fn abandoned_start_monitor_retains_the_owned_execution_deadline() {
+    let driver = ControlledDriver::new();
+    driver.block_start();
+    let runtime = test_runtime(driver.clone()).await;
+    let peer_driver = ControlledDriver::new();
+    let other = peer(&runtime, peer_driver.clone());
+    let mut sandbox = sandbox_record(
+        "sb-owned-deadline",
+        "owned-deadline",
+        SandboxPhase::Starting,
+    );
+    sandbox.status.as_mut().unwrap().provisioning = Some(provisioning_deadline::new_record(
+        openshell_core::time::now_ms(),
+        5_000,
+    ));
+    runtime.store.put_message(&sandbox).await.unwrap();
+    let guard = runtime.lifecycle_guard(sandbox.object_id()).await.unwrap();
+    let owned = sandbox.clone();
+    let recovering = runtime.clone();
+    let monitor = tokio::spawn(async move {
+        let call = recovering.driver.call_owned(
+            openshell_otel::rpc::START_SANDBOX,
+            Some(owned.object_id()),
+            |driver| async move {
+                driver
+                    .start_sandbox(Request::new(StartSandboxRequest::default()))
+                    .await
+            },
+        );
+        provisioning_operation::RECOVERY_DEADLINE
+            .scope(
+                tokio::time::Instant::now() + Duration::from_millis(300),
+                recovering.await_provisioning_operation(&owned, call),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), driver.start_started.notified())
+        .await
+        .unwrap();
+    monitor.abort();
+    let _ = monitor.await;
+    let pending = wait_driver_pending(&runtime, sandbox.object_id(), true).await;
+    drop(guard);
+    wait_lifecycle_released(&runtime, sandbox.object_id()).await;
+    assert!(provisioning_deadline::driver_operation_pending(
+        &runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .unwrap()
+    ));
+    other.recover_lifecycle_transitions(false).await.unwrap();
+    let settled = wait_driver_pending(&other, sandbox.object_id(), false).await;
+    assert!(provisioning_operation::same_operation(&pending, &settled));
+    assert_eq!(driver.start_calls(), 1);
+    assert_eq!(peer_driver.start_calls(), 1);
+}
+
+#[tokio::test]
+async fn background_start_retains_its_recorded_deadline_after_the_sweep_moves_on() {
+    let driver = ControlledDriver::new();
+    driver.block_start();
+    let runtime = test_runtime(driver.clone()).await;
+    let other = peer(&runtime, driver.clone());
+    let mut sandbox = sandbox_record("sb-slow-start", "slow-start", SandboxPhase::Starting);
+    sandbox.status.as_mut().unwrap().provisioning = Some(provisioning_deadline::new_record(
+        openshell_core::time::now_ms(),
+        5_000,
+    ));
+    runtime.store.put_message(&sandbox).await.unwrap();
+    runtime
+        .recover_lifecycle_transitions_with_budgets(
+            false,
+            Duration::from_millis(50),
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(driver.start_calls(), 1);
+    assert!(
+        other
+            .try_lifecycle_guard(sandbox.object_id())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    driver.release_start();
+    wait_driver_pending(&runtime, sandbox.object_id(), false).await;
+    wait_lifecycle_released(&runtime, sandbox.object_id()).await;
+}
+
+#[tokio::test]
+async fn slow_recovered_delete_keeps_ownership_and_completes_after_the_sweep_moves_on() {
+    let driver = ControlledDriver::new();
+    *driver.delete_delay.lock().unwrap() = Some(Duration::from_secs(12));
+    let runtime = test_runtime(driver.clone()).await;
+    let other = peer(&runtime, driver.clone());
+    for (id, name, phase) in [
+        ("a-slow", "slow", SandboxPhase::Deleting),
+        ("b-next", "next", SandboxPhase::Stopping),
+    ] {
+        runtime
+            .store
+            .put_message(&sandbox_record(id, name, phase))
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(
+        Duration::from_secs(11),
+        runtime.recover_lifecycle_transitions(false),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        driver.stop_calls(),
+        1,
+        "later transitions must not wait for DELETE completion"
+    );
+    assert_eq!(driver.delete_calls(), 1);
+    assert!(
+        other.try_lifecycle_guard("a-slow").await.unwrap().is_none(),
+        "background DELETE must keep its lease"
+    );
+    other.recover_lifecycle_transitions(false).await.unwrap();
+    assert_eq!(
+        driver.delete_calls(),
+        1,
+        "a later sweep must not submit a duplicate DELETE"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runtime
+            .store
+            .get_message::<Sandbox>("a-slow")
+            .await
+            .unwrap()
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(driver.delete_calls(), 1);
+}
+
+#[tokio::test]
 async fn create_cancelled_before_first_poll_releases_its_pending_operation() {
     let driver = ControlledDriver::new();
     driver.set_delete_outcome(ControlledDeleteOutcome::Ok(false));
@@ -215,8 +451,12 @@ async fn stalled_recovery_preserves_transition_and_does_not_block_later_work() {
             .unwrap();
     }
     tokio::time::timeout(
-        LIFECYCLE_RECOVERY_TIMEOUT + Duration::from_secs(3),
-        runtime.recover_lifecycle_transitions(false),
+        Duration::from_secs(3),
+        runtime.recover_lifecycle_transitions_with_budgets(
+            false,
+            Duration::from_millis(50),
+            Duration::from_millis(150),
+        ),
     )
     .await
     .unwrap()
@@ -671,14 +911,18 @@ async fn graceful_shutdown_hands_off_an_automatic_restart_with_its_operation_ide
     for ready in [false, true] {
         let driver = ControlledDriver::new();
         driver.block_start();
-        let runtime = test_runtime(driver.clone()).await;
+        let mut runtime = test_runtime(driver.clone()).await;
+        enable_runtime_identity_binding(&mut runtime);
+        driver.set_runtime_identity("replacement-runtime");
         let other_driver = ControlledDriver::new();
+        other_driver.set_runtime_identity("replacement-runtime");
         let other = peer(&runtime, other_driver.clone());
         let mut sandbox = sandbox_record(
             "sb-restart-handoff",
             "restart-handoff",
             SandboxPhase::Starting,
         );
+        set_compute_runtime_binding(&mut sandbox, "old-runtime");
         sandbox.spec = Some(SandboxSpec {
             restart_policy: SandboxRestartPolicy::Always as i32,
             ..Default::default()
@@ -726,6 +970,10 @@ async fn graceful_shutdown_hands_off_an_automatic_restart_with_its_operation_ide
             "replacement START must not replay the old STOP"
         );
         assert_eq!(other_driver.start_calls(), 1);
+        assert_eq!(
+            sandbox_compute_runtime_identity(&recovered),
+            "replacement-runtime"
+        );
         assert!(provisioning_operation::same_operation(&owned, &recovered));
         assert_eq!(
             sandbox_runtime_generation(&owned),

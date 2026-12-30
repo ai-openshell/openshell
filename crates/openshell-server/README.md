@@ -869,9 +869,13 @@ and archive protection.
 
 Automatic restarts record replacement START intent before dispatch so peers
 replay that stage with the same operation and runtime generation, including
-after readiness, without stopping the replacement. Recovery bounds each
-transition attempt to 10 seconds and retains timed-out transitions for retry.
-Local startup waits for contended claims and rechecks persisted running intent.
+after readiness, without stopping the replacement. A sweep waits up to 10
+seconds per transition, then lets its claimed worker continue in the background
+within a separate five-minute execution budget, extended when needed to honor
+a persisted START deadline. Ownership loss still cancels driver work;
+execution timeout retains the transition for retry. Later sweeps
+skip its live claim. Local startup queues contended candidates behind the other
+sandboxes and rechecks persisted running intent on each retry.
 
 Gateway shutdown closes admission, interrupts local driver calls, and releases
 remote-compute claims before draining connections. Recovery periodically retries

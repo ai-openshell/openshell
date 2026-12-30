@@ -276,7 +276,12 @@ mod traced_driver {
         {
             let span = self.span(rpc, sandbox_id);
             let claim = sandbox_id.and_then(|id| self.claim_for(id));
-            let operation = openshell_otel::trace_rpc(span, call(self.inner.clone()));
+            let operation = async {
+                if rpc.operation == openshell_otel::rpc::CREATE_SANDBOX.operation {
+                    super::provisioning_operation::DispatchEvidence::submitted();
+                }
+                openshell_otel::trace_rpc(span, call(self.inner.clone())).await
+            };
             if let Some(claim) = claim {
                 claim.run(operation).await
             } else {
@@ -646,6 +651,7 @@ async fn wait_for_startup(
 /// Interval between store-vs-backend reconciliation sweeps.
 const RECONCILE_INTERVAL: Duration = Duration::from_mins(1);
 const LIFECYCLE_RECOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+const LIFECYCLE_RECOVERY_EXECUTION_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// Restart intents live in sandbox rows. A lightweight holder-only scan makes
 /// cross-replica writes and lost wakeups recover without changing the general
@@ -2356,30 +2362,36 @@ impl ComputeRuntime {
             spec.await_main_process_attachment = await_main_process_attachment;
             spec.launch_authentication = launch_authentication.unwrap_or_default();
         }
+        let create_driver = self.driver.clone();
+        let create_id = sandbox.object_id().to_string();
         let result = Box::pin(self.await_provisioning_operation_kind(
             &sandbox,
             DriverOperationKind::Create,
-            self.driver.call_owned(
-                openshell_otel::rpc::CREATE_SANDBOX,
-                Some(sandbox.object_id()),
-                move |driver| async move {
-                    // The owned task keeps this input through monitor or
-                    // caller cancellation. A crash leaves its sweep marker.
-                    if let Some(staged) = staged.as_mut() {
-                        staged.prepare_dispatch().await?;
-                        staged.disarm();
-                    }
-                    let response = driver
-                        .create_sandbox(Request::new(CreateSandboxRequest {
-                            sandbox: Some(driver_sandbox),
-                        }))
-                        .await;
-                    if let Some(staged) = staged.as_mut() {
-                        staged.finish_driver_operation(response.is_ok()).await;
-                    }
-                    response
-                },
-            ),
+            async move {
+                // Archive preparation is local work, not CREATE submission.
+                // Its cancellation must not leave the durable operation pending.
+                if let Some(staged) = staged.as_mut() {
+                    staged.prepare_dispatch().await?;
+                    staged.disarm();
+                }
+                let response = create_driver
+                    .call_owned(
+                        openshell_otel::rpc::CREATE_SANDBOX,
+                        Some(&create_id),
+                        move |driver| async move {
+                            driver
+                                .create_sandbox(Request::new(CreateSandboxRequest {
+                                    sandbox: Some(driver_sandbox),
+                                }))
+                                .await
+                        },
+                    )
+                    .await;
+                if let Some(staged) = staged.as_mut() {
+                    staged.finish_driver_operation(response.is_ok()).await;
+                }
+                response
+            },
         ))
         .await;
         let (response, owned) = match result {
@@ -5022,14 +5034,17 @@ impl ComputeRuntime {
             return self.recover_pending_sandbox_updates().await;
         }
 
-        let sandbox_ids = self.list_persisted_sandbox_ids("gateway startup").await?;
+        let mut sandbox_ids: std::collections::VecDeque<_> = self
+            .list_persisted_sandbox_ids("gateway startup")
+            .await?
+            .into();
 
         let mut started = 0usize;
         let mut recovered = 0usize;
         let mut missing = 0usize;
         let mut failed = 0usize;
 
-        for sandbox_id in sandbox_ids {
+        while let Some(sandbox_id) = sandbox_ids.pop_front() {
             // Live work in this process already owns result handling. A
             // releasing database lease has no strong local owner and must
             // instead be waited out by the one-time restore pass below.
@@ -5053,10 +5068,15 @@ impl ComputeRuntime {
             {
                 continue;
             }
-            let lifecycle_guard = self
-                .lifecycle_guard(&sandbox_id)
+            let Some(lifecycle_guard) = self
+                .try_lifecycle_guard(&sandbox_id)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| error.to_string())?
+            else {
+                sandbox_ids.push_back(sandbox_id);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
             let sandbox = match self.store.get_message::<Sandbox>(&sandbox_id).await {
                 Ok(Some(sandbox)) => sandbox,
                 Ok(None) => continue,
@@ -5337,12 +5357,19 @@ impl ComputeRuntime {
     }
 
     async fn recover_lifecycle_transitions(&self, include_settled: bool) -> Result<(), String> {
-        Box::pin(self.recover_lifecycle_transitions_inner(include_settled)).await
+        Box::pin(self.recover_lifecycle_transitions_with_budgets(
+            include_settled,
+            LIFECYCLE_RECOVERY_TIMEOUT,
+            LIFECYCLE_RECOVERY_EXECUTION_TIMEOUT,
+        ))
+        .await
     }
 
-    async fn recover_lifecycle_transitions_inner(
+    async fn recover_lifecycle_transitions_with_budgets(
         &self,
         include_settled: bool,
+        wait_budget: Duration,
+        execution_budget: Duration,
     ) -> Result<(), String> {
         let sandbox_ids = self
             .list_persisted_sandbox_ids("lifecycle recovery")
@@ -5382,21 +5409,66 @@ impl ComputeRuntime {
             else {
                 continue;
             };
-            if let Ok(result) = tokio::time::timeout(
-                LIFECYCLE_RECOVERY_TIMEOUT,
-                Box::pin(self.recover_lifecycle_transition(&sandbox_id, &lifecycle_guard)),
-            )
-            .await
-            {
-                result?;
-            } else {
-                if let Some(claim) = lifecycle_guard.claim.as_ref() {
-                    claim.stop();
+            // Do not shorten a persisted preparation/admission deadline for
+            // START. Other transitions use the bounded service budget.
+            let start_budget = candidate
+                .as_ref()
+                .filter(|sandbox| {
+                    matches!(
+                        SandboxPhase::try_from(sandbox.phase()),
+                        Ok(SandboxPhase::Starting
+                            | SandboxPhase::Provisioning
+                            | SandboxPhase::Ready)
+                    )
+                })
+                .and_then(|sandbox| sandbox.status.as_ref()?.provisioning.as_ref())
+                .and_then(|record| {
+                    provisioning_deadline::ProvisioningDeadline::from_record(record).ok()
+                })
+                .and_then(|deadline| deadline.deadline_at_ms())
+                .map(|deadline| {
+                    Duration::from_millis(
+                        u64::try_from(deadline.saturating_sub(openshell_core::time::now_ms()))
+                            .unwrap_or_default(),
+                    )
+                })
+                .unwrap_or_default();
+            let operation_budget = execution_budget.max(start_budget);
+            let recovering = self.clone();
+            let id = sandbox_id.clone();
+            let mut recovery = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + operation_budget;
+                // Owned provisioning work captures this deadline before it
+                // detaches from its monitor, preserving late known responses
+                // while bounding how long it may retain lifecycle ownership.
+                let result = provisioning_operation::RECOVERY_DEADLINE.scope(
+                    deadline,
+                    tokio::time::timeout_at(deadline,
+                        Box::pin(recovering.recover_lifecycle_transition(&id, &lifecycle_guard))),
+                ).await;
+                if let Ok(result) = result {
+                    result
+                } else {
+                    if let Some(claim) = lifecycle_guard.claim.as_ref() {
+                        claim.stop();
+                    }
+                    warn!(sandbox_id = id, "Sandbox lifecycle recovery exceeded its execution deadline; retaining transition for retry");
+                    Ok(())
                 }
-                warn!(
-                    sandbox_id,
-                    "Sandbox lifecycle recovery timed out; retaining transition for retry"
-                );
+            }.in_current_span());
+            match tokio::time::timeout(wait_budget, &mut recovery).await {
+                Ok(Ok(result)) => result?,
+                Ok(Err(error)) => {
+                    warn!(sandbox_id, %error, "Sandbox lifecycle recovery worker failed");
+                }
+                Err(_) => {
+                    // Dropping the JoinHandle detaches the bounded owner, not
+                    // the driver call from its lease. Later sweeps skip it.
+                    info!(
+                        sandbox_id,
+                        "Sandbox lifecycle recovery continues in background"
+                    );
+                }
             }
         }
         Ok(())
@@ -12042,6 +12114,7 @@ mod tests {
         delete_started: Notify,
         delete_release: Semaphore,
         delete_blocked: AtomicBool,
+        delete_delay: TestMutex<Option<Duration>>,
         delete_calls: AtomicUsize,
         delete_requests: TestMutex<Vec<(String, String)>>,
         delete_outcome: TestMutex<ControlledDeleteOutcome>,
@@ -12094,6 +12167,7 @@ mod tests {
                 delete_started: Notify::new(),
                 delete_release: Semaphore::new(0),
                 delete_blocked: AtomicBool::new(false),
+                delete_delay: TestMutex::new(None),
                 delete_calls: AtomicUsize::new(0),
                 delete_requests: TestMutex::new(Vec::new()),
                 delete_outcome: TestMutex::new(ControlledDeleteOutcome::Ok(true)),
@@ -12560,6 +12634,10 @@ mod tests {
                     .await
                     .expect("delete release semaphore closed")
                     .forget();
+            }
+            let delay = *self.delete_delay.lock().unwrap();
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
             }
             let outcome = self
                 .delete_outcome

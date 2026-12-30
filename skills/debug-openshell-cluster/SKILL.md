@@ -1438,6 +1438,12 @@ next reconciliation pass. If restart still loses its supervisor, compare the
 Sandbox and Pod UIDs and identify which gateway or external driver process
 performed cleanup; the local mutation gate does not coordinate separate processes.
 
+A same-generation START retry adopts a verified Ready replacement after its
+bootstrap marker is cleared. If recovery reports `cannot verify the running
+start generation`, compare the recorded workload and supervisor UIDs with the
+live Pods and inspect their readiness and control dependencies. Recovery leaves
+that running replacement intact when these checks fail or cannot complete.
+
 Find the Sandbox resource by its workspace and sandbox labels. New shared-mode
 Sandbox resources and managed namespaces use hashed names. Managed namespaces
 also carry the workspace label. The driver checks the hashed and legacy names

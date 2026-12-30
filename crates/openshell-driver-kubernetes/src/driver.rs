@@ -4908,6 +4908,66 @@ impl KubernetesComputeDriver {
         span_status.finish(result)
     }
 
+    async fn adopt_ready_runtime_generation(
+        &self,
+        sandbox_id: &str,
+        object: &DynamicObject,
+    ) -> Result<String, KubernetesDriverError> {
+        if object.metadata.deletion_timestamp.is_some() {
+            return Err(KubernetesDriverError::Precondition(
+                "cannot adopt a deleting sandbox generation".into(),
+            ));
+        }
+        let namespace = object.metadata.namespace.as_deref().ok_or_else(|| {
+            KubernetesDriverError::Precondition("sandbox has no namespace".into())
+        })?;
+        let name = object
+            .metadata
+            .name
+            .as_deref()
+            .ok_or_else(|| KubernetesDriverError::Precondition("sandbox has no name".into()))?;
+        let (control, (workload, pod), supervisor) = tokio::join!(
+            generation_control_availability(
+                &self.client,
+                self.shared_supervisor.as_ref(),
+                namespace,
+                sandbox_id,
+                object
+            ),
+            sandbox_runtime_workload_pod(&self.client, namespace, name, object),
+            sandbox_runtime_supervisor_generation_matches(
+                &self.client,
+                namespace,
+                sandbox_id,
+                object
+            ),
+        );
+        if control != SandboxRuntimeControlAvailability::Available
+            || workload != SandboxRuntimeControlAvailability::Available
+            || supervisor != SandboxRuntimeControlAvailability::Available
+            || !pod.as_ref().is_some_and(|pod| {
+                sandbox_runtime_control_availability_from_pod(pod)
+                    == SandboxRuntimeControlAvailability::Available
+            })
+        {
+            return Err(KubernetesDriverError::Precondition(
+                "cannot verify the running start generation; refusing to replace it during recovery".into(),
+            ));
+        }
+        let uid = object
+            .metadata
+            .uid
+            .as_deref()
+            .ok_or_else(|| KubernetesDriverError::Precondition("sandbox has no UID".into()))?;
+        let supervisor = match supervisor_placement(object)? {
+            SupervisorPlacement::Dedicated => {
+                required_sandbox_annotation(object, ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID)?
+            }
+            SupervisorPlacement::Shared { route } => route,
+        };
+        Ok(kubernetes_runtime_identity(namespace, uid, &supervisor))
+    }
+
     #[allow(clippy::similar_names)]
     async fn start_sandbox_runtime_generation(
         &self,
@@ -4939,6 +4999,16 @@ impl KubernetesComputeDriver {
         self.admit_stored_resources(&object)
             .await
             .map_err(admission_error)?;
+        // A retry of the same transition can arrive after reconciliation has
+        // removed its bootstrap marker. Adopt the verified live generation;
+        // fresh authentication alone must never restart that replacement.
+        if sandbox_runtime_generation(&object) == Some(generation.as_str())
+            && !sandbox_runtime_bootstrap_in_progress(&object)
+            && sandbox_runtime_should_run(&object)
+            && sandbox_runtime_runtime_is_ready(&object)
+        {
+            return Box::pin(self.adopt_ready_runtime_generation(sandbox_id, &object)).await;
+        }
         if sandbox_runtime_bootstrap_in_progress(&object) {
             let phase = sandbox_runtime_bootstrap_phase(&object);
             if phase != Some(SandboxRuntimeBootstrapPhase::Suspending)

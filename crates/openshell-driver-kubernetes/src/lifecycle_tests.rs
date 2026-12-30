@@ -105,6 +105,102 @@ mod sandbox_deletion {
 mod lifecycle_reconciliation {
     use super::*;
 
+    #[tokio::test]
+    async fn completed_start_retry_adopts_only_the_verified_ready_generation() {
+        for version in [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1] {
+            for case in [
+                "valid",
+                "workload-replaced",
+                "supervisor-replaced",
+                "resource-replaced",
+                "read-error",
+                "deleting",
+            ] {
+                let mut object = restarted_snapshot(version);
+                object["metadata"]["generation"] = serde_json::json!(2);
+                if case == "deleting" {
+                    object["metadata"]["deletionTimestamp"] =
+                        serde_json::json!("2026-12-30T12:00:00Z");
+                }
+                let annotations = object["metadata"]["annotations"].as_object_mut().unwrap();
+                for key in [
+                    ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING,
+                    ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION,
+                    ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_PHASE,
+                    ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_STARTED_AT,
+                ] {
+                    annotations.remove(key);
+                }
+                annotations.insert(
+                    ANNOTATION_SANDBOX_RUNTIME_GENERATION.into(),
+                    serde_json::json!("generation-1"),
+                );
+                annotations.insert(
+                    ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID.into(),
+                    serde_json::json!("workload-uid"),
+                );
+                object["status"] = serde_json::json!({"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}]});
+                let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let requests = recorded.clone();
+                let service = tower::service_fn(
+                    move |request: http::Request<kube::client::Body>| {
+                        assert_eq!(
+                            request.method(),
+                            http::Method::GET,
+                            "same-generation recovery must not suspend or replace resources"
+                        );
+                        requests
+                            .lock()
+                            .unwrap()
+                            .push(request.uri().path().to_string());
+                        let path = request.uri().path();
+                        let mut code = http::StatusCode::OK;
+                        let body = if path.ends_with("/sandboxes") {
+                            serde_json::json!({"apiVersion": format!("{SANDBOX_GROUP}/{version}"), "kind": "SandboxList", "items": [object.clone()]})
+                        } else if path.ends_with("/pods/sandbox-cr") {
+                            if case == "read-error" {
+                                code = http::StatusCode::INTERNAL_SERVER_ERROR;
+                            }
+                            serde_json::json!({"apiVersion":"v1", "kind":"Pod", "metadata":{"name":"sandbox-cr", "uid":if case == "workload-replaced" {"replacement"} else {"workload-uid"}}, "status":{"phase":"Running", "conditions":[{"type":"Ready","status":"True"}]}})
+                        } else if path.ends_with("/pods/os-supervisor-sandbox-1") {
+                            serde_json::json!({"apiVersion":"v1", "kind":"Pod", "metadata":{"name":"os-supervisor-sandbox-1", "uid":if case == "supervisor-replaced" {"replacement"} else {"new-supervisor-uid"}}, "status":{"phase":"Running", "conditions":[{"type":"Ready","status":"True"}]}})
+                        } else if path.contains("/services/") {
+                            serde_json::json!({"apiVersion":"v1", "kind":"Service", "metadata":{"name":"boundary"}})
+                        } else if path.contains("/networkpolicies/") {
+                            serde_json::json!({"apiVersion":"networking.k8s.io/v1", "kind":"NetworkPolicy", "metadata":{"name":"fence"}})
+                        } else {
+                            panic!("unexpected adoption request {path}");
+                        };
+                        async move { Ok::<_, std::convert::Infallible>(kube_test_response(code, body)) }
+                    },
+                );
+                let mut driver = test_driver(Client::new(service, "openshell"));
+                driver.config.resource_admission.enabled = false;
+                driver.sandbox_api_version.set(version).unwrap();
+                let authentication =
+                    serde_json::to_vec(&scheduled_generation(&driver).launch_authentication)
+                        .unwrap();
+                let expected = if case == "resource-replaced" {
+                    "kubernetes://openshell/other-cr/old-supervisor-uid"
+                } else {
+                    "kubernetes://openshell/cr-uid/old-supervisor-uid"
+                };
+                let result = driver
+                    .start_sandbox("sandbox-1", "generation-1", &authentication, expected)
+                    .await;
+                if case == "valid" {
+                    assert_eq!(
+                        result.unwrap(),
+                        "kubernetes://openshell/cr-uid/new-supervisor-uid"
+                    );
+                } else {
+                    assert!(result.is_err(), "{case} must not be adopted");
+                }
+                assert!(!recorded.lock().unwrap().is_empty());
+            }
+        }
+    }
+
     // Availability reads run concurrently. Match pending responses by path
     // rather than assuming tokio::join! polls its branches in a fixed order.
     fn read_only_driver(steps: Vec<KubeTestStep>) -> ScriptedDriver {

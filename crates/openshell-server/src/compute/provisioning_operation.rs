@@ -24,18 +24,19 @@ use super::{
 };
 use crate::persistence::PersistenceError;
 
-/// Evidence local to one owned driver future. Polling an arbitrary driver is
-/// conservatively submission; the remote adapter refines this while awaiting
-/// its read-only admission handshake, before it can send CREATE.
+/// CREATE submission is recorded at the concrete driver call, after local
+/// archive preparation. The remote adapter refines this while awaiting its
+/// read-only admission handshake, before it can send CREATE.
 #[derive(Debug, Default)]
 pub(super) struct DispatchEvidence {
-    polled: AtomicBool,
+    submitted: AtomicBool,
     remote_preflight: AtomicBool,
     remote_submitted: AtomicBool,
 }
 
 tokio::task_local! {
     static DISPATCH: Arc<DispatchEvidence>;
+    pub(super) static RECOVERY_DEADLINE: tokio::time::Instant;
 }
 
 impl DispatchEvidence {
@@ -44,9 +45,13 @@ impl DispatchEvidence {
     }
 
     pub(super) fn may_have_been_submitted(&self) -> bool {
-        self.polled.load(Ordering::Acquire)
+        self.submitted.load(Ordering::Acquire)
             && (!self.remote_preflight.load(Ordering::Acquire)
                 || self.remote_submitted.load(Ordering::Acquire))
+    }
+
+    pub(super) fn submitted() {
+        let _ = DISPATCH.try_with(|evidence| evidence.submitted.store(true, Ordering::Release));
     }
 
     pub(super) fn remote_preflight() {
@@ -258,27 +263,39 @@ impl ComputeRuntime {
         let runtime = self.clone();
         let owned_attempt = starting.clone();
         let ownership = self.driver.claim_for(starting.object_id());
+        // Spawned tasks do not inherit task locals. Retain the recovery
+        // deadline even if its monitor returns before the driver does.
+        let recovery_deadline = RECOVERY_DEADLINE.try_with(|deadline| *deadline).ok();
         // Dropping a JoinHandle detaches its task. Do not abort it on a monitor
         // error or deadline: the remote side may still commit the request.
         let worker = async move {
             // Keep one lease for the entire submitted operation, including
             // multi-call restart/compensation and durable response settlement.
             let evidence = Arc::new(DispatchEvidence::default());
-            let observed = evidence.clone();
             let owner = ownership.as_ref();
-            let result = DISPATCH
-                .scope(evidence.clone(), async move {
-                    let operation = async move {
-                        observed.polled.store(true, Ordering::Release);
-                        operation.await
-                    };
-                    if let Some(claim) = owner {
-                        claim.run(operation).await
-                    } else {
-                        operation.await
+            let call = DISPATCH.scope(evidence.clone(), async move {
+                if let Some(claim) = owner {
+                    claim.run(operation).await
+                } else {
+                    operation.await
+                }
+            });
+            let result = if let Some(deadline) = recovery_deadline {
+                if let Ok(result) = tokio::time::timeout_at(deadline, call).await {
+                    result
+                } else {
+                    if let Some(claim) = ownership.as_ref() {
+                        claim.stop();
                     }
-                })
-                .await;
+                    return Err(ProvisioningOperationError::Unsettled(
+                        Status::deadline_exceeded(
+                            "recovered driver operation exceeded its execution deadline; outcome remains unknown",
+                        ),
+                    ));
+                }
+            } else {
+                call.await
+            };
             if let Err(status) = &result
                 && super::lifecycle_claim::is_ownership_lost(status)
             {
