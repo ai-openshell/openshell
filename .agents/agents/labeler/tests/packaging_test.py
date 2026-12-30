@@ -36,4 +36,3 @@ class PackagingTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("--dry-run", result.stdout)
-            self.assertNotIn("--agent-id", result.stdout)

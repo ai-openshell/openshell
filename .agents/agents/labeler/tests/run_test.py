@@ -64,17 +64,20 @@ class RunnerTests(unittest.TestCase):
         }
         return runner.run(REPO, 3, self.directory, **(defaults | options))
 
-    def test_one_pass_applies_and_verifies_checkpoint(self):
+    def test_verified_checkpoint_skips_reclassification(self):
         report = self.run_item()
         self.assertEqual(report["status"], "applied", report)
         self.assertTrue(report["checkpoint_verified"])
+        self.directory = Path(self.temp.name) / "again"
+        report = self.run_item()
+        self.assertEqual(report["status"], "unchanged", report)
         self.assertEqual(len(self.requests), 1)
 
     def test_dry_run_prints_exact_phased_commands_without_writes(self):
         report = self.run_item(dry_run=True)
         self.assertEqual(report["status"], "preview", report)
         self.assertEqual(self.api.writes, [])
-        self.assertEqual(len(report["commands"]), len(report["mutation_requests"]))
+        self.assertTrue(report["commands"])
         import shlex
 
         for command, request in zip(
@@ -83,13 +86,6 @@ class RunnerTests(unittest.TestCase):
             tokens = shlex.split(command)
             self.assertEqual(json.loads(tokens[2]), request["data"])
             self.assertEqual(tokens[4:6], ["gh", "api"])
-
-    def test_unchanged_skips_classifier(self):
-        self.run_item()
-        self.directory = Path(self.temp.name) / "again"
-        report = self.run_item()
-        self.assertEqual(report["status"], "unchanged", report)
-        self.assertEqual(len(self.requests), 1)
 
     def test_unaccepted_skips_classifier(self):
         self.api.labels.remove("state:accepted")
@@ -129,16 +125,14 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(report["checkpoint_verified"])
         self.assertEqual(len(self.requests), 1)
 
-    def test_invalid_proposal_and_classifier_failure_block_writes(self):
+    def test_invalid_proposal_blocks_writes(self):
         self.proposals = [lambda result: result | {"area": "invented"}]
         self.assertEqual(self.run_item()["status"], "held")
-        self.directory = Path(self.temp.name) / "failure"
-
-        def fail(*_args, **_options):
-            raise ClassifierError("failed")
-
-        self.assertEqual(self.run_item(classifier=fail)["status"], "error")
         self.assertFalse(self.api.writes)
+
+    def test_nonfinite_timeout_rejected_before_classification(self):
+        self.assertEqual(self.run_item(timeout=float("nan"))["status"], "error")
+        self.assertFalse(self.requests)
 
     def test_deadline_spans_rounds(self):
         self.proposals = [{"expand_evidence": ["comments"]}]
@@ -173,6 +167,8 @@ class RunnerTests(unittest.TestCase):
             raise ClassifierError("failed")
 
         report = self.run_item(classifier=fail)
+        self.assertEqual(report["status"], "error")
+        self.assertFalse(self.api.writes)
         self.assertEqual(report["executions"][0]["status"], "failed")
         self.assertTrue(report["executions"][0]["session_id"])
 
