@@ -3267,8 +3267,10 @@ async fn dedicated_warm_claim_needs_the_egress_probe_policies() {
         let claimed = driver
             .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
             .await;
-        assert!(claimed.is_err());
-        assert!(state.lock().unwrap().activated.is_empty());
+        assert_eq!(claimed.is_err(), changed, "policy {probe}: {claimed:?}");
+        let state = state.lock().unwrap();
+        assert_eq!(state.activated.is_empty(), changed);
+        assert_eq!(state.objects.contains_key(&path), changed || probe == 0);
     }
 }
 
@@ -3306,6 +3308,40 @@ async fn turning_the_egress_check_off_removes_it_from_spares() {
     let supervisor = &state.objects[&format!("{PODS}/{}", record.names().supervisor_pod)];
     assert!(!supervisor.to_string().contains("probe-ip"));
     assert!(!supervisor.to_string().contains("egress-probe"));
+}
+
+/// A claim whose spare was prepared while the check was off, or by an older
+/// gateway, is cancelled once the check is on. If it is already activated, its
+/// supervisor starts the workload, and only completion remains.
+#[tokio::test]
+async fn a_claim_without_the_egress_check_completes_only_once_activated() {
+    for activated in [false, true] {
+        let state = Arc::new(Mutex::new(State::default()));
+        let mut driver = dedicated_fixture(state.clone());
+        driver.config.verify_network_policy = false;
+        let request = request();
+        let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+        let (api, object, record) = claim_object(&driver, &prepared.resource).await;
+        let route = prepared.registration.route.clone();
+        let sandbox = claiming_sandbox(&request, "logical-one");
+        state.lock().unwrap().lose_activation_response = true;
+        driver
+            .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
+            .await
+            .unwrap_err();
+        if !activated {
+            state.lock().unwrap().activated.clear();
+        }
+
+        driver.config.verify_network_policy = true;
+        let (_, pending, _) = claim_object(&driver, &prepared.resource).await;
+        let finished = driver.finish_warm_claim(&api, &pending).await;
+        let (_, claimed, _) = claim_object(&driver, &prepared.resource).await;
+        assert_eq!(finished.is_ok(), activated, "{finished:?}");
+        assert_eq!(claim_pending(&claimed), !activated);
+        let state = state.lock().unwrap();
+        assert_eq!(state.retired.contains_key(&route), !activated);
+    }
 }
 
 #[tokio::test]
