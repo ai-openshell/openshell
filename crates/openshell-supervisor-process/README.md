@@ -109,9 +109,11 @@ The local recovery helper locates the selected container across the fixture's k3
 ## Exit-report recovery diagnostics
 
 Main-process exit reports and finalization retry transient transport and gateway
-failures with a bounded backoff. A permanent RPC rejection (including stale or
-revoked authentication, missing targets, and permission denial) stops retries.
-Failed-precondition responses remain retryable because finalization can race exit
-persistence. Retry and rejection warnings carry the sandbox and process-instance
-IDs. SSH exec wait failures record the sandbox, channel, and underlying error
-before returning exit code 74.
+failures with a bounded backoff. Authentication failures remain retryable during
+credential renewal. Explicit local revocation, gateway-confirmed identity
+retirement, and permanent permission denials stop retries. Deletion remains
+retryable until the gateway confirms removal, allowing recovery after a delete
+rollback. Other failed-precondition responses remain retryable because
+finalization can race exit persistence. Retry and rejection warnings carry the
+sandbox and process-instance IDs. SSH exec wait failures record the sandbox,
+channel, and underlying error before returning exit code 74.
