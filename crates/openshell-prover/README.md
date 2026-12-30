@@ -31,6 +31,8 @@ its unusable characters. The repaired request is reported only if it passes the
 same validation and replays against the full containment predicate. Otherwise,
 the result is `invalid_witness` rather than counterexample evidence.
 
+The prover uppercases ASCII REST methods before replay and reports the normalized method, matching runtime policy evaluation.
+
 ## Containment API compatibility
 
 The containment module is a reusable Rust API, but this contract does not make

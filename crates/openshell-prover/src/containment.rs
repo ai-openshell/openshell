@@ -1120,7 +1120,7 @@ fn counterexample_from_model(
             is_plain_path_character,
             is_canonical_rest_path,
         )?;
-        (Some(method), Some(path))
+        (Some(method.to_ascii_uppercase()), Some(path))
     } else {
         (None, None)
     };
@@ -3662,6 +3662,33 @@ network_policies:
                 "valid text is kept"
             );
         }
+    }
+
+    #[test]
+    fn repaired_rest_methods_are_normalized_before_replay() {
+        let policy = |rest_access: &str| {
+            parse(&format!(
+                "version: 1\nnetwork_policies:\n  n:\n    endpoints:\n      - host: api.example.com\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        {rest_access}\n    binaries: [{{ path: /usr/bin/curl }}]\n"
+            ))
+        };
+        let boundary = policy("rules: [{ allow: { method: GET, path: '/**' } }]");
+        let candidate = policy("access: full");
+        let solver = Solver::new();
+        let action = symbolic_action("repair_method");
+        assert_action_domain(&solver, &action, false);
+        solver.assert(
+            policy_allows(&candidate, &action, false) & !policy_allows(&boundary, &action, false),
+        );
+        solver.assert(action.method.eq(Z3String::from_str("HE\u{1}D").unwrap()));
+        solver.assert(action.path.eq(Z3String::from_str("/").unwrap()));
+        assert_eq!(solver.check(), SatResult::Sat);
+        let model = solver.get_model().unwrap();
+
+        let witness = network_witness_from_model(&model, &action, &boundary, &candidate, false);
+        let Some(Counterexample::Network { method, .. }) = witness else {
+            panic!("a later method repair should replay outside the boundary");
+        };
+        assert_eq!(method.as_deref(), Some("HEBD"));
     }
 
     #[test]
