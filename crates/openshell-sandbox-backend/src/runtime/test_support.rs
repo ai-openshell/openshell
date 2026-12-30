@@ -69,10 +69,6 @@ pub trait BoundaryExec: Send + Sync {
     /// Spawn `spec` inside the boundary, returning an owned session.
     async fn exec(&self, spec: ExecSpec) -> Result<ExecSession, BackendError>;
 
-    fn supports_initial_pty_size(&self) -> bool {
-        false
-    }
-
     /// Install the current provider environment for future process launches.
     ///
     /// Success requires an authenticated acknowledgment from the running
@@ -719,10 +715,6 @@ impl super::BoundaryTransportConnector for Connector {
 }
 fn client(peer: Peer) -> Arc<BoundaryClient> {
     let supports_log_mirror = peer.log_mirror.is_some();
-    let supports_initial_pty_size = peer
-        .exec
-        .as_ref()
-        .is_some_and(|exec| exec.supports_initial_pty_size());
     let session_id = "550e8400-e29b-41d4-a716-446655440000".parse().unwrap();
     let material = w::generate_sandbox_tls_material(session_id).unwrap();
     let certs = CertificateDer::pem_reader_iter(&mut material.certificate_chain_pem.as_bytes())
@@ -805,10 +797,6 @@ fn client(peer: Peer) -> Arc<BoundaryClient> {
     client
         .backend_supports_log_mirror
         .store(supports_log_mirror, std::sync::atomic::Ordering::Release);
-    client.backend_supports_exec_pty_size.store(
-        supports_initial_pty_size,
-        std::sync::atomic::Ordering::Release,
-    );
     Arc::new(client)
 }
 pub fn process(process: Arc<dyn BoundaryProcess>) -> Arc<crate::BoundaryProcess> {
@@ -899,16 +887,6 @@ impl crate::backend_proto::isolation_backend_server::IsolationBackend for Servic
             backend
                 .supported_capabilities
                 .push(crate::isolation_protocol::SUSPEND_RESUME_CAPABILITY.into());
-        }
-        if self
-            .0
-            .exec
-            .as_ref()
-            .is_some_and(|exec| exec.supports_initial_pty_size())
-        {
-            backend
-                .supported_capabilities
-                .push(crate::isolation_protocol::EXEC_PTY_SIZE_CAPABILITY.into());
         }
         Ok(tonic::Response::new(
             crate::backend_proto::DescribeIsolationBackendResponse {

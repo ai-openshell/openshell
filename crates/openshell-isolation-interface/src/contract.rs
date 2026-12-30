@@ -383,7 +383,7 @@ pub struct ExecSpec {
     pub workdir: Option<String>,
     /// Whether to allocate a PTY.
     pub pty: bool,
-    /// Requested dimensions for backends that support sizing the PTY at launch.
+    /// Initial PTY size in character cells.
     pub pty_size: Option<TerminalSize>,
 }
 

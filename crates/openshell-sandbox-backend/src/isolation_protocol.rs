@@ -23,8 +23,6 @@ pub const SUPERVISOR_TAKEOVER_CAPABILITY: &str = "openshell.sandbox.supervisor-t
 /// Optional: the runtime serves `ReadProcessEvents`.
 pub const PROCESS_EVENTS_CAPABILITY: &str = "openshell.sandbox.process-events";
 pub const LOG_MIRROR_CAPABILITY: &str = "openshell.sandbox.log-mirror";
-/// Optional: the runtime applies `ExecSpec.pty_size` before starting the child.
-pub const EXEC_PTY_SIZE_CAPABILITY: &str = "openshell.sandbox.exec-pty-size";
 const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 1 };
 
 /// The built-in runtime supports fresh launches and supervisor takeover;

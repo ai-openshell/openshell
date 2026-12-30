@@ -1320,7 +1320,6 @@ impl SshHandler {
             cols: to_u16(request.col_width.max(1)),
             rows: to_u16(request.row_height.max(1)),
         });
-        let size_at_launch = self.boundary_exec.supports_initial_pty_size();
         let env = pty
             .as_ref()
             .map(|request| vec![("TERM".to_string(), request.term.clone())])
@@ -1339,25 +1338,10 @@ impl SshHandler {
                 env,
                 workdir: None,
                 pty: pty.is_some(),
-                pty_size: pty_size.filter(|_| size_at_launch),
+                pty_size,
             },
         )
-        .await?;
-        // Older boundaries still need the initial dimensions after exec returns.
-        if !size_at_launch
-            && let (Some(size), Some(terminal)) = (
-                pty_size,
-                self.channels
-                    .get(&channel)
-                    .and_then(|state| state.terminal.as_ref()),
-            )
-        {
-            terminal
-                .resize(size.cols, size.rows)
-                .await
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        }
-        Ok(())
+        .await
     }
 
     async fn start_exec_spec(

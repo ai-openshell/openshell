@@ -182,7 +182,6 @@ async fn start_exec(
 }
 
 struct PtyExecProbe {
-    size_at_launch: bool,
     session: Mutex<Option<ExecSession>>,
     started: mpsc::UnboundedSender<ExecSpec>,
 }
@@ -192,10 +191,6 @@ impl rpc_test::BoundaryExec for PtyExecProbe {
     async fn exec(&self, spec: ExecSpec) -> Result<ExecSession, BackendError> {
         self.started.send(spec).unwrap();
         Ok(self.session.lock().unwrap().take().unwrap())
-    }
-
-    fn supports_initial_pty_size(&self) -> bool {
-        self.size_at_launch
     }
 }
 
@@ -210,46 +205,41 @@ impl rpc_test::BoundaryTerminal for ResizeProbe {
 }
 
 #[tokio::test]
-async fn exec_uses_launch_size_when_the_boundary_supports_it() {
+async fn exec_sends_the_initial_size_at_launch_and_resizes_on_window_change() {
     let initial = TerminalSize { cols: 93, rows: 31 };
     let changed = TerminalSize {
         cols: 101,
         rows: 37,
     };
-    for size_at_launch in [true, false] {
-        tokio::time::timeout(DEADLINE, async {
-            let (started_tx, mut started) = mpsc::unbounded_channel();
-            let (resize_tx, mut resized) = mpsc::unbounded_channel();
-            let (mut session, _control) = exec_session();
-            session.terminal = Some(Arc::new(ResizeProbe(resize_tx)));
-            let exec = rpc_test::exec(Arc::new(PtyExecProbe {
-                size_at_launch,
-                session: Mutex::new(Some(session)),
-                started: started_tx,
-            }));
-            let client = test_client(None, exec, russh::client::Config::default()).await;
-            let mut channel = client.channel_open_session().await.unwrap();
-            channel
-                .request_pty(true, "xterm", 93, 31, 0, 0, &[])
-                .await
-                .unwrap();
-            assert!(matches!(channel.wait().await, Some(ChannelMsg::Success)));
-            channel.exec(true, "stty size").await.unwrap();
-            assert!(matches!(channel.wait().await, Some(ChannelMsg::Success)));
-            let spec = started.recv().await.expect("exec request");
-            assert!(spec.pty);
-            assert_eq!(spec.pty_size, size_at_launch.then_some(initial));
-            if !size_at_launch {
-                assert_eq!(resized.recv().await, Some(initial));
-            }
+    tokio::time::timeout(DEADLINE, async {
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        let (resize_tx, mut resized) = mpsc::unbounded_channel();
+        let (mut session, _control) = exec_session();
+        session.terminal = Some(Arc::new(ResizeProbe(resize_tx)));
+        let exec = rpc_test::exec(Arc::new(PtyExecProbe {
+            session: Mutex::new(Some(session)),
+            started: started_tx,
+        }));
+        let client = test_client(None, exec, russh::client::Config::default()).await;
+        let mut channel = client.channel_open_session().await.unwrap();
+        channel
+            .request_pty(true, "xterm", 93, 31, 0, 0, &[])
+            .await
+            .unwrap();
+        assert!(matches!(channel.wait().await, Some(ChannelMsg::Success)));
+        channel.exec(true, "stty size").await.unwrap();
+        assert!(matches!(channel.wait().await, Some(ChannelMsg::Success)));
+        let spec = started.recv().await.expect("exec request");
+        assert!(spec.pty);
+        assert_eq!(spec.pty_size, Some(initial));
 
-            channel.window_change(101, 37, 0, 0).await.unwrap();
-            assert_eq!(resized.recv().await, Some(changed));
-            channel.close().await.unwrap();
-        })
-        .await
-        .expect("exec and resize complete");
-    }
+        channel.window_change(101, 37, 0, 0).await.unwrap();
+        // The first Resize must correspond to the later window change.
+        assert_eq!(resized.recv().await, Some(changed));
+        channel.close().await.unwrap();
+    })
+    .await
+    .expect("exec and resize complete");
 }
 
 #[tokio::test]

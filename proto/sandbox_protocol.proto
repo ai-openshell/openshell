@@ -330,7 +330,7 @@ message ExecSpec {
   repeated EnvironmentEntry env = 5 [(openshell.options.v1.secret) = true];
   optional string workdir = 6;
   bool pty = 7;
-  // Requested initial dimensions in character cells, if the backend supports them.
+  // Initial PTY size in character cells.
   TerminalSize pty_size = 8;
 }
 message TerminalSize {
