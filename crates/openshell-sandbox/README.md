@@ -42,14 +42,15 @@ performs the registry and protected-port checks plus a slot-saturation
 pre-check, acquires one of the bounded resolution permits, and spawns the
 worker; the worker resolves the connecting binary
 (procfs ancestry plus a cold SHA-256 per executable), acquires one of the
-bounded open slots, and queues the open for the supervisor. Two bounds
+bounded open slots, and queues the open for the supervisor. Three bounds
 apply: the resolution permit, acquired before the spawn, caps concurrent
-open workers and so concurrent cold hashes; and the open slots, acquired
+open workers; at most eight workers resolve at once, which bounds the
+descriptors and CPU spent on identity work; and the open slots, acquired
 after the resolve, cap opens queued awaiting supervisor decisions, so a
 held slot is bounded by the decision timeout. The resolver hashes each
-uncached executable once across concurrent workers, so a burst of connects
-from one uncached binary pays one cold hash, while connects from other
-binaries resolve in parallel instead of waiting behind it.
+uncached executable once across overlapping resolves, so a burst of
+connects from one uncached binary pays one cold hash, while connects from
+other binaries resolve in parallel instead of waiting behind it.
 Mediated opens therefore never
 queue behind connect-time identity work. Permit, slot, or queue pressure is
 answered with `EAGAIN`, and the resolve stays inside the

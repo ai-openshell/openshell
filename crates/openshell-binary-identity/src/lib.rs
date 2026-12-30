@@ -20,10 +20,42 @@ use std::sync::{Arc, Mutex};
 #[cfg(target_os = "linux")]
 const EXECUTABLE_DIGEST_CACHE_CAPACITY: usize = 1_024;
 
-/// One slot per executable whose hash is in progress. Entries live only while
-/// a caller holds them, so the map is bounded by concurrent resolutions.
+/// One slot per executable that an in-flight resolve is hashing or has hashed
+/// but not yet published. Entries live only while a caller holds them, so the
+/// map is bounded by concurrent resolutions.
 #[cfg(target_os = "linux")]
-type HashSlots = Mutex<HashMap<ExecutableCacheKey, Arc<Mutex<Option<Sha256Digest>>>>>;
+type HashSlots = Mutex<HashMap<ExecutableCacheKey, HashSlot>>;
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+struct HashSlot {
+    digest: Arc<Mutex<Option<Sha256Digest>>>,
+    holders: usize,
+}
+
+/// One resolve's hold on a [`HashSlot`]; the last hold to drop removes it,
+/// including when the resolve fails or panics.
+#[cfg(target_os = "linux")]
+struct SlotHold<'a> {
+    slots: &'a HashSlots,
+    key: ExecutableCacheKey,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SlotHold<'_> {
+    fn drop(&mut self) {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = slots.get_mut(&self.key) {
+            slot.holders -= 1;
+            if slot.holders == 0 {
+                slots.remove(&self.key);
+            }
+        }
+    }
+}
 
 /// Bounds the total cmdline bytes read from `/proc/<pid>/cmdline`. This is a
 /// diagnostic-read cap on the whole command line, not a per-argument limit:
@@ -136,11 +168,15 @@ fn resolve_linux_process(
     // Digests computed during this call. They reach the shared cache only after
     // every snapshot validates, but later processes in the chain reuse them.
     let mut pending_cache_entries = HashMap::new();
+    // Kept until the digests are published, so overlapping resolves of the
+    // same executable reuse a hash instead of repeating it.
+    let mut slot_holds = Vec::new();
     let executable_identity = resolve_open_executable(
         &snapshot,
         &mut executable,
         cache,
         hash_slots,
+        &mut slot_holds,
         &mut pending_cache_entries,
     )?;
     let mut ancestors = Vec::with_capacity(ancestor_processes.len());
@@ -150,6 +186,7 @@ fn resolve_linux_process(
             executable,
             cache,
             hash_slots,
+            &mut slot_holds,
             &mut pending_cache_entries,
         )?);
     }
@@ -161,6 +198,7 @@ fn resolve_linux_process(
     for (key, digest) in pending_cache_entries {
         cache_executable_digest(cache, key, digest);
     }
+    drop(slot_holds);
 
     Ok(BinaryIdentity {
         executable: executable_identity,
@@ -259,11 +297,12 @@ fn clock_ticks_per_second() -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_open_executable(
+fn resolve_open_executable<'a>(
     snapshot: &ProcessSnapshot,
     executable: &mut std::fs::File,
     cache: &Mutex<HashMap<ExecutableCacheKey, Sha256Digest>>,
-    hash_slots: &HashSlots,
+    hash_slots: &'a HashSlots,
+    slot_holds: &mut Vec<SlotHold<'a>>,
     pending: &mut HashMap<ExecutableCacheKey, Sha256Digest>,
 ) -> Result<ExecutableIdentity, ResolveError> {
     let key = snapshot.executable_cache_key();
@@ -274,7 +313,7 @@ fn resolve_open_executable(
     let digest = if let Some(digest) = known {
         digest
     } else {
-        let digest = hash_once(hash_slots, cache, key, || {
+        let digest = hash_once(hash_slots, slot_holds, cache, key, || {
             hash_executable(snapshot.pid, executable)
         })?;
         pending.insert(key, digest);
@@ -286,45 +325,40 @@ fn resolve_open_executable(
     })
 }
 
-/// Hash the executable named by `key` at most once across concurrent callers,
-/// while other executables hash in parallel. Callers waiting on the same key
-/// reuse the first caller's digest.
+/// Hash the executable named by `key` at most once across overlapping
+/// resolves, while other executables hash in parallel. The slot stays
+/// available while any caller holds it in `slot_holds`, so callers reuse its
+/// digest until their resolves publish or fail.
 ///
 /// A shared digest is unvalidated: every caller keeps it pending until its own
 /// process snapshots validate, which detects a file changed during the hash
 /// because the change also changes the metadata in `key`. A failed hash leaves
 /// the slot empty, so the next waiter hashes itself.
 #[cfg(target_os = "linux")]
-fn hash_once(
-    hash_slots: &HashSlots,
+fn hash_once<'a>(
+    hash_slots: &'a HashSlots,
+    slot_holds: &mut Vec<SlotHold<'a>>,
     cache: &Mutex<HashMap<ExecutableCacheKey, Sha256Digest>>,
     key: ExecutableCacheKey,
     hash: impl FnOnce() -> Result<Sha256Digest, ResolveError>,
 ) -> Result<Sha256Digest, ResolveError> {
-    let slot = Arc::clone(
-        hash_slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(key)
-            .or_default(),
-    );
-    let result = {
-        let mut shared = slot
+    let slot = {
+        let mut slots = hash_slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let known = shared.or_else(|| cached_executable_digest(cache, key));
-        known.map_or_else(|| hash().inspect(|digest| *shared = Some(*digest)), Ok)
+        let slot = slots.entry(key).or_default();
+        slot.holders += 1;
+        Arc::clone(&slot.digest)
     };
-    // Slot references are only taken and released under the map lock, so the
-    // count is exact here: two means only the map and this caller remain.
-    let mut slots = hash_slots
+    slot_holds.push(SlotHold {
+        slots: hash_slots,
+        key,
+    });
+    let mut shared = slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if Arc::strong_count(&slot) == 2 {
-        slots.remove(&key);
-    }
-    drop(slot);
-    result
+    let known = shared.or_else(|| cached_executable_digest(cache, key));
+    known.map_or_else(|| hash().inspect(|digest| *shared = Some(*digest)), Ok)
 }
 
 #[cfg(target_os = "linux")]
@@ -804,6 +838,7 @@ mod tests {
         let (snapshot, mut executable) = open_process_snapshot(pid).unwrap();
         let cache = Mutex::new(HashMap::new());
         let hash_slots = Mutex::new(HashMap::new());
+        let mut slot_holds = Vec::new();
         let mut pending = HashMap::new();
 
         let hashed = resolve_open_executable(
@@ -811,6 +846,7 @@ mod tests {
             &mut executable,
             &cache,
             &hash_slots,
+            &mut slot_holds,
             &mut pending,
         )
         .unwrap();
@@ -825,11 +861,14 @@ mod tests {
             &mut executable,
             &cache,
             &hash_slots,
+            &mut slot_holds,
             &mut pending,
         )
         .unwrap();
         assert_eq!(reused.digest, Some(sentinel));
         assert!(cache.lock().unwrap().is_empty());
+        assert_eq!(slot_holds.len(), 1);
+        drop(slot_holds);
         assert!(hash_slots.lock().unwrap().is_empty());
     }
 
@@ -851,21 +890,26 @@ mod tests {
                     let (cache, hash_slots, hashes, release_rx) =
                         (&cache, &hash_slots, &hashes, &release_rx);
                     scope.spawn(move || {
-                        hash_once(hash_slots, cache, synthetic_cache_key(7), || {
-                            hashes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            started_tx.send(()).unwrap();
-                            let _ = release_rx.lock().unwrap().recv();
-                            Ok(digest)
-                        })
+                        let mut slot_holds = Vec::new();
+                        hash_once(
+                            hash_slots,
+                            &mut slot_holds,
+                            cache,
+                            synthetic_cache_key(7),
+                            || {
+                                hashes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                started_tx.send(()).unwrap();
+                                let _ = release_rx.lock().unwrap().recv();
+                                Ok(digest)
+                            },
+                        )
                     })
                 })
                 .collect::<Vec<_>>();
             // Hold the first hash until every caller has joined its slot.
             started_rx.recv().unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while Arc::strong_count(&hash_slots.lock().unwrap()[&synthetic_cache_key(7)])
-                < CALLERS + 1
-            {
+            while hash_slots.lock().unwrap()[&synthetic_cache_key(7)].holders < CALLERS {
                 assert!(std::time::Instant::now() < deadline, "callers never joined");
                 std::thread::yield_now();
             }
@@ -895,22 +939,78 @@ mod tests {
         std::thread::scope(|scope| {
             let (cache, hash_slots) = (&cache, &hash_slots);
             let first = scope.spawn(move || {
-                hash_once(hash_slots, cache, synthetic_cache_key(1), || {
-                    first_tx.send(()).unwrap();
-                    second_rx.recv_timeout(timeout).unwrap();
-                    Ok(digest)
-                })
+                hash_once(
+                    hash_slots,
+                    &mut Vec::new(),
+                    cache,
+                    synthetic_cache_key(1),
+                    || {
+                        first_tx.send(()).unwrap();
+                        second_rx.recv_timeout(timeout).unwrap();
+                        Ok(digest)
+                    },
+                )
             });
             let second = scope.spawn(move || {
-                hash_once(hash_slots, cache, synthetic_cache_key(2), || {
-                    second_tx.send(()).unwrap();
-                    first_rx.recv_timeout(timeout).unwrap();
-                    Ok(digest)
-                })
+                hash_once(
+                    hash_slots,
+                    &mut Vec::new(),
+                    cache,
+                    synthetic_cache_key(2),
+                    || {
+                        second_tx.send(()).unwrap();
+                        first_rx.recv_timeout(timeout).unwrap();
+                        Ok(digest)
+                    },
+                )
             });
             assert_eq!(first.join().unwrap().unwrap(), digest);
             assert_eq!(second.join().unwrap().unwrap(), digest);
         });
+        assert!(hash_slots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hash_is_reused_until_its_resolve_publishes() {
+        let digest: Sha256Digest = "ab".repeat(32).parse().unwrap();
+        let cache = Mutex::new(HashMap::new());
+        let hash_slots = Mutex::new(HashMap::new());
+        let key = synthetic_cache_key(5);
+
+        // The first resolve has hashed but not yet published to the cache.
+        let mut first_holds = Vec::new();
+        let first = hash_once(&hash_slots, &mut first_holds, &cache, key, || Ok(digest));
+        assert_eq!(first.unwrap(), digest);
+        let mut second_holds = Vec::new();
+        let second = hash_once(&hash_slots, &mut second_holds, &cache, key, || {
+            panic!("an overlapping resolve must reuse the unpublished hash")
+        });
+        assert_eq!(second.unwrap(), digest);
+        assert!(cache.lock().unwrap().is_empty());
+
+        // The slot lives until the last holder's resolve finishes.
+        drop(first_holds);
+        assert!(hash_slots.lock().unwrap().contains_key(&key));
+        drop(second_holds);
+        assert!(hash_slots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn panicking_hash_releases_its_slot() {
+        let cache = Mutex::new(HashMap::new());
+        let hash_slots = Mutex::new(HashMap::new());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut slot_holds = Vec::new();
+            hash_once(
+                &hash_slots,
+                &mut slot_holds,
+                &cache,
+                synthetic_cache_key(6),
+                || panic!("hash failed"),
+            )
+        }));
+        assert!(panicked.is_err());
         assert!(hash_slots.lock().unwrap().is_empty());
     }
 
@@ -921,16 +1021,16 @@ mod tests {
         let hash_slots = Mutex::new(HashMap::new());
         let key = synthetic_cache_key(3);
 
-        let failed = hash_once(&hash_slots, &cache, key, || {
+        let mut failed_holds = Vec::new();
+        let failed = hash_once(&hash_slots, &mut failed_holds, &cache, key, || {
             Err(ResolveError::Failed("read failed".to_string()))
         });
         assert!(matches!(failed, Err(ResolveError::Failed(message)) if message == "read failed"));
-        assert!(hash_slots.lock().unwrap().is_empty());
 
-        assert_eq!(
-            hash_once(&hash_slots, &cache, key, || Ok(digest)).unwrap(),
-            digest
-        );
+        let retried = hash_once(&hash_slots, &mut Vec::new(), &cache, key, || Ok(digest));
+        assert_eq!(retried.unwrap(), digest);
+        drop(failed_holds);
+        assert!(hash_slots.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -939,9 +1039,13 @@ mod tests {
         let cache = Mutex::new(HashMap::from([(synthetic_cache_key(4), cached)]));
         let hash_slots = Mutex::new(HashMap::new());
 
-        let digest = hash_once(&hash_slots, &cache, synthetic_cache_key(4), || {
-            panic!("a cached executable must not be rehashed")
-        });
+        let digest = hash_once(
+            &hash_slots,
+            &mut Vec::new(),
+            &cache,
+            synthetic_cache_key(4),
+            || panic!("a cached executable must not be rehashed"),
+        );
         assert_eq!(digest.unwrap(), cached);
     }
 

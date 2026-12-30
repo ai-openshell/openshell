@@ -35,6 +35,10 @@ use tokio::sync::{mpsc, oneshot};
 const SOCKET_CAPACITY: usize = 4_096;
 const SOCKET_FD_HEADROOM: usize = 64;
 const OPEN_QUEUE_CAPACITY: usize = 256;
+/// Concurrent identity resolves. Each pins a descriptor per process in the
+/// connecting chain and may hash, so many at once would consume the
+/// descriptor headroom kept for sockets and execs.
+const RESOLVE_CONCURRENCY: usize = 8;
 const DNS_QUEUE_CAPACITY: usize = 256;
 const DNS_WORKER_CAPACITY: usize = 256;
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -101,6 +105,43 @@ fn acquire_resolution_slot(active: &Arc<AtomicUsize>) -> io::Result<PendingOpenS
         })
         .map(|_| PendingOpenSlot(Arc::clone(active)))
         .map_err(|_| io::Error::from_raw_os_error(libc::EAGAIN))
+}
+
+#[derive(Debug)]
+struct ResolvePermits {
+    available: Mutex<usize>,
+    released: std::sync::Condvar,
+}
+
+impl ResolvePermits {
+    fn new(permits: usize) -> Arc<Self> {
+        Arc::new(Self {
+            available: Mutex::new(permits),
+            released: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Block until a resolve permit is free.
+    fn acquire(self: &Arc<Self>) -> ResolvePermit {
+        let mut available = lock(&self.available);
+        while *available == 0 {
+            available = self
+                .released
+                .wait(available)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *available -= 1;
+        ResolvePermit(Arc::clone(self))
+    }
+}
+
+struct ResolvePermit(Arc<ResolvePermits>);
+
+impl Drop for ResolvePermit {
+    fn drop(&mut self) {
+        *lock(&self.0.available) += 1;
+        self.0.released.notify_one();
+    }
 }
 
 /// One external TCP open blocked in `connect(2)` until the supervisor decides.
@@ -236,9 +277,7 @@ struct NotificationQueues {
     protected_control_port: Option<u16>,
     protected_ports: Arc<[u16]>,
     identity_resolver: ProcfsIdentityResolver,
-    /// Held by tests to park connect workers before their resolve.
-    #[cfg(test)]
-    resolve_gate: Arc<Mutex<()>>,
+    resolve_permits: Arc<ResolvePermits>,
     /// Live connect workers; see `acquire_resolution_slot`.
     resolving_opens: Arc<AtomicUsize>,
     pending: mpsc::Sender<PendingTcpOpen>,
@@ -260,7 +299,7 @@ pub struct NetworkBroker {
     dns_address: SocketAddr,
     healthy: Arc<AtomicBool>,
     #[cfg(test)]
-    resolve_gate: Arc<Mutex<()>>,
+    resolve_permits: Arc<ResolvePermits>,
     #[cfg(test)]
     resolving_opens: Arc<AtomicUsize>,
 }
@@ -353,8 +392,7 @@ impl NetworkBroker {
         let (pending_dns_tx, pending_dns_rx) = mpsc::channel(DNS_QUEUE_CAPACITY);
         let active_opens = Arc::new(AtomicUsize::new(0));
         let resolving_opens = Arc::new(AtomicUsize::new(0));
-        #[cfg(test)]
-        let resolve_gate = Arc::new(Mutex::new(()));
+        let resolve_permits = ResolvePermits::new(RESOLVE_CONCURRENCY);
         let dns_relay = start_dns_relay(dns_address, pending_dns_tx)?;
         let dns_address = dns_relay.address;
         let descriptor_soft_limit = descriptor_soft_limit()?;
@@ -367,8 +405,7 @@ impl NetworkBroker {
             protected_control_port,
             protected_ports: Arc::from(protected_ports),
             identity_resolver,
-            #[cfg(test)]
-            resolve_gate: Arc::clone(&resolve_gate),
+            resolve_permits: Arc::clone(&resolve_permits),
             resolving_opens: Arc::clone(&resolving_opens),
             pending: pending_tx,
             dns_relay,
@@ -450,7 +487,7 @@ impl NetworkBroker {
             dns_address,
             healthy,
             #[cfg(test)]
-            resolve_gate,
+            resolve_permits,
             #[cfg(test)]
             resolving_opens,
         })
@@ -1078,8 +1115,7 @@ fn connect_socket(
         active_opens,
         resolving_opens,
         identity_resolver,
-        #[cfg(test)]
-        resolve_gate,
+        resolve_permits,
         decision_timeout,
         protected_control_port,
         protected_ports,
@@ -1236,13 +1272,14 @@ fn connect_socket(
             // Contained only up to a successful queue put: after it, a queued
             // open still expects a supervisor decision, not EIO.
             let Some(slot) = respond_contained(&worker_listener, &notification, || {
-                #[cfg(test)]
-                drop(lock(&resolve_gate));
-                // A connect cancelled before its resolve must not spend a hash.
-                worker_listener.validate_id(notification.id)?;
                 // The resolver hashes each uncached executable once across
                 // concurrent workers; different executables hash in parallel.
-                let identity = identity_resolver.resolve(notification.tid);
+                let identity = {
+                    let _resolving = resolve_permits.acquire();
+                    // A connect cancelled while waiting must not spend a hash.
+                    worker_listener.validate_id(notification.id)?;
+                    identity_resolver.resolve(notification.tid)
+                };
                 // Taken after the resolve, so a held slot is a queued open
                 // bounded by the decision timeout, not by cold hashing.
                 let slot = acquire_pending_open_slot(&active_opens)?;
@@ -3191,7 +3228,9 @@ mod tests {
             }
         };
 
-        let resolve = lock(&broker.resolve_gate);
+        let resolve: Vec<_> = (0..RESOLVE_CONCURRENCY)
+            .map(|_| broker.resolve_permits.acquire())
+            .collect();
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
         let client = std::thread::spawn(move || {
             launcher
@@ -3224,6 +3263,33 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(250), broker.accept()).await
         });
         assert!(queued.is_err(), "a cancelled connect must not be queued");
+    }
+
+    #[test]
+    fn resolve_permits_bound_concurrent_resolves() {
+        let permits = ResolvePermits::new(RESOLVE_CONCURRENCY);
+        let held: Vec<_> = (0..RESOLVE_CONCURRENCY)
+            .map(|_| permits.acquire())
+            .collect();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let permits = Arc::clone(&permits);
+            std::thread::spawn(move || {
+                let _permit = permits.acquire();
+                acquired_tx.send(()).unwrap();
+            })
+        };
+        assert!(
+            acquired_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "a resolve beyond the bound must wait"
+        );
+        drop(held);
+        acquired_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("released permits admit the waiting resolve");
+        waiter.join().unwrap();
     }
 
     #[test]
