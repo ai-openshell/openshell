@@ -507,10 +507,8 @@ impl LiveWorkspaceSupervisorIdentityResolver {
             &self.gateway_id,
             workspace,
         )];
-        let legacy = openshell_core::naming::legacy_managed_workspace_namespace(
-            &self.gateway_id,
-            workspace,
-        );
+        let legacy =
+            openshell_core::naming::legacy_managed_workspace_namespace(&self.gateway_id, workspace);
         if openshell_core::config::is_dns_label(&legacy) {
             namespaces.push(legacy);
         }
@@ -558,8 +556,7 @@ impl WorkspaceSupervisorIdentityResolver for LiveWorkspaceSupervisorIdentityReso
             // A new namespace cannot contain the original Pod, even if both
             // names and the Pod IP are reused. Never retain the projected
             // bearer token past the Pod it was bound to.
-            if pod.metadata.uid.as_deref() != Some(uid)
-                || pod.metadata.deletion_timestamp.is_some()
+            if pod.metadata.uid.as_deref() != Some(uid) || pod.metadata.deletion_timestamp.is_some()
             {
                 continue;
             }
