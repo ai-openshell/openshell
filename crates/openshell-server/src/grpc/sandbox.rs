@@ -2142,7 +2142,8 @@ fn validate_template_resource_requests(resources: &SandboxResources) -> Result<(
         if request.is_empty() || limit.is_empty() {
             continue;
         }
-        match openshell_core::quantity::compare(request, limit) {
+        // Kubernetes trims surrounding whitespace when it decodes a quantity.
+        match openshell_core::quantity::compare(request.trim(), limit.trim()) {
             Some(std::cmp::Ordering::Greater) => {
                 return Err(Status::invalid_argument(format!(
                     "template {name} request {request} exceeds its limit {limit}"
@@ -6941,6 +6942,7 @@ mod tests {
         assert!(validate("250m", "512Mi").is_ok());
         assert!(validate("1000m", "1024Mi").is_ok());
         assert!(validate("0.5", "1000M").is_ok());
+        assert!(validate(" 500m ", " 512Mi ").is_ok());
 
         for (cpu_request, memory_request, message) in [
             ("1.5", "", "template cpu request 1.5 exceeds its limit 1"),
@@ -6951,6 +6953,16 @@ mod tests {
                 "template memory request 1.5Gi exceeds its limit 1Gi",
             ),
             ("", "2G", "template memory request 2G exceeds its limit 1Gi"),
+            (
+                "",
+                " 2Gi ",
+                "template memory request  2Gi  exceeds its limit 1Gi",
+            ),
+            (
+                " ",
+                "",
+                "template cpu request   or limit 1 is not a valid quantity",
+            ),
             (
                 "1x",
                 "",
