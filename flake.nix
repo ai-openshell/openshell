@@ -168,7 +168,6 @@
           firmwarePkgs = testGuestPkgs;
         };
         testMachines = import ./tests/tmachine/config.nix {
-          flakeSource = self.sourceInfo;
           inherit pkgs toolchains rustToolchain;
           qemuPkgs = tmachineRuntimePkgs;
           firmwarePkgs = tmachineRuntimePkgs;

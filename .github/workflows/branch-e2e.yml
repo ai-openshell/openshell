@@ -289,21 +289,8 @@ jobs:
       - name: Build tmachine and the test runner
         if: env.CAN_PUSH == 'true'
         run: |
-          nix build --no-link .#tmachine .#openshell-test-runner-prebuilt \
-            || nix build --no-link .#tmachine .#openshell-test-runner-prebuilt
-      - name: Reject install hooks from a different checkout before setup
-        if: env.CAN_PUSH == 'true'
-        run: |
-          wrapper=$(nix build --no-link --print-out-paths .#tmachine)
-          cd "$(mktemp -d)"
-          git init -q
-          echo '{ outputs = _: throw "evaluated foreign hook source"; }' > flake.nix
-          git add flake.nix
-          if "$wrapper/bin/tmachine" setup ubuntu-k3s --feature mcp-conformance >log 2>&1; then
-            echo "Unexpectedly accepted foreign checkout"
-            exit 1
-          fi
-          grep -F 'error: tmachine: wrapper source mismatch' log || { cat log; exit 1; }
+          nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt \
+            || nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt
 
   # Boot each base environment the k3s rows don't use, without installing
   # OpenShell: a smoke test that the machines desktop and packages run start

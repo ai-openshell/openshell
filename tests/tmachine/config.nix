@@ -3,7 +3,6 @@
 
 {
   pkgs,
-  flakeSource,
   toolchains,
   rustToolchain,
   qemuPkgs ? pkgs,
@@ -178,14 +177,7 @@ let
   ];
 
   # Core's wrappers, built with the same library other repositories use.
-  core = mkTmachine {
-    inherit
-      environments
-      installers
-      testsuites
-      flakeSource
-      ;
-  };
+  core = mkTmachine { inherit environments installers testsuites; };
   # Runs a test family in a tmachine environment with tests/runner
   # (`nix run .#openshell-test-runner -- run --environment ubuntu-k3s
   # --installer k3s --family conformance`). It cross-builds guest test

@@ -241,14 +241,12 @@ rec {
   #   (TMACHINE_ARTIFACTS, `<repository root>/artifacts` by default), and a
   #   missing one is an error; `vars` are literal values, passed as they are.
   #
-  # - flakeSource: the consumer's self.sourceInfo. Required for additions,
-  #   whose hooks must come from the wrapper's source, not the current repo.
+  # The wrappers use the working checkout for the flake and artifacts.
   mkTmachine =
     {
       environments,
       installers,
       testsuites,
-      flakeSource ? { },
       envsAttr ? "tmachine-envs",
       name ? "tmachine",
     }:
@@ -260,23 +258,17 @@ rec {
         inherit installers testsuites;
       };
 
-      # Named environments already have trusted hooks in config. A selection
-      # also supplies host-side playbooks, so pin its flake at wrapper build time.
+      # Resolve both named disks and added features from the checkout.
       resolveEnvironment = pkgs.writeShellApplication {
         name = "${name}-resolve-environment";
         runtimeInputs = [ pkgs.git ];
         text = ''
           root=$(git rev-parse --show-toplevel)
           if (( $# > 1 )); then
-            # Pin Git metadata without pulling the checkout into the closure.
-            export TMACHINE_SOURCE=${
-              pkgs.lib.escapeShellArg (builtins.toJSON (removeAttrs flakeSource [ "outPath" ]))
-            }
             export TMACHINE_ROOT="$root" TMACHINE_NAME="$1" TMACHINE_FEATURES="$2"
             exec nix build --out-link "$TMACHINE_ENVIRONMENT_OUT_LINK" --print-out-paths --impure --expr '
               let
-                flake = import ${./verified-flake.nix} (builtins.getEnv "TMACHINE_ROOT")
-                  (builtins.fromJSON (builtins.getEnv "TMACHINE_SOURCE"));
+                flake = builtins.getFlake (builtins.getEnv "TMACHINE_ROOT");
               in flake.legacyPackages.${pkgs.stdenv.hostPlatform.system}.tmachine-select {
                 environment = builtins.getEnv "TMACHINE_NAME";
                 additions = builtins.fromJSON (builtins.getEnv "TMACHINE_FEATURES");
