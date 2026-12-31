@@ -2167,8 +2167,13 @@ fn cpu_millicores(value: &str) -> Option<u128> {
     if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    let whole = if whole.is_empty() && !fraction.is_empty() {
+        0
+    } else {
+        whole.parse::<u128>().ok()?
+    };
     let fraction = format!("{fraction:0<3}").parse::<u128>().ok()?;
-    Some(whole.parse::<u128>().ok()? * 1000 + fraction)
+    Some(whole * 1000 + fraction)
 }
 
 fn memory_bytes(value: &str) -> Option<u128> {
@@ -6977,6 +6982,8 @@ mod tests {
         assert!(validate("250m", "512Mi").is_ok());
         assert!(validate("1000m", "1024Mi").is_ok());
         assert!(validate("0.5", "1000M").is_ok());
+        assert_eq!(cpu_millicores(".5"), Some(500));
+        assert_eq!(cpu_millicores("."), None);
         // Kubernetes validates quantity forms this check does not parse.
         assert!(validate("1e3", "1e12").is_ok());
 
