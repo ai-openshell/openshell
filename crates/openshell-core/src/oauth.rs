@@ -107,6 +107,7 @@ async fn post_oauth_token_request(
     token_endpoint: &str,
     mut form_params: Vec<(&str, &str)>,
     audience: &str,
+    resource: &str,
     scopes: &[String],
     request_id: Option<&str>,
 ) -> Result<OAuthTokenResponse, TokenGrantFailure> {
@@ -119,6 +120,10 @@ async fn post_oauth_token_request(
     if !audience.is_empty() {
         audience_param = audience.to_string();
         form_params.push(("audience", &audience_param));
+    }
+
+    if !resource.is_empty() {
+        form_params.push(("resource", resource));
     }
 
     let scope_param;
@@ -198,6 +203,7 @@ pub async fn post_oauth_token_grant(
         token_endpoint,
         form_params,
         params.audience,
+        "",
         params.scopes,
         request_id,
     )
@@ -213,6 +219,8 @@ pub struct TokenExchangeParams<'a> {
     pub subject_token: &'a str,
     pub subject_token_type: &'a str,
     pub audience: &'a str,
+    /// RFC 8707 resource indicator. Empty sends no `resource` parameter.
+    pub resource: &'a str,
     pub scopes: &'a [String],
     pub requested_token_type: &'a str,
 }
@@ -221,7 +229,7 @@ pub struct TokenExchangeParams<'a> {
 ///
 /// Assembles the standard token-exchange form fields, applies defaults for
 /// `client_assertion_type`, `subject_token_type`, and `requested_token_type`,
-/// and conditionally includes `audience` and `scope`. A `request_id` is sent
+/// and conditionally includes `audience`, `resource`, and `scope`. A `request_id` is sent
 /// as the `x-openshell-request-id` header.
 pub async fn post_oauth_token_exchange(
     client: &TokenGrantClient,
@@ -245,6 +253,7 @@ pub async fn post_oauth_token_exchange(
         token_endpoint,
         form_params,
         params.audience,
+        params.resource,
         params.scopes,
         request_id,
     )
@@ -423,10 +432,13 @@ fn classify_http_failure(
     let Ok(response) = serde_json::from_slice::<OAuthErrorResponse>(body) else {
         return endpoint_failure(default, status);
     };
-    if response.openshell_error_contract.as_deref() != Some(ERROR_CONTRACT) {
-        return endpoint_failure(default, status);
-    }
+    let contract = response.openshell_error_contract.as_deref() == Some(ERROR_CONTRACT);
     let (kind, expected_status) = match response.error.as_deref() {
+        Some("invalid_target") => (
+            TokenGrantFailureKind::Configuration,
+            status == reqwest::StatusCode::BAD_REQUEST,
+        ),
+        _ if !contract => return endpoint_failure(default, status),
         Some("provider_authorization_required") => (
             TokenGrantFailureKind::ProviderAuthorizationRequired,
             status == reqwest::StatusCode::CONFLICT,
@@ -890,6 +902,7 @@ mod tests {
                 subject_token: "subject-access-token",
                 subject_token_type: ACCESS_TOKEN_TYPE,
                 audience: "api://resource",
+                resource: "",
                 scopes: &scopes,
                 requested_token_type: "urn:ietf:params:oauth:token-type:id_token",
             },
@@ -932,6 +945,7 @@ mod tests {
             request.form.get("audience").map(String::as_str),
             Some("api://resource")
         );
+        assert!(!request.form.contains_key("resource"));
         assert_eq!(
             request.form.get("scope").map(String::as_str),
             Some("read write")
@@ -939,6 +953,39 @@ mod tests {
         assert_eq!(
             request.form.get("requested_token_type").map(String::as_str),
             Some("urn:ietf:params:oauth:token-type:id_token")
+        );
+    }
+
+    #[tokio::test]
+    async fn token_exchange_posts_resource_when_configured() {
+        let (endpoint, request) = token_endpoint_once(
+            "200 OK",
+            r#"{"access_token":"exchanged-token","token_type":"Bearer","expires_in":60}"#,
+        )
+        .await;
+
+        post_oauth_token_exchange(
+            &test_client(),
+            &endpoint,
+            &TokenExchangeParams {
+                client_assertion: "jwt-svid-token",
+                client_assertion_type: "",
+                subject_token: "subject-access-token",
+                subject_token_type: "",
+                audience: "",
+                resource: "https://mcp.example.com/mcp",
+                scopes: &[],
+                requested_token_type: "",
+            },
+            None,
+        )
+        .await
+        .expect("token exchange should succeed");
+        let request = request.await.expect("endpoint task");
+
+        assert_eq!(
+            request.form.get("resource").map(String::as_str),
+            Some("https://mcp.example.com/mcp")
         );
     }
 
@@ -957,6 +1004,7 @@ mod tests {
                 subject_token: "subject-token",
                 subject_token_type: "",
                 audience: "",
+                resource: "",
                 scopes: &[],
                 requested_token_type: "",
             },
@@ -1064,16 +1112,19 @@ mod tests {
         let provider = adopted_failure_body("provider_authorization_required");
         let workload = adopted_failure_body("workload_identity_rejected");
         let configuration = adopted_failure_body("configuration_error");
+        let invalid_target = r#"{"error":"invalid_target"}"#.to_string();
         let cases = [
             // Contract codes with their defined status over verified HTTPS.
             (&provider, 409, true, Kind::ProviderAuthorizationRequired),
             (&workload, 401, true, Kind::WorkloadIdentityRejected),
             (&workload, 403, true, Kind::WorkloadIdentityRejected),
             (&configuration, 400, true, Kind::Configuration),
+            (&invalid_target, 400, true, Kind::Configuration),
             // Without verified HTTPS or with a contradicting status, nothing is claimed.
             (&provider, 409, false, Kind::Unclassified),
             (&provider, 503, true, Kind::Unclassified),
             (&workload, 409, true, Kind::Unclassified),
+            (&invalid_target, 400, false, Kind::Unclassified),
             // Without the contract, only availability survives.
             (&bare, 401, true, Kind::Unclassified),
             (&unadopted, 409, true, Kind::Unclassified),

@@ -61,6 +61,7 @@ pub mod proto_struct;
 pub mod provider_credentials;
 pub mod replica_routing;
 pub mod resource_admission;
+pub mod resource_indicator;
 #[cfg(unix)]
 pub mod rlimit;
 pub mod rpc_error;
