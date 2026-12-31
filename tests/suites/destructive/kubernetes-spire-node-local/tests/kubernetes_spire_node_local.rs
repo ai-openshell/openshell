@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Node-local Broker access (`ci/values-supervisor-spiffe-node-local.yaml`,
-//! with the `k3s-spire-node-local` fixture): the gateway reaches the SPIRE
+//! with the `spire-node-local` fixture): the gateway reaches the SPIRE
 //! agent on its own node, with no Broker Service in front of the agents.
 //!
 //! As the gateway moves to each node, a registered sandbox acquires its

@@ -212,9 +212,9 @@ agent gate is separate work after calibration.
 selected. CI builds no deb, rpm, or snap packages, and no Docker, Podman or VM
 drivers or lanes: those live in `ai-openshell/desktop` (`tests/suites/drivers`).
 Conformance and the feature suites (`tests/suites/features`) run on the k3s
-installers. The Kubernetes driver suite (`tests/suites/drivers/kubernetes`) runs
-each package on the k3s installers that configure the chart the way it needs,
-such as `k3s-workspace-managed` or `k3s-credentials-vault` (see `TESTING.md`).
+installer. The Kubernetes driver suite (`tests/suites/drivers/kubernetes`) configures
+the chart per package with features such as `managed-workspace` or
+`credential-driver-vault` (see `TESTING.md`).
 The Kubernetes driver suite runs only in `Branch E2E Checks`.
 The required core E2E result also checks five tmachine boots: Ubuntu, Fedora,
 rootful Docker on Ubuntu, and rootful and rootless Podman on Fedora.
@@ -258,21 +258,21 @@ The `ubuntu-k3s` installers pin Agent Sandbox v0.5.0 as the compatibility
 baseline for the v1beta1 Sandbox API. OpenShell also supports v0.4.6 through its
 v1alpha1 fallback, so v0.5.0 is not the overall minimum supported version.
 
-Two more installers run conformance and the Kubernetes `runtime` suite on other
-releases: `k3s-agent-sandbox-v1` on v1.0.3, the local development default, and
-`k3s-agent-sandbox-v1alpha1` on v0.4.6.
+Two more features run conformance and the Kubernetes `runtime` suite on other
+releases: `agent-sandbox-v1` on v1.0.3, the local development default, and
+`agent-sandbox-v1alpha1` on v0.4.6.
 
 The `ubuntu-k3s` lanes register the gateway's ClusterIP Service directly, so
 recreating the Service requires reprovisioning the fixture. The `k3s` lane runs
-one plaintext gateway. The `k3s-ha` lane uses `ubuntu-k3s-postgres` for HA:
+one plaintext gateway. The HA lane uses `ubuntu-k3s+postgres+ha` for HA:
 three gateway replicas sharing PostgreSQL, serving TLS, with the CLI connecting
 over mTLS. Before conformance, every installer waits up to five minutes for a
 connected gateway; interactive shells skip the wait. Each lane uploads its
 JUnit report, nextest log and, after a failure, the guest's diagnostics as an
 `e2e-results-*` artifact.
 
-The `features/gateway-session-migration` row runs on `ubuntu-k3s-postgres` with the
-exclusive `k3s-session-migration` installer. It starts one TLS gateway and four
+The `features/gateway-session-migration` row runs on `ubuntu-k3s+postgres+session-migration` with the
+`k3s` installer. It starts one TLS gateway and four
 shared supervisors with PostgreSQL, then the testkit suite scales and rolls
 the gateway while checking session redistribution and active relay draining.
 
@@ -763,7 +763,7 @@ CI builds push SHA-tagged images to the private CI registry, `ghcr.io/<owner>/op
 
 | File | Role |
 |---|---|
-| `.github/workflows/release-dev.yml` | Publishes the rolling `dev` build on every push to `main`. Builds gateway, sandbox, supervisor, and Envoy service router images and the release binaries and packages, promotes the images to `quay.io/ai-openshell/<component>` as `:dev` and `:<sha>`, and pushes the Helm chart as `oci://quay.io/ai-openshell/charts/openshell:0.0.0-dev` (plus an immutable `0.0.0-dev.<sha>` pin). Also dispatchable manually. |
+| `.github/workflows/release-dev.yml` | Publishes the rolling `dev` build on every push to `main`. Builds gateway, sandbox, supervisor, and Envoy service router images and the release binaries and packages, promotes the images to `quay.io/ai-openshell/<component>` as `:dev` and `:<sha>`, and pushes the Helm chart as `oci://quay.io/ai-openshell/charts/openshell:0.0.0-dev` (plus an immutable `0.0.0-dev.<sha>` pin). Both chart variants use the source SHA as `appVersion` to select matching images after promotion completes. Also dispatchable manually. |
 | `.github/workflows/release.yml` | Manually promote the latest qualified prerelease for a version and branch, create its stable tag, then rebuild and publish. Support releases preserve shared latest channels. Publishes the prerelease's notes preview, retagged, or generates notes when it is unavailable. The notes-only mode generates a release notes preview artifact. Published artifacts are never overwritten: a rerun fills in what is missing, and a bad published artifact is fixed by releasing a new patch version. |
 | `.github/workflows/release-auto-tag.yml` | Weekdays at 14:00 Europe/Zurich, tags the next `-pre.N` on `main` when commits landed since the latest one, then dispatches Pre-release. It skips when the train has no `-pre.1` or its version is already stable, so push each train's `-pre.1` tag by hand. |
 | `.github/workflows/release-prerelease.yml` | Pre-release orchestrator, triggered by prerelease tag pushes or dispatched by Release Auto-Tag or manually. A tagless dispatch creates the next candidate on its branch; explicit tags select existing candidates. Builds, then publishes and qualifies in parallel. Qualification failure fails the run and sends the failure notification; published artifacts remain available. |
@@ -832,7 +832,7 @@ builds use Buildx and its image cache; cache credentials stay within the image-b
 action, and `setup-buildx` exports none.
 
 The `features/service-router-envoy` testkit suite runs with the
-`k3s-service-router-envoy` installer. It deploys the chart's proxy with a discovery
+`envoy-shared` feature. It deploys the chart's proxy with a discovery
 certificate and shared supervisors, then checks distinct application URLs,
 sandbox routing, WebSocket traffic, and independent withdrawal. Gateway-based
 service routing is disabled in this installation.
@@ -841,6 +841,6 @@ After building the local artifacts with `nix run .#build-artifacts`, run the sui
 
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
-  --suite features/service-router-envoy --environment ubuntu-k3s-app-listener-tls \
-  --installer k3s-service-router-envoy
+  --suite features/service-router-envoy --environment ubuntu-k3s --feature envoy-shared --feature app-listener-tls \
+  --feature config-push --feature service-router-envoy --installer k3s
 ```

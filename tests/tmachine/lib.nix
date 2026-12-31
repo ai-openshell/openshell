@@ -11,6 +11,7 @@
   assemble,
   mkInputsDisk,
   applyFeature,
+  deploymentHooks,
   tmachine,
   testRunnerUnwrapped,
 }:
@@ -62,7 +63,11 @@ rec {
         runtime = base.runtime or null;
         rootless = base.rootless or false;
       };
-      applied = map (feature: applyFeature feature target) (lib.flatten features);
+      expanded = lib.flatten features;
+      names = map (feature: feature.name) expanded;
+      repeated = lib.filter (n: lib.count (m: m == n) names > 1) (lib.unique names);
+      applied = map (feature: applyFeature feature target) expanded;
+      deployments = lib.filter (d: d != null) (map (a: a.deployment) applied);
       dependencies = base.images or [ ] ++ lib.concatMap (a: a.images) applied ++ images;
       diskImages = lib.filter (entry: !(entry ? install)) dependencies;
       installImages = lib.filter (entry: entry ? install) dependencies;
@@ -159,20 +164,71 @@ rec {
       };
       setup =
         lib.optionalAttrs (hooks != [ ]) { install = mergeHooks hooks; }
-        // lib.optionalAttrs (imageHooks != [ ]) { images = mergeHooks imageHooks; };
+        // lib.optionalAttrs (imageHooks != [ ]) { images = mergeHooks imageHooks; }
+        // lib.optionalAttrs (deployments != [ ]) { deployments = deploymentHooks deployments; };
     in
+    assert lib.assertMsg (repeated == [ ]) "environment ${name} repeats features: ${toString repeated}";
     builtins.deepSeq [ helmOwners setup ] (
       {
         inherit name;
         disk = assemble.mkBootFiles {
           # .github/actions/setup-nix/action.yml excludes this prefix from Cachix.
-          name = "tmachine-env-${name}";
+          name = "tmachine-env-media";
           inherit image inputs;
           layers = base.layers ++ lib.concatMap (a: a.layers) applied;
         };
       }
       // setup
     );
+
+  # Keep the caller's spelling for lookup and reporting. Defaults affect
+  # composition, while the media derivation depends only on its inputs.
+  mkResolver =
+    {
+      bases,
+      features,
+      environments,
+    }:
+    {
+      environment,
+      additions ? [ ],
+    }:
+    let
+      # A preset may have the same name as its base. Look up the base
+      # directly in the base registry, never through another preset.
+      spec = environments.${environment} or { base = environment; };
+      defaults = spec.features or [ ];
+      selected = defaults ++ additions;
+      lookup = registry: value: if builtins.isString value then registry.${value} else value;
+    in
+    mkEnvironment {
+      name = environment;
+      base = lookup bases spec.base;
+      features = map (lookup features) selected;
+      images = spec.images or [ ];
+      install = spec.install or null;
+    };
+
+  # Keep hooks out of the media derivation: a hook edit need not rebuild it.
+  selectionPackage =
+    resolve: request:
+    let
+      env = resolve request;
+      metadata = pkgs.writeText "tmachine-selection.json" (
+        builtins.toJSON (removeAttrs env [ "disk" ] // { features = request.additions or [ ]; })
+      );
+    in
+    pkgs.runCommand "tmachine-env-selection"
+      {
+        passthru.disk = env.disk;
+        preferLocalBuild = true;
+        allowSubstitutes = false;
+      }
+      ''
+        mkdir "$out"
+        ln -s ${env.disk}/* "$out/"
+        ln -s ${metadata} "$out/selection.json"
+      '';
 
   # A repository's tmachine: its config and the `tmachine` and
   # `openshell-test-runner` wrappers.
@@ -188,9 +244,7 @@ rec {
   #   (TMACHINE_ARTIFACTS, `<repository root>/artifacts` by default), and a
   #   missing one is an error; `vars` are literal values, passed as they are.
   #
-  # The wrappers run from the repository's checkout (they use its root to
-  # find the flake and the artifacts) and need `nix` on PATH, as under
-  # `nix run`.
+  # The wrappers use the working checkout for the flake and artifacts.
   mkTmachine =
     {
       environments,
@@ -207,15 +261,22 @@ rec {
         inherit installers testsuites;
       };
 
-      # Prints an environment's boot files, for TMACHINE_RESOLVE_ENVIRONMENT:
-      # it builds `${envsAttr}.<environment>` from the checkout's flake.
-      # tmachine runs it when it isn't given --environment-dir; the binary
-      # makes no git or Nix calls itself.
+      # Resolve both named disks and added features from the checkout.
       resolveEnvironment = pkgs.writeShellApplication {
         name = "${name}-resolve-environment";
         runtimeInputs = [ pkgs.git ];
         text = ''
           root=$(git rev-parse --show-toplevel)
+          if (( $# > 1 )); then
+            export TMACHINE_ROOT="$root" TMACHINE_NAME="$1" TMACHINE_FEATURES="$2"
+            exec nix build --out-link "$TMACHINE_ENVIRONMENT_OUT_LINK" --print-out-paths --impure --expr '
+              let
+                flake = builtins.getFlake (builtins.getEnv "TMACHINE_ROOT");
+              in flake.legacyPackages.${pkgs.stdenv.hostPlatform.system}.tmachine-select {
+                environment = builtins.getEnv "TMACHINE_NAME";
+                additions = builtins.fromJSON (builtins.getEnv "TMACHINE_FEATURES");
+              }'
+          fi
           # nix comes from PATH: the wrappers run under `nix run`.
           exec nix build --out-link "$TMACHINE_ENVIRONMENT_OUT_LINK" --print-out-paths "$root#${envsAttr}.$1"
         '';

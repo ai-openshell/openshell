@@ -56,13 +56,13 @@ eligible agent, even when the sandbox and supervisor remain on other nodes.
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite drivers/kubernetes/spire \
-  --environment ubuntu-k3s --installer k3s-spire
+  --environment ubuntu-k3s --feature spire --installer k3s
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-spire \
-  --environment ubuntu-k3s --installer k3s-spire
+  --environment ubuntu-k3s --feature spire --installer k3s
 ```
 
-The installers stage pinned SPIRE charts. The suites exercise the full provider
+The SPIRE tmachine environments stage pinned charts. The suites exercise the full provider
 exchange, force acquisition through each agent and a replacement
 agent without re-registering sandboxes, check supervisor
 takeover and stale-session fencing, and force acquisition
@@ -72,5 +72,5 @@ The node-local variant uses external PostgreSQL to move the gateway across
 nodes, restricts Broker egress to its current node, and verifies fresh acquisition
 without a Broker Service, including after its local agent is replaced. It needs
 two nodes or more, and the tmachine k3s environments run one, so it can't run
-until #6249 adds a multi-node environment. The `k3s-spire-node-local` installer
+until #6249 adds a multi-node environment. The `spire-node-local` feature
 still comes up, and CI skips the test there.

@@ -2619,6 +2619,7 @@ where
                 middleware_session: options.middleware_session.take(),
                 middleware_context: options.ctx,
                 deny_uninspected_credentials: options.websocket.deny_uninspected_credentials,
+                credential_rewrite: options.websocket.credential_rewrite,
             },
         )
         .await;
@@ -6056,18 +6057,105 @@ mod tests {
             )
             .await
         });
-        app.write_all(&masked_text_frame(token.as_bytes()))
+        let frame = masked_text_frame(token.as_bytes());
+        app.write_all(&frame).await.unwrap();
+        app.flush().await.unwrap();
+
+        // Rewriting is disabled, so the placeholder is inert: the parsed
+        // relay forwards it unresolved and the connection survives. Metadata
+        // credentials never enable rewriting the policy did not ask for.
+        let mut forwarded = vec![0u8; frame.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            service.read_exact(&mut forwarded),
+        )
+        .await
+        .expect("disabled rewriting must forward the credential frame")
+        .unwrap();
+        assert_eq!(forwarded, frame, "the placeholder must arrive unresolved");
+        assert!(
+            !forwarded
+                .windows(b"synthetic-private-token".len())
+                .any(|w| w == b"synthetic-private-token"),
+            "the secret must never reach the upstream"
+        );
+
+        drop(app);
+        tokio::time::timeout(std::time::Duration::from_secs(1), relay)
             .await
-            .unwrap();
-        let error = tokio::time::timeout(std::time::Duration::from_secs(1), relay)
+            .expect("parsed relay should finish after the client closes")
+            .unwrap()
+            .expect("an inert placeholder must not fail the relay");
+    }
+
+    /// A sandbox with provider credentials and WebSocket rewriting off
+    /// forwards marker text through the product's upgrade path: the parsed
+    /// relay carries the connection (deny-uninspected is on), the placeholder
+    /// is never resolved, no secret reaches the upstream, and the connection
+    /// survives.
+    #[tokio::test]
+    async fn provider_credentialed_websocket_forwards_marker_text_without_rewrite() {
+        let state = placement_test_state();
+        let token = state.snapshot().child_env["API_TOKEN"].clone();
+        let ctx = L7EvalContext {
+            host: "allowed.example.test".into(),
+            port: 443,
+            provider_credentials: Some(state.clone()),
+            ..Default::default()
+        };
+        let (mut app, mut client) = tokio::io::duplex(8192);
+        let (mut upstream, mut service) = tokio::io::duplex(8192);
+        let relay = tokio::spawn(async move {
+            handle_upgrade(
+                &mut client,
+                &mut upstream,
+                Vec::new(),
+                "allowed.example.test",
+                443,
+                UpgradeRelayOptions {
+                    websocket_request: true,
+                    websocket: WebSocketUpgradeBehavior {
+                        credential_rewrite: false,
+                        deny_uninspected_credentials: true,
+                        ..Default::default()
+                    },
+                    secret_resolver: state.resolver(),
+                    ctx: Some(&ctx),
+                    target: "/allowed/socket".into(),
+                    ..Default::default()
+                },
+            )
             .await
+        });
+        let frame = masked_text_frame(token.as_bytes());
+        app.write_all(&frame).await.unwrap();
+        app.flush().await.unwrap();
+
+        let mut forwarded = vec![0u8; frame.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            service.read_exact(&mut forwarded),
+        )
+        .await
+        .expect("marker text must forward through the parsed relay")
+        .unwrap();
+        assert_eq!(
+            forwarded, frame,
+            "the placeholder must arrive unresolved: no secret may replace it"
+        );
+        assert!(
+            !forwarded
+                .windows(b"synthetic-private-token".len())
+                .any(|w| w == b"synthetic-private-token"),
+            "the secret must never reach the upstream"
+        );
+
+        drop(app);
+        tokio::time::timeout(std::time::Duration::from_secs(1), relay)
+            .await
+            .expect("parsed relay should finish after the client closes")
             .unwrap()
-            .unwrap()
-            .expect_err("disabled rewriting must deny credential frames");
-        assert!(error.to_string().contains("rewrite is disabled"), "{error}");
-        let mut sent = Vec::new();
-        service.read_to_end(&mut sent).await.unwrap();
-        assert!(sent.is_empty());
+            .expect("marker text must not fail the relay");
     }
 
     #[tokio::test]
@@ -7736,6 +7824,244 @@ network_policies:
             }
         }
         fixture.assert_requested_keys(&[service_key, identity_key]);
+    }
+
+    /// Deny rules through the relay.
+    ///
+    /// The engine tests in `opa.rs` assert the decision. These drive a request
+    /// through the relay and check what the client and the upstream each
+    /// received.
+    #[cfg(feature = "test-support")]
+    mod deny_rule_relay {
+        use super::*;
+
+        /// Broad access with one path prefix excluded.
+        const COMPLETE: &str = r#"
+network_policies:
+  rest_api:
+    name: rest_api
+    endpoints:
+      - host: api.example.test
+        port: 8080
+        protocol: rest
+        enforcement: enforce
+        access: full
+        deny_rules:
+          - method: "*"
+            path: "/admin/**"
+    binaries:
+      - { path: /usr/bin/curl }
+"#;
+
+        /// The same exclusion with `method` omitted. Validation rejects it, so
+        /// the engine case uses the unvalidated loader.
+        const INCOMPLETE: &str = r#"
+network_policies:
+  rest_api:
+    name: rest_api
+    endpoints:
+      - host: api.example.test
+        ports: [8080]
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: "*", path: "**" }
+        deny_rules:
+          - path: "/admin/**"
+    binaries:
+      - { path: /usr/bin/curl }
+filesystem_policy: { include_workdir: true, read_only: [], read_write: [] }
+landlock: { compatibility: best_effort }
+process: { run_as_user: sandbox, run_as_group: sandbox }
+"#;
+
+        fn relay_context(
+            engine: &OpaEngine,
+        ) -> (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext) {
+            let input = NetworkInput {
+                host: "api.example.test".into(),
+                port: 8080,
+                binary_path: PathBuf::from("/usr/bin/curl"),
+                binary_sha256: "unused".into(),
+                ancestors: vec![],
+                cmdline_paths: vec![],
+            };
+            let (endpoint_config, generation) = engine
+                .query_endpoint_config_with_generation(&input)
+                .expect("endpoint configuration");
+            let config =
+                crate::l7::parse_l7_config(&endpoint_config.expect("endpoint must be inspected"))
+                    .expect("parse endpoint configuration");
+            let tunnel_engine = engine
+                .clone_engine_for_tunnel(generation)
+                .expect("tunnel engine");
+            let ctx = L7EvalContext {
+                host: "api.example.test".into(),
+                port: 8080,
+                request_default_port: Some(8080),
+                policy_name: "rest_api".into(),
+                binary_path: "/usr/bin/curl".into(),
+                ancestors: vec![],
+                cmdline_paths: vec![],
+                ..Default::default()
+            };
+            (config, tunnel_engine, ctx)
+        }
+
+        /// A connected pair of real sockets, so each leg crosses the kernel.
+        async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let addr = listener.local_addr().expect("local address");
+            let (near, far) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+            (near.expect("connect"), far.expect("accept").0)
+        }
+
+        /// Returns `(what the client received, what the upstream received)`.
+        async fn exchange(engine: &OpaEngine, request: &str) -> (String, String) {
+            let (config, tunnel_engine, ctx) = relay_context(engine);
+            let (mut app, mut relay_client) = tcp_pair().await;
+            let (mut relay_upstream, mut upstream) = tcp_pair().await;
+            let relay = tokio::spawn(async move {
+                relay_with_inspection(
+                    &config,
+                    tunnel_engine,
+                    &mut relay_client,
+                    &mut relay_upstream,
+                    &ctx,
+                )
+                .await
+            });
+            app.write_all(request.as_bytes()).await.unwrap();
+
+            // Serve the upstream only once a request actually arrives there. A
+            // denied request never reaches it, so the read times out and the
+            // service's view stays empty.
+            let mut buffer = [0u8; 4096];
+            let seen = match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                upstream.read(&mut buffer),
+            )
+            .await
+            {
+                Ok(Ok(n)) if n > 0 => {
+                    let seen = String::from_utf8_lossy(&buffer[..n]).into_owned();
+                    upstream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await
+                        .unwrap();
+                    seen
+                }
+                _ => String::new(),
+            };
+
+            let mut buffer = [0u8; 4096];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), app.read(&mut buffer))
+                .await
+                .expect("client must receive a response")
+                .expect("client read");
+            let response = String::from_utf8_lossy(&buffer[..n]).into_owned();
+            drop(app);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), relay).await;
+            (response, seen)
+        }
+
+        const PUBLIC_GET: &str = "GET /public/index.html HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n";
+        const ADMIN_GET: &str =
+            "GET /admin/report HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n";
+        const ADMIN_POST: &str = "POST /admin/report HTTP/1.1\r\nHost: api.example.test\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi";
+
+        async fn assert_exclusion_holds(engine: &OpaEngine, label: &str) {
+            let (response, seen) = exchange(engine, PUBLIC_GET).await;
+            assert!(
+                response.starts_with("HTTP/1.1 200 OK"),
+                "{label}: the public route must remain accessible: {response}"
+            );
+            assert!(
+                seen.starts_with("GET /public/index.html"),
+                "{label}: the public request must reach the service: {seen:?}"
+            );
+
+            for (request, what) in [(ADMIN_GET, "excluded read"), (ADMIN_POST, "excluded write")] {
+                let (response, seen) = exchange(engine, request).await;
+                assert!(
+                    response.contains("403 Forbidden"),
+                    "{label}: the {what} must be denied: {response}"
+                );
+                assert!(
+                    seen.is_empty(),
+                    "{label}: the {what} must not reach the service: {seen:?}"
+                );
+            }
+        }
+
+        /// A complete exclusion.
+        #[tokio::test]
+        async fn complete_exclusion_covers_reads_and_writes() {
+            let engine =
+                OpaEngine::from_strings(TEST_POLICY, COMPLETE).expect("complete policy must load");
+            assert_exclusion_holds(&engine, "complete exclusion").await;
+        }
+
+        /// Validation rejects the rule, and the engine reads the absent matcher
+        /// as any method.
+        #[tokio::test]
+        async fn incomplete_exclusion_is_rejected_and_covers_every_method() {
+            let error = match OpaEngine::from_strings(TEST_POLICY, INCOMPLETE) {
+                Ok(_) => panic!("an incomplete deny rule must not load"),
+                Err(error) => format!("{error:?}"),
+            };
+            assert!(
+                error.contains("L7 policy validation failed"),
+                "load must fail on validation: {error}"
+            );
+
+            let engine = OpaEngine::from_strings_unvalidated(TEST_POLICY, INCOMPLETE)
+                .expect("unvalidated fixture loads");
+            assert_exclusion_holds(&engine, "incomplete exclusion").await;
+        }
+
+        /// The separator check reads an omitted matcher the way the deny itself
+        /// does.
+        #[tokio::test]
+        async fn incomplete_query_deny_still_checks_separators() {
+            for matcher in [r#"path: "/admin/**""#, "method: GET"] {
+                let policy = INCOMPLETE.replace(
+                    r#"path: "/admin/**""#,
+                    &format!("{matcher}\n            query: {{ action: delete }}"),
+                );
+                let engine = OpaEngine::from_strings_unvalidated(TEST_POLICY, &policy)
+                    .expect("unvalidated fixture loads");
+                for (query, allowed) in [
+                    ("action=keep", true),
+                    ("x=1%3Baction=delete", true),
+                    ("x=1&action=delete", false),
+                    ("x=1;action=delete", false),
+                ] {
+                    let request = format!(
+                        "GET /admin/x?{query} HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n"
+                    );
+                    let (response, seen) = exchange(&engine, &request).await;
+                    let status = if allowed {
+                        "HTTP/1.1 200"
+                    } else {
+                        "HTTP/1.1 403"
+                    };
+                    assert!(
+                        response.starts_with(status),
+                        "{matcher} {query}: {response}"
+                    );
+                    assert_eq!(
+                        seen.is_empty(),
+                        !allowed,
+                        "{matcher} {query}: upstream saw {seen:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -13037,6 +13363,166 @@ network_policies:
         drop(app);
         drop(upstream);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), relay).await;
+    }
+
+    /// Options derived from the policy config (route selection), rewriting
+    /// off: a marker-bearing message forwards unresolved, and a second
+    /// message on the same connection still reaches the upstream — the
+    /// connection survives marker text.
+    #[tokio::test]
+    async fn route_selected_websocket_without_rewrite_forwards_markers_and_relays_the_next_message()
+    {
+        let data = r#"
+network_policies:
+  route_api:
+    name: route_api
+    endpoints:
+      - host: gateway.example.test
+        port: 443
+        path: "/ws"
+        protocol: websocket
+        enforcement: enforce
+        rules:
+          - allow:
+              method: GET
+              path: "/ws"
+          - allow:
+              method: WEBSOCKET_TEXT
+              path: "/ws"
+    binaries:
+      - { path: /usr/bin/node }
+"#;
+        let engine = OpaEngine::from_strings(TEST_POLICY, data).unwrap();
+        // Derive the endpoint config from the policy the way production
+        // does, so the test fails if the policy parses wrongly.
+        let input = NetworkInput {
+            host: "gateway.example.test".into(),
+            port: 443,
+            binary_path: PathBuf::from("/usr/bin/node"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+        let (endpoint_config, generation) = engine
+            .query_endpoint_config_with_generation(&input)
+            .unwrap();
+        let mut config = crate::l7::parse_l7_config(&endpoint_config.unwrap()).unwrap();
+        assert!(
+            !config.websocket_credential_rewrite,
+            "the policy names no websocket_credential_rewrite"
+        );
+        // provider_credentialed is gateway-derived (an attached provider
+        // whose credentials bind this endpoint); authored policy always
+        // carries false. Simulate the gateway's derivation so the endpoint
+        // runs with deny_uninspected_credentials on — the production
+        // option set for a provider-credentialed endpoint.
+        config.provider_credentialed = true;
+        assert!(config.provider_credentialed);
+        let configs = vec![config];
+        let tunnel_engine = engine.clone_engine_for_tunnel(generation).unwrap();
+        let state = placement_test_state();
+        let placeholder = state.snapshot().child_env["API_TOKEN"].clone();
+        let ctx = L7EvalContext {
+            host: "gateway.example.test".into(),
+            port: 443,
+            request_default_port: Some(443),
+            policy_name: "route_api".into(),
+            binary_path: "/usr/bin/node".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+            secret_resolver: state.resolver(),
+            provider_credentials: Some(state),
+            ..Default::default()
+        };
+
+        let (mut app, mut relay_client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay = tokio::spawn(async move {
+            relay_with_route_selection(
+                &configs,
+                tunnel_engine,
+                &mut relay_client,
+                &mut relay_upstream,
+                &ctx,
+            )
+            .await
+        });
+
+        app.write_all(
+            b"GET /ws HTTP/1.1\r\nHost: gateway.example.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+        let mut forwarded = [0u8; 1024];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            upstream.read(&mut forwarded),
+        )
+        .await
+        .expect("upgrade request should reach upstream")
+        .unwrap();
+        assert!(String::from_utf8_lossy(&forwarded[..n]).contains("Upgrade: websocket"));
+
+        upstream
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let mut response = [0u8; 1024];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(1), app.read(&mut response))
+            .await
+            .expect("client should receive upgrade response")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&response[..n]).contains("101 Switching Protocols"));
+
+        // First message: reserved marker text — the bare prefix plus the
+        // provider's live placeholder from the current snapshot. Even a
+        // placeholder that rewriting could resolve forwards unresolved,
+        // because the endpoint does no rewriting.
+        let first = format!("history mentions openshell:resolve:env: and a stale {placeholder}");
+        app.write_all(&masked_text_frame(first.as_bytes()))
+            .await
+            .unwrap();
+        let (masked, received) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read_text_frame(&mut upstream),
+        )
+        .await
+        .expect("marker message should reach upstream unresolved")
+        .unwrap();
+        assert!(masked, "client-to-server frame must remain masked");
+        assert_eq!(received, first, "the marker text must arrive unchanged");
+        assert!(
+            !received.contains("synthetic-private-token"),
+            "the secret must never reach the upstream"
+        );
+
+        // Second message on the same connection: the relay must still be
+        // alive after relaying marker text.
+        app.write_all(&masked_text_frame(b"second message"))
+            .await
+            .unwrap();
+        let (masked, received) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read_text_frame(&mut upstream),
+        )
+        .await
+        .expect("a second message on the same connection should reach upstream")
+        .unwrap();
+        assert!(masked, "client-to-server frame must remain masked");
+        assert_eq!(received, "second message");
+
+        drop(app);
+        drop(upstream);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), relay)
+            .await
+            .expect("relay should finish after the client closes");
+        result
+            .unwrap()
+            .expect("marker text must not fail the relay");
     }
 
     #[tokio::test]

@@ -43,13 +43,13 @@ docker run --rm openshell/e2e-mcp-conformance:dev \
 
 ## Running
 
-The suite runs in `ubuntu-k3s-mcp-conformance`, whose install hook imports the image
+The suite runs in `ubuntu-k3s+mcp-conformance`, whose install hook imports the image
 into k3s and unpacks the runner in `/opt/openshell-mcp-conformance`. Build the
 inputs with `nix run .#build-artifacts`, then run:
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-k3s-mcp-conformance --installer k3s \
+  --environment ubuntu-k3s --feature mcp-conformance --installer k3s \
   --family features --package mcp-conformance
 ```
 

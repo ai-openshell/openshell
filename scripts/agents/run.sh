@@ -416,6 +416,9 @@ expand_home_path() {
     local path="$1"
     case "$path" in
         \~) printf '%s' "$HOME" ;;
+        # Codex keeps its login under CODEX_HOME when that is set. Other
+        # `~/.codex/...` paths are explicit files and expand against $HOME.
+        \~/.codex/auth.json) printf '%s/auth.json' "${CODEX_HOME:-$HOME/.codex}" ;;
         \~/*) printf '%s/%s' "$HOME" "${path#\~/}" ;;
         *) printf '%s' "$path" ;;
     esac

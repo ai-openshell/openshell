@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use tmachine::config::Config;
-use tmachine::{EnvironmentDisk, Session};
+use tmachine::{Selection, Session};
 
 use crate::bundle::{Bundle, Kind, PROFILE, PROGRAM_BINARY, READY_BINARY};
 use crate::disruption::Disruption;
@@ -118,7 +118,7 @@ impl fmt::Display for Status {
 /// One run: a bundle in one tmachine environment.
 pub struct Run<'a> {
     /// The tmachine environment, e.g. `ubuntu-k3s`.
-    pub environment: &'a str,
+    pub selection: &'a Selection,
     /// Its boot files; resolved by name when absent.
     pub environment_dir: Option<&'a Path>,
     /// The tmachine installer, e.g. `k3s`.
@@ -146,13 +146,12 @@ pub struct Run<'a> {
 
 /// Run the tests. Every failure, including provisioning, becomes a status.
 pub async fn run(config: &Config, run: &Run<'_>) -> Status {
-    let label = format!("{} / {}", run.environment, run.installer);
+    let label = format!("{} / {}", run.selection, run.installer);
     if let Err(error) = prepare_results(run.results) {
         return Status::Error(format!("{error:#}"));
     }
     eprintln!("==> {label}: provisioning");
-    let session = match provision(config, run.environment, run.environment_dir, run.installer).await
-    {
+    let session = match provision(config, run).await {
         Ok(session) => session,
         Err(error) => return Status::Error(format!("provision environment: {error:#}")),
     };
@@ -188,16 +187,10 @@ pub async fn run(config: &Config, run: &Run<'_>) -> Status {
 
 /// Boot a tmachine environment by name from its boot files, with OpenShell
 /// installed by the named installer.
-async fn provision(
-    config: &Config,
-    environment: &str,
-    environment_dir: Option<&Path>,
-    installer: &str,
-) -> Result<Session> {
-    let environment = config.environment(environment)?;
-    let installer = config.installer(installer)?;
-    let env_disk = EnvironmentDisk::resolve(&environment.name, environment_dir).await?;
-    Session::up(&env_disk, environment, installer).await
+async fn provision(config: &Config, run: &Run<'_>) -> Result<Session> {
+    let installer = config.installer(run.installer)?;
+    let resolved = run.selection.resolve(config, run.environment_dir).await?;
+    Session::up(&resolved.disk, &resolved.environment, installer).await
 }
 
 /// Create the results directory, and remove an earlier run's results so they
@@ -286,7 +279,7 @@ async fn run_disruption(
         run.bundle.kind() == Kind::Nextest,
         "--disruption runs a nextest bundle, not a program"
     );
-    let label = format!("{} / {}", run.environment, run.installer);
+    let label = format!("{} / {}", run.selection, run.installer);
     // The installer provides the disruption. Check that it does before seeding.
     let step = disruption.path();
     let provided = session.exec(&["test", "-x", &step]).await?.status.success();

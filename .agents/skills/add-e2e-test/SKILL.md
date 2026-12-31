@@ -10,7 +10,10 @@ metadata:
 1. Use [Adding a test](../../../TESTING.md#adding-a-test) to choose the family
    and run mode. Follow its README and prefer an existing package.
 2. Check the [matrix](../../../tests/suites/ci-matrix.yaml) for a suitable
-   environment and installer. Reuse [support crates](../../../tests/support/README.md)
+   environment and installer. List independent fixtures explicitly in order,
+   e.g. `features: [keycloak, oidc]`. Include each fixture once across environment
+   defaults and row additions. For `run --matrix`, pass `--environment` and repeat
+   `--feature` in row order. Reuse [support crates](../../../tests/support/README.md)
    or extend [tmachine](../../../tests/tmachine/README.md) if setup is missing.
    Register new sandbox [workload images](../../../tests/workload/README.md#add-a-suite-image) for publication and offline import.
 3. Follow [Writing a test](../../../tests/testkit/README.md#writing-a-test).

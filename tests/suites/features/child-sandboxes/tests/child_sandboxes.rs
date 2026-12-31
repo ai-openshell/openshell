@@ -14,8 +14,8 @@
 //! `[openshell.gateway]`. It must also write its OCSF events as JSONL
 //! (`OPENSHELL_OCSF_JSON=1`) to a directory the tests can read, named by
 //! `OPENSHELL_TEST_GATEWAY_OCSF_DIR`. Under `openshell-test-runner`, the
-//! `ubuntu-k3s-gateway-ocsf` environment provides the directory and variable.
-//! The `k3s-child-sandboxes` installer configures the gateway. Against your
+//! `ubuntu-k3s+gateway-ocsf` environment provides the directory and variable.
+//! The `child-sandboxes` feature configures the gateway. Against your
 //! own gateway, set the variable yourself. A missing variable fails the test.
 //!
 //! Each test creates its parent before its children, so cleanup deletes the

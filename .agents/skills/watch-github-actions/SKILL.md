@@ -159,11 +159,11 @@ App-listener E2E uses the testkit suites `drivers/kubernetes/app-listener` and
 `drivers/kubernetes/app-listener-disabled`. Their rows in
 `tests/suites/ci-matrix.yaml` cover dedicated poll/push and shared supervisors,
 including explicitly disabled listeners. Inspect the corresponding
-`e2e-results-drivers-kubernetes-app-listener[-disabled]-ubuntu-k3s-app-listener-tls-<installer>`
+`e2e-results-drivers-kubernetes-app-listener[-disabled]-ubuntu-k3s+app-listener-tls+app-listener[+features]-k3s`
 artifact for nextest results and guest diagnostics.
 
-The `features/service-router-envoy` rows use `k3s-service-router-envoy` and
-`k3s-service-router-envoy-dedicated`. Both run direct-router and chart-created
+The `features/service-router-envoy` rows use `envoy` or `envoy-shared` followed by
+`app-listener-tls`, `config-push` and `service-router-envoy`. Both run direct-router and chart-created
 Gateway/TLSRoute checks with pinned Envoy Gateway and a ClusterIP data plane.
 For ingress-only failures, inspect the Gateway's current `Programmed` condition
 and TLSRoute parent `Accepted`/`ResolvedRefs` conditions before investigating

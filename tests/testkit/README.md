@@ -290,11 +290,12 @@ When a conformance, continuity, features, drivers or destructive test can't pass
 in one CI environment, keep it in the row and skip it there instead of using
 `#[ignore]` everywhere:
 
-1. File an issue for the bug.
+1. File an issue for the bug. The issue must have the `state:frozen` label
+   so the stale bot won't close it while the test is skipped.
 2. Add the test, issue URL and affected environments to the shared
    [`unsupported.yaml`](../suites/unsupported.yaml). Each environment is an
    `<environment>/<installer>` pair from the
-   [E2E matrix](../suites/ci-matrix.yaml), such as `ubuntu-k3s-postgres/k3s-ha`, or a
+   [E2E matrix](../suites/ci-matrix.yaml), such as `ubuntu-k3s+postgres+ha/k3s`, or a
    host lane (`docker`, `podman`, `kubernetes` or `vm`).
 3. Delete the entry in the PR that fixes the bug.
 
