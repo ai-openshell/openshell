@@ -16,6 +16,7 @@ pub use qemu::{EnvironmentDisk, Session, install, ssh_port, test, until_signal};
 
 use anyhow::{Context, Result, ensure};
 use config::{Config, Environment};
+use std::fmt;
 use std::path::Path;
 
 #[derive(clap::Args, Debug)]
@@ -24,6 +25,25 @@ pub struct Selection {
     /// Append a feature to the environment (repeat in layer order).
     #[arg(long = "feature")]
     pub features: Vec<String>,
+}
+
+/// Display a selection borrowed from a matrix row without copying its fields.
+pub struct SelectionLabel<'a>(pub &'a str, pub &'a [String]);
+
+impl fmt::Display for SelectionLabel<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)?;
+        for feature in self.1 {
+            write!(f, "+{feature}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Selection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        SelectionLabel(&self.environment, &self.features).fmt(f)
+    }
 }
 
 pub fn validate_selection(environment: &str, features: &[String]) -> Result<()> {
@@ -83,6 +103,17 @@ impl Selection {
         );
         Ok(env)
     }
+}
+
+#[test]
+fn selection_displays_only_requested_features_in_order() {
+    let mut selection = Selection {
+        environment: "ubuntu-k3s".into(),
+        features: vec![],
+    };
+    assert_eq!(selection.to_string(), "ubuntu-k3s");
+    selection.features = vec!["ipv6".into(), "postgres".into()];
+    assert_eq!(selection.to_string(), "ubuntu-k3s+ipv6+postgres");
 }
 
 #[test]

@@ -326,7 +326,7 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
     )
     .await;
 
-    let label = format!("{} / {} / {family}", selection.environment, args.installer);
+    let label = format!("{selection} / {} / {family}", args.installer);
     eprintln!("\n{label}: {status}");
     eprintln!("Results: {}", results.display());
     match &status {

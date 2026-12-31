@@ -146,7 +146,7 @@ pub struct Run<'a> {
 
 /// Run the tests. Every failure, including provisioning, becomes a status.
 pub async fn run(config: &Config, run: &Run<'_>) -> Status {
-    let label = format!("{} / {}", run.selection.environment, run.installer);
+    let label = format!("{} / {}", run.selection, run.installer);
     if let Err(error) = prepare_results(run.results) {
         return Status::Error(format!("{error:#}"));
     }
@@ -279,7 +279,7 @@ async fn run_disruption(
         run.bundle.kind() == Kind::Nextest,
         "--disruption runs a nextest bundle, not a program"
     );
-    let label = format!("{} / {}", run.selection.environment, run.installer);
+    let label = format!("{} / {}", run.selection, run.installer);
     // The installer provides the disruption. Check that it does before seeding.
     let step = disruption.path();
     let provided = session.exec(&["test", "-x", &step]).await?.status.success();
