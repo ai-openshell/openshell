@@ -56,10 +56,7 @@ declaration: target:
 let
   name = declaration.name or (throw "tmachine: a feature has no name");
   fail = msg: throw "tmachine: feature ${name}: ${msg}";
-  body = removeAttrs declaration [
-    "name"
-    "requires"
-  ];
+  body = removeAttrs declaration [ "name" ];
   fields = builtins.attrNames body;
   implementations = lib.intersectLists runtimes fields;
   runtimeSpecific = implementations != [ ];

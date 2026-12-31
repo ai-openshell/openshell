@@ -415,22 +415,13 @@ in
         "spire"
         "additional-ca"
       ]).disk.drvPath;
-    assert !(builtins.tryEval (preset [ features.envoy ] [ ]).disk.drvPath).success;
-    assert
-      (preset [ "envoy" features.app-listener-tls ] [ ]).disk.drvPath == (select [
-        "envoy"
-        "app-listener-tls"
-      ]).disk.drvPath;
-    assert invalid [ "spire-node-local" ];
-    assert invalid [ "autoscaling" ];
-    assert
-      (select [ "spire" ]).disk.drvPath != (select [
-        "spire-node-local"
-        "postgres"
-      ]).disk.drvPath;
+    assert (preset [ features.envoy ] [ ]).disk.drvPath == (select [ "envoy" ]).disk.drvPath;
+    assert lib.last features.envoy == features.app-listener-tls;
+    assert lib.last features.autoscaling == features.postgres;
+    assert lib.last features.spire-node-local == features.postgres;
+    assert (select [ "spire" ]).disk.drvPath != (select [ "spire-node-local" ]).disk.drvPath;
     assert (hookOnly "a").disk.drvPath == (hookOnly "b").disk.drvPath;
     assert (hookOnly "a").install != (hookOnly "b").install;
-    assert invalid [ "envoy" ];
     assert invalid [
       "keycloak"
       "oidc"
@@ -438,13 +429,7 @@ in
     assert invalid [
       "spire"
       "spire-node-local"
-      "postgres"
     ];
-    assert
-      (select [
-        "envoy"
-        "app-listener-tls"
-      ]).disk.drvPath != "";
     assert (select [ "workloads" ]).disk.drvPath == (select [ ]).disk.drvPath;
     assert (select [ "workloads" ]).images != (select [ ]).images;
     assert (select [ "workloads" ]).images.inputs ? openshell_workload_e2e_make;

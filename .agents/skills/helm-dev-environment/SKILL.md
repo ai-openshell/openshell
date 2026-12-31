@@ -628,7 +628,7 @@ offline tmachine environment rather than reusing a developer cluster:
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-autoscaling \
-  --environment ubuntu-k3s+autoscaling+postgres --installer k3s-autoscaling
+  --environment ubuntu-k3s+autoscaling --installer k3s-autoscaling
 ```
 
 The environment provisions KEDA and Prometheus; the test creates real sandboxes

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-{ pkgs, tmachineLib, ... }:
+args@{ pkgs, tmachineLib, ... }:
 let
   inherit (tmachineLib) image;
   kedaChart = pkgs.fetchurl {
@@ -64,7 +64,6 @@ in
 [
   {
     name = "keda";
-    requires = [ "postgres" ];
     k3s = {
       airgapImages = kedaImages;
       namespace = "keda";
@@ -118,4 +117,5 @@ in
       manifests = [ ../../../deploy/kube/manifests/openshell-autoscaling-metrics.yaml ];
     };
   }
+  (import ./postgres.nix args)
 ]

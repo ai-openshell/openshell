@@ -25,7 +25,7 @@
 - test: kubernetes_spire_node_local::node_local_broker_follows_the_gateway_across_nodes
   issue: https://github.com/ai-openshell/openshell/issues/6249
   environments:
-    - ubuntu-k3s+spire-node-local+postgres/k3s-spire-node-local
+    - ubuntu-k3s+spire-node-local/k3s-spire-node-local
 
 # One supervisor per node needs two nodes or more to show that each sandbox
 # stays on its own node's supervisor.

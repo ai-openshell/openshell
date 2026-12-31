@@ -242,11 +242,11 @@ in
 }
 ```
 
-tmachine selects exactly one implementation. This example fails on k3s and plain bases. Only `name`, optional `requires` and runtime keys may appear at the top level in this form. There is no inheritance or merging between implementations. See [OTLP](features/otlp/default.nix) for a fixture with Podman and k3s implementations.
+tmachine selects exactly one implementation. This example fails on k3s and plain bases. Only `name` and runtime keys may appear at the top level in this form. There is no inheritance or merging between implementations. See [OTLP](features/otlp/default.nix) for a fixture with Podman and k3s implementations.
 
-Use `requires = [ "app-listener-tls" ];` beside `name` to require another
-feature. tmachine checks names after expanding the entire selection, including
-inline definitions and composite features. It never inserts or reorders features.
+When a fixture always uses another feature, return a list that imports it.
+For example, [Envoy](features/envoy/default.nix) includes `app-listener-tls`,
+so its rows select only `envoy`. tmachine flattens nested lists in order.
 
 Implementation fields go beside `name` for universal features or inside the selected runtime for runtime-specific features. `container` and `driverSettings` are only valid inside `docker` and `podman`. The cluster fields (`namespace` through `helmValues` below) are only valid inside `k3s`, and rely on k3s itself, not just Kubernetes.
 
@@ -278,13 +278,13 @@ Use the environment selected in `tests/suites/ci-matrix.yaml`. Each environment 
 | `ubuntu-k3s+ipv6+postgres` | IPv6 and PostgreSQL | `k3s-ha` |
 | `ubuntu-k3s+regcred` | Image pull Secret | Managed workspaces and naming upgrades |
 | `ubuntu-k3s+app-listener-tls` | Wildcard TLS Secret and test CA | App listeners |
-| `ubuntu-k3s+envoy+app-listener-tls` | Listener TLS, Envoy Gateway and GatewayClass | Both `k3s-service-router-envoy` variants |
+| `ubuntu-k3s+envoy` | Listener TLS, Envoy Gateway and GatewayClass | Both `k3s-service-router-envoy` variants |
 | `ubuntu-k3s+corporate-proxy` | Node proxy, cluster DNS, credentials and CA | `k3s-corporate-proxy` |
 | `ubuntu-k3s+openbao` | OpenBao with persistent storage, static unseal and Kubernetes auth | `k3s-credentials-vault` |
 | `ubuntu-k3s+spire` | SPIRE server, agents, CSI driver and Broker Service | `k3s-spire`, `k3s-spire-dedicated` |
 | `ubuntu-k3s+spire+additional-ca` | SPIRE and the test CA for HTTPS token refresh at `host.openshell.internal` | `k3s-spire` for `features/provider-token-exchange` |
-| `ubuntu-k3s+spire-node-local+postgres` | SPIRE without the Broker Service, plus PostgreSQL | `k3s-spire-node-local` |
-| `ubuntu-k3s+autoscaling+postgres` | PostgreSQL, KEDA, Prometheus and scrape policy | `k3s-autoscaling` |
+| `ubuntu-k3s+spire-node-local` | SPIRE without the Broker Service, plus PostgreSQL | `k3s-spire-node-local` |
+| `ubuntu-k3s+autoscaling` | PostgreSQL, KEDA, Prometheus and scrape policy | `k3s-autoscaling` |
 
 Anyone with access to cached layers can read the disposable listener, proxy and OpenBao keys. OpenBao generates the root token in the guest on first boot. The service router image and its discovery credentials stay with the installer.
 

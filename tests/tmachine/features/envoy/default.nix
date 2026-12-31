@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-{ pkgs, tmachineLib, ... }:
+args@{ pkgs, tmachineLib, ... }:
 let
   inherit (tmachineLib) image;
   envoyGatewayManifest = pkgs.fetchurl {
@@ -31,28 +31,30 @@ let
   ];
 
 in
-{
-  name = "envoy";
-  requires = [ "app-listener-tls" ];
-  k3s = {
-    airgapImages = envoyGatewayImages;
-    manifests = [ envoyGatewayManifest ];
-    namespace = "envoy-gateway-system";
-    ready = [ "deployment/envoy-gateway" ];
-    files = [
-      {
-        path = "var/lib/openshell/k3s/envoy-gateway.yaml";
-        src = "${../../../support/kube/fixtures/envoy-gateway.yaml}";
-      }
-    ];
-    setup = pkgs.writeText "configure-envoy" ''
-      #!/bin/sh
-      set -eu
-      kubectl wait --for=condition=Established --timeout=120s \
-        crd/gatewayclasses.gateway.networking.k8s.io crd/gateways.gateway.networking.k8s.io \
-        crd/tlsroutes.gateway.networking.k8s.io crd/envoyproxies.gateway.envoyproxy.io
-      kubectl apply -f /var/lib/openshell/k3s/envoy-gateway.yaml
-      kubectl wait --for=condition=Accepted gatewayclass/eg --timeout=120s
-    '';
-  };
-}
+[
+  {
+    name = "envoy";
+    k3s = {
+      airgapImages = envoyGatewayImages;
+      manifests = [ envoyGatewayManifest ];
+      namespace = "envoy-gateway-system";
+      ready = [ "deployment/envoy-gateway" ];
+      files = [
+        {
+          path = "var/lib/openshell/k3s/envoy-gateway.yaml";
+          src = "${../../../support/kube/fixtures/envoy-gateway.yaml}";
+        }
+      ];
+      setup = pkgs.writeText "configure-envoy" ''
+        #!/bin/sh
+        set -eu
+        kubectl wait --for=condition=Established --timeout=120s \
+          crd/gatewayclasses.gateway.networking.k8s.io crd/gateways.gateway.networking.k8s.io \
+          crd/tlsroutes.gateway.networking.k8s.io crd/envoyproxies.gateway.envoyproxy.io
+        kubectl apply -f /var/lib/openshell/k3s/envoy-gateway.yaml
+        kubectl wait --for=condition=Accepted gatewayclass/eg --timeout=120s
+      '';
+    };
+  }
+  (import ../app-listener-tls args)
+]

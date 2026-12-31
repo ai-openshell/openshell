@@ -109,7 +109,6 @@ in
   }
   {
     name = "spire";
-    requires = pkgs.lib.optional nodeLocal "postgres";
     k3s = {
       airgapImages = spireImages;
       namespace = "spire";
