@@ -57,14 +57,11 @@ prepare_agent_image_transport() {
         fail "Kubernetes needs --image REGISTRY/REPOSITORY@sha256:DIGEST, --k3d-cluster NAME, or --publish-image REGISTRY/REPOSITORY:TAG"
     elif [[ "$GATEWAY_DRIVER" == vm ]]; then
         IMAGE_MODE=engine
-        # The VM driver reads a local image from one engine: Docker when it
-        # responds, otherwise Podman. Build there or the driver misses the tag.
+        # Build where the VM driver looks first: Docker when it responds,
+        # otherwise Podman. Like the Docker and Podman drivers, the launcher
+        # cannot see which endpoint the gateway itself reads.
         local vm_engine
-        vm_engine="$(vm_image_engine)" || fail "a VM gateway needs a running Docker or Podman engine to build locally; use --image REGISTRY/REPOSITORY@sha256:DIGEST or --publish-image REGISTRY/REPOSITORY:TAG instead"
-        if [[ -n "${CONTAINER_ENGINE:-}" && "$(printf '%s' "$CONTAINER_ENGINE" | tr '[:upper:]' '[:lower:]')" != "$vm_engine" ]]; then
-            fail "CONTAINER_ENGINE=$CONTAINER_ENGINE would build into a store the VM driver does not read (it reads $vm_engine); unset CONTAINER_ENGINE, or use --image or --publish-image"
-        fi
-        require_vm_engine_endpoint_shared "$vm_engine"
+        vm_engine="$(vm_image_engine)" || fail "a VM gateway needs a running Docker or Podman engine to build locally; use --image REGISTRY/REPOSITORY@sha256:DIGEST or --publish-image REGISTRY/REPOSITORY:TAG"
         set_agent_build_engine "$vm_engine"
     else
         IMAGE_MODE=engine
@@ -83,43 +80,6 @@ vm_image_engine() {
         fi
     done
     return 1
-}
-
-# The launcher cannot ask the gateway which engine endpoint it reads, so it only
-# builds locally when its own endpoint is the one the VM driver resolves with no
-# overrides. Anything redirected (DOCKER_HOST, CONTAINER_HOST, a named Podman
-# connection, a non-default Docker context) could build into a store the gateway
-# never reads, and the sandbox would fail after provider setup. Refuse early and
-# point at registry delivery instead. The driver's defaults are fixed here, not
-# read from the environment, so a launcher-side override cannot satisfy the check.
-require_vm_engine_endpoint_shared() {
-    local engine="$1" endpoint="" socket launcher_socket driver_socket remote
-    local registry_hint="use --image REGISTRY/REPOSITORY@sha256:DIGEST or --publish-image REGISTRY/REPOSITORY:TAG"
-    if [[ "$engine" == docker ]]; then
-        [[ -z "${DOCKER_HOST:-}" ]] || fail "DOCKER_HOST redirects the launcher's Docker endpoint, so the image may land in a store the VM gateway does not read; unset it, or $registry_hint"
-        endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" || endpoint=""
-        socket="${endpoint#unix://}"
-        # Both paths must resolve: two failed lookups must not compare equal.
-        launcher_socket="$(realpath "$socket" 2>/dev/null)" || launcher_socket=""
-        driver_socket="$(realpath /var/run/docker.sock 2>/dev/null)" || driver_socket=""
-        [[ "$endpoint" == unix://* && -n "$launcher_socket" && -n "$driver_socket" && "$launcher_socket" == "$driver_socket" ]] \
-            || fail "the launcher's Docker endpoint '${endpoint:-unknown}' does not resolve to the VM driver's default socket, so the image may land in a store the VM gateway does not read; $registry_hint"
-    else
-        [[ -z "${CONTAINER_HOST:-}" ]] || fail "CONTAINER_HOST redirects the launcher's Podman endpoint, so the image may land in a store the VM gateway does not read; unset it, or $registry_hint"
-        [[ -z "${CONTAINER_CONNECTION:-}" ]] || fail "CONTAINER_CONNECTION selects a named Podman connection, so the image may land in a store the VM gateway does not read; unset it, or $registry_hint"
-        remote="$(podman info --format '{{.Host.ServiceIsRemote}}' 2>/dev/null)" || remote=""
-        case "$remote" in
-            false) ;;
-            true)
-                # The driver follows only the default Podman machine connection.
-                # Any other saved default can point at a different store.
-                podman system connection list --format json 2>/dev/null | ruby -rjson -e \
-                    'exit(JSON.parse(STDIN.read).any? { |c| c["Default"] && c["IsMachine"] } ? 0 : 1)' 2>/dev/null \
-                    || fail "the launcher's default Podman connection is not a Podman machine, so the image may land in a store the VM gateway does not read; $registry_hint"
-                ;;
-            *) fail "cannot determine the launcher's Podman endpoint, so the image may land in a store the VM gateway does not read; $registry_hint" ;;
-        esac
-    fi
 }
 
 set_agent_build_engine() {

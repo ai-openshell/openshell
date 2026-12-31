@@ -37,16 +37,12 @@ gateway host. The driver reads Docker when it responds and Podman otherwise, so
 the launcher builds into that engine. It refuses a `CONTAINER_ENGINE` that
 names the other one, because the driver would not find the image.
 
-The launcher cannot ask the gateway which engine endpoint it reads, so it
-builds locally only when its own endpoint is the driver's default. For Docker,
-the active context's socket and `/var/run/docker.sock` must both resolve and
-match, and `DOCKER_HOST` must be unset. For Podman, `CONTAINER_HOST` and
-`CONTAINER_CONNECTION` must be unset, and a remote Podman service must use the
-default Podman machine connection, the only remote connection the driver
-follows. Otherwise the launcher stops before provider setup. The gateway must
-also run with default endpoints, which the launcher cannot check.
-When either side is redirected or the gateway host cannot share a local engine
-with the builder, use `--image` with a digest-pinned registry reference, or
+As with the Docker and Podman drivers, the launcher cannot ask the gateway which
+engine endpoint it reads, so it assumes both use the same one. If the gateway
+host cannot share a local engine with the launcher, or either side redirects its
+endpoint (for example `DOCKER_HOST`, `CONTAINER_HOST`, or a non-default
+context), the sandbox fails after provider setup because the driver never sees
+the image. Use `--image` with a digest-pinned registry reference, or
 `--publish-image`. Neither needs a local engine to match. The VM guest must
 provide `/dev/stdin`. VM drivers that predate
 [ai-openshell/desktop#48](https://github.com/ai-openshell/desktop/pull/48) omit
