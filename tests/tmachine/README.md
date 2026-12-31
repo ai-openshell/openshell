@@ -31,8 +31,9 @@ nix run .#tmachine -- setup ubuntu-k3s --feature spire --feature additional-ca
 ```
 
 In `ci-matrix.yaml`, use `environment: ubuntu-k3s` and
-`features: [spire, additional-ca]`. The runner passes `ubuntu-k3s+spire+additional-ca`
-to CI and uses that spelling for exact row and unsupported-test lookup.
+`features: [spire, additional-ca]`. CI uses `ubuntu-k3s+spire+additional-ca`
+as a label for jobs, artifacts and unsupported-test lookup. For `run --matrix`,
+pass `--environment ubuntu-k3s --feature spire --feature additional-ca`.
 Defaults come first. Order matters; applying a feature twice, including through
 a composite feature, fails. Resolve all features before first boot. K3s imports
 fixture images such as PostgreSQL from `inputs.ext4`; workload archives such as
@@ -164,8 +165,7 @@ The module exports named disks under `legacyPackages.tmachine-envs` and the
 selection function `legacyPackages.tmachine-select`. It builds `packages.tmachine`,
 `openshell-test-runner`, `openshell-test-runner-prebuilt` and `openshell-test-matrix`
 with core's nixpkgs. Desktop pulls base layers from core's Cachix and builds its
-feature layers locally. Use letters, digits, hyphens and underscores for names;
-`+` separates a request's components.
+feature layers locally. Use letters, digits, hyphens and underscores for names.
 
 For `openshell-test-runner build`, select `guest = inputs.openshell.lib.${system}.tmachine.toolchains."${pkgs.stdenv.hostPlatform.parsed.cpu.name}-musl"` in `perSystem`. Set `tmachine.runner.runtimeEnv = guest.env;` and `tmachine.runner.runtimeInputs = [ (rustToolchain.override { targets = [ guest.target ]; }) ];` using your repository's Rust toolchain.
 
@@ -280,7 +280,7 @@ Implementation fields go beside `name` for universal features or inside the sele
 
 Use the environment selected in `tests/suites/ci-matrix.yaml`. Each environment waits for its fixtures before Ansible installs OpenShell.
 
-| Environment | Fixtures | Installers |
+| CI label | Fixtures | Installers |
 |---|---|---|
 | `ubuntu-k3s+postgres` | PostgreSQL | `k3s-ha`, `k3s-shared-supervisor-ha`, `k3s-session-migration` |
 | `ubuntu-k3s+ipv6+postgres` | IPv6 and PostgreSQL | `k3s-ha` |

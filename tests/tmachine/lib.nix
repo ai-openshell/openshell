@@ -206,7 +206,7 @@ rec {
       !(bases ? ${environment}) || bare
     ) "tmachine: environment shadows base ${environment}";
     mkEnvironment {
-      name = lib.concatStringsSep "+" ([ environment ] ++ additions);
+      name = environment;
       base = lookup bases spec.base;
       features = map (lookup features) selected;
       images = spec.images or [ ];
@@ -220,7 +220,7 @@ rec {
       env = resolve request;
       metadata = pkgs.writeText "tmachine-selection.json" (
         builtins.toJSON {
-          key = env.name;
+          features = request.additions or [ ];
           environment = removeAttrs env [ "disk" ];
         }
       );
@@ -278,17 +278,16 @@ rec {
         runtimeInputs = [ pkgs.git ];
         text = ''
           root=$(git rev-parse --show-toplevel)
-          if [[ "$1" == *+* ]]; then
+          if (( $# > 1 )); then
             # Only the checkout path and request come from the caller. Keep
             # both out of the Nix expression, which selects the locked flake.
-            export TMACHINE_ROOT="$root" TMACHINE_REQUEST="$1"
+            export TMACHINE_ROOT="$root" TMACHINE_NAME="$1" TMACHINE_FEATURES="$2"
             exec nix build --out-link "$TMACHINE_ENVIRONMENT_OUT_LINK" --print-out-paths --impure --expr '
               let
                 flake = builtins.getFlake (builtins.getEnv "TMACHINE_ROOT");
-                parts = builtins.filter builtins.isString (builtins.split "[+]" (builtins.getEnv "TMACHINE_REQUEST"));
               in flake.legacyPackages.${pkgs.stdenv.hostPlatform.system}.tmachine-select {
-                environment = builtins.head parts;
-                additions = builtins.tail parts;
+                environment = builtins.getEnv "TMACHINE_NAME";
+                additions = builtins.fromJSON (builtins.getEnv "TMACHINE_FEATURES");
               }'
           fi
           # nix comes from PATH: the wrappers run under `nix run`.

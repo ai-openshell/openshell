@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tmachine::config::Config;
-use tmachine::{ResolvedEnvironment, install, selection_key, test};
+use tmachine::{ResolvedEnvironment, install, test};
 
 #[derive(Parser)]
 #[command(name = "tmachine")]
@@ -27,8 +27,9 @@ struct Selection {
 }
 
 impl Selection {
-    fn key(&self) -> Result<String> {
-        selection_key(&self.environment, &self.features)
+    async fn resolve(&self, config: &Config, dir: Option<PathBuf>) -> Result<ResolvedEnvironment> {
+        ResolvedEnvironment::resolve(config, &self.environment, &self.features, dir.as_deref())
+            .await
     }
 }
 
@@ -70,8 +71,7 @@ async fn run(cli: Cli) -> Result<()> {
     let config = Config::load(&cli.config)?;
     match cli.command {
         Command::Setup(selection) => {
-            let key = selection.key()?;
-            let resolved = ResolvedEnvironment::resolve(&config, &key, None).await?;
+            let resolved = selection.resolve(&config, None).await?;
             println!("{}", resolved.disk.path().display());
         }
         Command::Install {
@@ -79,10 +79,8 @@ async fn run(cli: Cli) -> Result<()> {
             selection,
             installer,
         } => {
-            let key = selection.key()?;
             let installer = config.installer(&installer)?;
-            let resolved =
-                ResolvedEnvironment::resolve(&config, &key, environment_dir.as_deref()).await?;
+            let resolved = selection.resolve(&config, environment_dir).await?;
             install(&resolved.disk, &resolved.environment, installer).await?;
         }
         Command::Test {
@@ -91,11 +89,9 @@ async fn run(cli: Cli) -> Result<()> {
             installer,
             testsuite,
         } => {
-            let key = selection.key()?;
             let installer = config.installer(&installer)?;
             let testsuite = config.testsuite(&testsuite)?;
-            let resolved =
-                ResolvedEnvironment::resolve(&config, &key, environment_dir.as_deref()).await?;
+            let resolved = selection.resolve(&config, environment_dir).await?;
             test(&resolved.disk, &resolved.environment, installer, testsuite).await?;
         }
     }
@@ -129,7 +125,8 @@ fn features_belong_to_the_subcommand_and_keep_their_order() {
             | Command::Install { selection: s, .. }
             | Command::Test { selection: s, .. } => s,
         };
-        assert_eq!(selection.key().unwrap(), "ubuntu-k3s+spire+additional-ca");
+        assert_eq!(selection.environment, "ubuntu-k3s");
+        assert_eq!(selection.features, ["spire", "additional-ca"]);
     }
     assert!(
         Cli::try_parse_from([

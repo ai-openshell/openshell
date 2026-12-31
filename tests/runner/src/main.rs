@@ -67,12 +67,11 @@ struct BuildArgs {
 
 #[derive(Args)]
 struct RunArgs {
-    /// The tmachine environment to boot. For --matrix, include the row's
-    /// ordered +feature suffixes, e.g. ubuntu-k3s+ipv6+postgres.
+    /// The tmachine environment to boot.
     #[arg(long)]
     environment: String,
-    /// Append a feature in layer order. Matrix rows supply their own features.
-    #[arg(long = "feature", conflicts_with = "matrix")]
+    /// Append a feature in layer order. For --matrix, match the row exactly.
+    #[arg(long = "feature")]
     features: Vec<String>,
     /// The environment's boot files. Without it, the program named by
     /// TMACHINE_RESOLVE_ENVIRONMENT prints them (the `nix run
@@ -254,7 +253,7 @@ fn with_suite(
     }
     kept.extend(flags.into_iter().map(OsString::from));
     let args = parse_run(kept).with_context(|| format!("suite {name} in {}", file.display()))?;
-    matrix.check_row(name, &args.environment, &args.installer)?;
+    matrix.check_row(name, &args.environment, &args.features, &args.installer)?;
     Ok(args)
 }
 
@@ -272,11 +271,11 @@ fn parse_run<T: Into<OsString> + Clone>(argv: impl IntoIterator<Item = T>) -> Re
 }
 
 async fn run(args: RunArgs) -> Result<ExitCode> {
-    let mut args = match (&args.matrix, &args.suite) {
+    let args = match (&args.matrix, &args.suite) {
         (Some(file), Some(suite)) => with_suite(std::env::args_os(), file, suite)?,
         _ => args,
     };
-    args.environment = tmachine::selection_key(&args.environment, &args.features)?;
+    tmachine::validate_selection(&args.environment, &args.features)?;
     let root = repo_root()?;
     let family = args.family.as_deref().context("--family is required")?;
     let packages = &args.packages;
@@ -309,6 +308,7 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
         &tmachine,
         &Run {
             environment: &args.environment,
+            features: &args.features,
             environment_dir: args.environment_dir.as_deref(),
             installer: &args.installer,
             gateway: &args.gateway,
@@ -434,6 +434,39 @@ mod tests {
             assert!(parse(&[bad]).is_err(), "{bad}");
         }
         assert!(parse(&["1200", "--program", "p"]).is_err());
+    }
+
+    #[test]
+    fn matrix_run_matches_ordered_feature_flags() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../suites/ci-matrix.yaml");
+        if !path.exists() {
+            return;
+        }
+        let suite = "features/oidc-auth";
+        let run = |features: [&str; 2]| {
+            let argv = [
+                "runner",
+                "run",
+                "--matrix",
+                path.to_str().unwrap(),
+                "--suite",
+                suite,
+                "--environment",
+                "ubuntu-k3s",
+                "--installer",
+                "k3s-tls",
+            ]
+            .into_iter()
+            .chain(features)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+            Cli::try_parse_from(&argv).unwrap();
+            with_suite(argv, &path, suite)
+        };
+        let args = run(["--feature=keycloak", "--feature=oidc"]).unwrap();
+        assert_eq!(args.environment, "ubuntu-k3s");
+        assert_eq!(args.features, ["keycloak", "oidc"]);
+        assert!(run(["--feature=oidc", "--feature=keycloak"]).is_err());
     }
 
     /// The repository's matrix file reads and every suite's flags parse.

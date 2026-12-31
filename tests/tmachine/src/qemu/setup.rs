@@ -86,9 +86,12 @@ impl EnvironmentDisk {
     }
 
     /// Use `dir` if given; otherwise run the program named by
-    /// [`RESOLVE_ENVIRONMENT`] with the environment's name as its only
-    /// argument and use the directory it prints.
-    pub async fn resolve(environment: &str, dir: Option<&Path>) -> Result<Self> {
+    /// [`RESOLVE_ENVIRONMENT`] with the name and, for additions, a JSON array.
+    pub async fn resolve(
+        environment: &str,
+        features: &[String],
+        dir: Option<&Path>,
+    ) -> Result<Self> {
         if let Some(dir) = dir {
             return Self::open(dir);
         }
@@ -99,18 +102,22 @@ impl EnvironmentDisk {
                  `.#openshell-test-runner` do)"
             )
         })?;
-        Self::resolve_with(Path::new(&resolver), environment).await
+        Self::resolve_with(Path::new(&resolver), environment, features).await
     }
 
-    async fn resolve_with(resolver: &Path, environment: &str) -> Result<Self> {
+    async fn resolve_with(resolver: &Path, environment: &str, features: &[String]) -> Result<Self> {
         let root = tempfile::tempdir().context("create environment GC root directory")?;
-        let output = tokio::process::Command::new(resolver)
+        let mut command = tokio::process::Command::new(resolver);
+        command.arg(environment);
+        if !features.is_empty() {
+            command.arg(serde_json::to_string(features)?);
+        }
+        let output = command
             .kill_on_drop(true)
             .env(
                 "TMACHINE_ENVIRONMENT_OUT_LINK",
                 root.path().join("environment"),
             )
-            .arg(environment)
             .stdin(Stdio::null())
             .stderr(Stdio::inherit())
             .stdout(Stdio::piped())
@@ -233,7 +240,7 @@ mod tests {
             "ln -s {0} \"$TMACHINE_ENVIRONMENT_OUT_LINK\" && echo \"$TMACHINE_ENVIRONMENT_OUT_LINK\" > {0}/link && [ \"$#\" = 1 ] && [ \"$1\" = 'a b;$(x)' ] && echo {0}",
             env.path().display()
         );
-        let disk = EnvironmentDisk::resolve_with(&resolver(bin.path(), &script), "a b;$(x)")
+        let disk = EnvironmentDisk::resolve_with(&resolver(bin.path(), &script), "a b;$(x)", &[])
             .await
             .unwrap();
         assert_eq!(disk.path(), env.path().canonicalize().unwrap());
@@ -251,14 +258,14 @@ mod tests {
         let bin = tempfile::tempdir().unwrap();
         let failing = resolver(bin.path(), "exit 3");
         assert!(
-            EnvironmentDisk::resolve_with(&failing, "env")
+            EnvironmentDisk::resolve_with(&failing, "env", &[])
                 .await
                 .is_err()
         );
         let two = tempfile::tempdir().unwrap();
         let ambiguous = resolver(two.path(), "echo /a; echo /b");
         assert!(
-            EnvironmentDisk::resolve_with(&ambiguous, "env")
+            EnvironmentDisk::resolve_with(&ambiguous, "env", &[])
                 .await
                 .is_err()
         );
@@ -270,7 +277,7 @@ mod tests {
         let slow = resolver(bin.path(), "exec sleep 2");
         let result = tokio::time::timeout(
             std::time::Duration::from_millis(100),
-            EnvironmentDisk::resolve_with(&slow, "env"),
+            EnvironmentDisk::resolve_with(&slow, "env", &[]),
         )
         .await;
         assert!(result.is_err(), "resolver blocked the runtime until exit");
@@ -280,7 +287,7 @@ mod tests {
     async fn resolve_prefers_the_given_directory() {
         let env = tempfile::tempdir().unwrap();
         boot_files(env.path());
-        let disk = EnvironmentDisk::resolve("any", Some(env.path()))
+        let disk = EnvironmentDisk::resolve("any", &[], Some(env.path()))
             .await
             .unwrap();
         assert_eq!(disk.path(), env.path().canonicalize().unwrap());

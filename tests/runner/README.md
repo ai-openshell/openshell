@@ -35,8 +35,8 @@ In [ci-matrix.yaml](../suites/ci-matrix.yaml):
    120, below the 45-minute run limit). Programs use a fixed 15-minute limit.
 2. Register new installers under `installers`. Add the suite, environment,
    optional ordered `features` and installer under `rows`. CI runs one job per row.
-3. Check the row appears below. For `run --matrix`, copy the exact `environment`
-   printed by `matrix`, including `+feature` suffixes. For an ad hoc run, use
+3. Check the row appears below. For `run --matrix`, pass the row's `--environment`
+   and repeat `--feature` for each addition in order. For an ad hoc run, use
    `--family` and repeat `--feature` in the order you want.
 
 ```shell

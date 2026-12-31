@@ -170,11 +170,11 @@ bearer.
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite drivers/kubernetes/spire \
-  --environment ubuntu-k3s+spire --installer k3s-spire
+  --environment ubuntu-k3s --feature spire --installer k3s-spire
 
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-spire \
-  --environment ubuntu-k3s+spire --installer k3s-spire
+  --environment ubuntu-k3s --feature spire --installer k3s-spire
 ```
 
 Run the same `drivers/kubernetes/spire` suite with `--installer k3s-spire-dedicated`
@@ -240,7 +240,7 @@ and in-memory state:
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-shared-supervisor \
-  --environment ubuntu-k3s+postgres --installer k3s-shared-supervisor-ha
+  --environment ubuntu-k3s --feature postgres --installer k3s-shared-supervisor-ha
 ```
 
 The rendered gateway configuration and supervisor Pod template do not
@@ -628,7 +628,7 @@ offline tmachine environment rather than reusing a developer cluster:
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-autoscaling \
-  --environment ubuntu-k3s+autoscaling+postgres --installer k3s-autoscaling
+  --environment ubuntu-k3s --feature autoscaling --feature postgres --installer k3s-autoscaling
 ```
 
 The environment provisions KEDA and Prometheus; the test creates real sandboxes

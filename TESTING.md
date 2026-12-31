@@ -26,8 +26,8 @@ follow the [conformance walkthrough](tests/suites/conformance/README.md#running-
   inside it with nextest, and collects the results.
 - The [CI matrix](tests/suites/ci-matrix.yaml) defines which suites run in which
   environments. Each row names a suite, an environment, optional ordered
-  `features` and an installer. Use the `environment` printed by the runner's
-  `matrix` command (including `+feature` suffixes) with `run --matrix`.
+  `features` and an installer. For `run --matrix`, pass `--environment`
+  and repeat `--feature` for each addition in row order.
   CI runs conformance with both dedicated supervisors (`k3s`) and a shared
   supervisor (`k3s-shared-supervisor`) using the same runner you can use locally.
 

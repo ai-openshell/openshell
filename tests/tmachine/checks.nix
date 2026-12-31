@@ -414,8 +414,8 @@ in
           "additional-ca"
         ];
       in
-      named.name == "identity+additional-ca"
-      && explicit.name == "ubuntu-k3s+spire+additional-ca"
+      named.name == "identity"
+      && explicit.name == "ubuntu-k3s"
       && removeAttrs named [ "name" ] == removeAttrs explicit [ "name" ];
     assert
       (preset [ features.spire ] [ "additional-ca" ]).disk.drvPath == (select [

@@ -119,6 +119,7 @@ impl fmt::Display for Status {
 pub struct Run<'a> {
     /// The tmachine environment, e.g. `ubuntu-k3s`.
     pub environment: &'a str,
+    pub features: &'a [String],
     /// Its boot files; resolved by name when absent.
     pub environment_dir: Option<&'a Path>,
     /// The tmachine installer, e.g. `k3s`.
@@ -151,7 +152,14 @@ pub async fn run(config: &Config, run: &Run<'_>) -> Status {
         return Status::Error(format!("{error:#}"));
     }
     eprintln!("==> {label}: provisioning");
-    let session = match provision(config, run.environment, run.environment_dir, run.installer).await
+    let session = match provision(
+        config,
+        run.environment,
+        run.features,
+        run.environment_dir,
+        run.installer,
+    )
+    .await
     {
         Ok(session) => session,
         Err(error) => return Status::Error(format!("provision environment: {error:#}")),
@@ -191,11 +199,13 @@ pub async fn run(config: &Config, run: &Run<'_>) -> Status {
 async fn provision(
     config: &Config,
     environment: &str,
+    features: &[String],
     environment_dir: Option<&Path>,
     installer: &str,
 ) -> Result<Session> {
     let installer = config.installer(installer)?;
-    let resolved = ResolvedEnvironment::resolve(config, environment, environment_dir).await?;
+    let resolved =
+        ResolvedEnvironment::resolve(config, environment, features, environment_dir).await?;
     Session::up(&resolved.disk, &resolved.environment, installer).await
 }
 

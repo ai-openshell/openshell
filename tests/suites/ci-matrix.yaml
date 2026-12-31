@@ -18,8 +18,8 @@
 #   (tests/tmachine/config.nix). Keep them grouped by compute driver and
 #   sorted by environment, installer and suite.
 #
-# `run --matrix` matches the exact row. Append each feature to the environment
-# with + in the order listed, e.g. --environment ubuntu-k3s+ipv6+postgres.
+# `run --matrix` matches the exact row. Repeat --feature in order, e.g.
+# --environment ubuntu-k3s --feature ipv6 --feature postgres.
 
 installers:
   binaries:                   {}

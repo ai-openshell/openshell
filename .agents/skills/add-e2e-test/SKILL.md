@@ -12,8 +12,8 @@ metadata:
 2. Check the [matrix](../../../tests/suites/ci-matrix.yaml) for a suitable
    environment and installer. List independent fixtures explicitly in order,
    e.g. `features: [keycloak, oidc]`. Include each fixture once across environment
-   defaults and row additions. For `run --matrix`, use the exact `environment` printed by `matrix`,
-   including its `+feature` suffixes. Reuse [support crates](../../../tests/support/README.md)
+   defaults and row additions. For `run --matrix`, pass `--environment` and repeat
+   `--feature` in row order. Reuse [support crates](../../../tests/support/README.md)
    or extend [tmachine](../../../tests/tmachine/README.md) if setup is missing.
    Register new sandbox [workload images](../../../tests/workload/README.md#add-a-suite-image) for publication and offline import.
 3. Follow [Writing a test](../../../tests/testkit/README.md#writing-a-test).

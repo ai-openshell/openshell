@@ -20,7 +20,7 @@ Run it in the tmachine environment CI uses:
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite features/gateway-session-migration \
-  --environment ubuntu-k3s+postgres --installer k3s-session-migration
+  --environment ubuntu-k3s --feature postgres --installer k3s-session-migration
 ```
 
 The test creates sandboxes with testkit, checks established session counts

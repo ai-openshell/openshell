@@ -83,13 +83,15 @@ pub struct Select<'a> {
 }
 
 /// One job of the GitHub Actions matrix. The workflow passes `suite`,
-/// `environment` and `installer` back to `run --matrix`; the other fields are
+/// `environment`, `features` and `installer` back to `run --matrix`; the other fields are
 /// what it needs before the runner starts.
 #[derive(Debug, Serialize)]
 pub struct Job<'a> {
     suite: &'a str,
     family: &'a str,
     environment: &'a str,
+    features: &'a [String],
+    label: String,
     installer: &'a str,
     /// The suffix of the results artifact's name.
     artifact: String,
@@ -116,14 +118,10 @@ impl Matrix {
     }
 
     fn parse(yaml: &str) -> Result<Self> {
-        let mut matrix: Self = serde_saphyr::from_str(yaml)?;
+        let matrix: Self = serde_saphyr::from_str(yaml)?;
         let mut seen = BTreeSet::new();
-        for row in &mut matrix.rows {
-            ensure!(
-                !row.environment.contains('+'),
-                "use features for matrix additions"
-            );
-            row.environment = tmachine::selection_key(&row.environment, &row.features)?;
+        for row in &matrix.rows {
+            tmachine::validate_selection(&row.environment, &row.features)?;
             let at = format!(
                 "row {{ suite: {}, environment: {}, installer: {} }}",
                 row.suite, row.environment, row.installer
@@ -143,12 +141,19 @@ impl Matrix {
         Ok(matrix)
     }
 
-    pub fn check_row(&self, suite: &str, environment: &str, installer: &str) -> Result<()> {
+    pub fn check_row(
+        &self,
+        suite: &str,
+        environment: &str,
+        features: &[String],
+        installer: &str,
+    ) -> Result<()> {
         ensure!(
             self.rows.iter().any(|row| row.suite == suite
                 && row.environment == environment
+                && row.features == features
                 && row.installer == installer),
-            "no matrix row for {suite} / {environment} / {installer}; include the row's features as +feature suffixes"
+            "no matrix row for {suite} / {environment} / {installer} with features {features:?}; repeat --feature in row order"
         );
         Ok(())
     }
@@ -174,14 +179,23 @@ impl Matrix {
                 // `load` checked that every row's suite and installer exist.
                 let suite = &self.suites[&row.suite];
                 let installer = &self.installers[&row.installer];
-                select.admits(suite, installer).then(|| Job {
-                    suite: &row.suite,
-                    family: &suite.family,
-                    environment: &row.environment,
-                    installer: &row.installer,
-                    artifact: format!("{}-{}-{}", row.suite, row.environment, row.installer)
-                        .replace('/', "-"),
-                    bundle: format!("openshell-e2e-bundle-{}", suite.family.replace('/', "-")),
+                select.admits(suite, installer).then(|| {
+                    let label = std::iter::once(&row.environment)
+                        .chain(&row.features)
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join("+");
+                    Job {
+                        suite: &row.suite,
+                        family: &suite.family,
+                        environment: &row.environment,
+                        features: &row.features,
+                        installer: &row.installer,
+                        artifact: format!("{}-{label}-{}", row.suite, row.installer)
+                            .replace('/', "-"),
+                        label,
+                        bundle: format!("openshell-e2e-bundle-{}", suite.family.replace('/', "-")),
+                    }
                 })
             })
             .collect();
@@ -212,18 +226,24 @@ rows:
             kubernetes_driver: false,
         })
         .unwrap();
-    assert_eq!(jobs[0].environment, "base+postgres");
-    assert_eq!(jobs[1].environment, "base+ipv6+postgres");
+    assert_eq!(jobs[0].environment, "base");
+    assert_eq!(jobs[1].features, ["ipv6", "postgres"]);
+    assert_eq!(jobs[1].label, "base+ipv6+postgres");
     assert_ne!(jobs[0].artifact, jobs[1].artifact);
     for job in jobs {
         matrix
-            .check_row(job.suite, job.environment, job.installer)
+            .check_row(job.suite, job.environment, job.features, job.installer)
             .unwrap();
     }
-    assert!(matrix.check_row("conformance", "base", "ha").is_err());
+    assert!(matrix.check_row("conformance", "base", &[], "ha").is_err());
     assert!(
         matrix
-            .check_row("conformance", "base+postgres+ipv6", "ha")
+            .check_row(
+                "conformance",
+                "base",
+                &["postgres".into(), "ipv6".into()],
+                "ha"
+            )
             .is_err()
     );
 }

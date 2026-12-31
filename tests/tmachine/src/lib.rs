@@ -19,7 +19,7 @@ use config::{Config, Environment};
 use std::path::Path;
 
 /// The declared request travels unchanged through matrix, prebuild and run.
-pub fn selection_key(environment: &str, features: &[String]) -> Result<String> {
+pub fn validate_selection(environment: &str, features: &[String]) -> Result<()> {
     let valid = |name: &str| {
         !name.is_empty()
             && name
@@ -27,16 +27,13 @@ pub fn selection_key(environment: &str, features: &[String]) -> Result<String> {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     };
     ensure!(
-        environment.split('+').all(valid),
-        "invalid environment {environment:?}"
+        valid(environment),
+        "invalid environment {environment:?}; pass additions with --feature"
     );
-    let mut key = environment.to_owned();
     for feature in features {
         ensure!(valid(feature), "invalid feature {feature:?}");
-        key.push('+');
-        key.push_str(feature);
     }
-    Ok(key)
+    Ok(())
 }
 
 pub struct ResolvedEnvironment {
@@ -45,39 +42,44 @@ pub struct ResolvedEnvironment {
 }
 
 impl ResolvedEnvironment {
-    pub async fn resolve(config: &Config, key: &str, dir: Option<&Path>) -> Result<Self> {
-        selection_key(key, &[])?;
-        if !key.contains('+') {
+    pub async fn resolve(
+        config: &Config,
+        name: &str,
+        features: &[String],
+        dir: Option<&Path>,
+    ) -> Result<Self> {
+        validate_selection(name, features)?;
+        if features.is_empty() {
             // Existing named environments have trusted hooks in the config.
-            let environment = config.environment(key)?.clone();
-            let disk = EnvironmentDisk::resolve(key, dir).await?;
+            let environment = config.environment(name)?.clone();
+            let disk = EnvironmentDisk::resolve(name, features, dir).await?;
             return Ok(Self { disk, environment });
         }
         // Only the configured resolver may supply executable hooks. An
         // external directory cannot authorize its own contents or hooks.
-        let disk = EnvironmentDisk::resolve(key, None).await?;
+        let disk = EnvironmentDisk::resolve(name, features, None).await?;
         if let Some(path) = dir {
             ensure!(
                 path.canonicalize()? == disk.path(),
-                "--environment-dir must point to the resolver output for {key}"
+                "--environment-dir must point to the resolver output for {name} with {features:?}"
             );
         }
-        let environment = read_selection(disk.path(), key)?;
+        let environment = read_selection(disk.path(), name, features)?;
         Ok(Self { disk, environment })
     }
 }
 
-fn read_selection(dir: &Path, key: &str) -> Result<Environment> {
+fn read_selection(dir: &Path, name: &str, features: &[String]) -> Result<Environment> {
     #[derive(serde::Deserialize)]
     struct Selection {
-        key: String,
+        features: Vec<String>,
         environment: Environment,
     }
     let metadata = std::fs::read(dir.join("selection.json")).context("read resolved selection")?;
     let selection: Selection = serde_json::from_slice(&metadata)?;
     ensure!(
-        selection.key == key,
-        "resolver returned a different selection for {key}"
+        selection.environment.name == name && selection.features == features,
+        "resolver returned a different selection for {name} with {features:?}"
     );
     Ok(selection.environment)
 }
@@ -85,20 +87,20 @@ fn read_selection(dir: &Path, key: &str) -> Result<Environment> {
 #[test]
 fn selection_requires_matching_metadata_and_retains_hooks() {
     let dir = tempfile::tempdir().unwrap();
-    let key = selection_key("preset", &["first".into(), "second".into()]).unwrap();
-    assert!(read_selection(dir.path(), &key).is_err());
+    let features = ["first".into(), "second".into()];
+    assert!(read_selection(dir.path(), "preset", &features).is_err());
     std::fs::write(
         dir.path().join("selection.json"),
         r#"{
-        "key":"preset+first+second",
-        "environment":{"name":"preset+first+second","install":{"playbooks":["setup.yaml"]}}
+        "features":["first","second"],
+        "environment":{"name":"preset","install":{"playbooks":["setup.yaml"]}}
     }"#,
     )
     .unwrap();
-    assert!(read_selection(dir.path(), "preset+second+first").is_err());
-    let env = read_selection(dir.path(), &key).unwrap();
-    assert_eq!(env.name, key);
+    assert!(read_selection(dir.path(), "other", &features).is_err());
+    assert!(read_selection(dir.path(), "preset", &["second".into(), "first".into()]).is_err());
+    let env = read_selection(dir.path(), "preset", &features).unwrap();
     assert_eq!(env.install.unwrap().playbooks[0], Path::new("setup.yaml"));
-    assert!(selection_key("base", &["a+b".into()]).is_err());
-    assert!(selection_key("base++a", &[]).is_err());
+    assert!(validate_selection("base", &["a+b".into()]).is_err());
+    assert!(validate_selection("base+a", &[]).is_err());
 }

@@ -49,7 +49,7 @@ inputs with `nix run .#build-artifacts`, then run:
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-k3s+mcp-conformance --installer k3s \
+  --environment ubuntu-k3s --feature mcp-conformance --installer k3s \
   --family features --package mcp-conformance
 ```
 

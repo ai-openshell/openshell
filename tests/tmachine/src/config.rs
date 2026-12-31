@@ -16,7 +16,7 @@ pub struct Config {
 
 #[derive(Clone, Deserialize)]
 pub struct Environment {
-    /// Declared environment name followed by any requested +feature suffixes.
+    /// Declared environment name, independent of requested features.
     pub name: String,
     /// Optional install-time Ansible hook for environment fixtures built from
     /// the commit under test (e.g., `middleware-http-hooks`).
