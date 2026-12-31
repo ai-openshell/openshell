@@ -62,7 +62,12 @@ class TestRun(unittest.TestCase):
             {"sha": "a" * 40},
             0,
             [[]],
-            [{"id": 10, "number": 2}, {"id": 11, "number": 3}],
+            [
+                {"id": 9, "number": 1},
+                {"id": 10, "number": 2},
+                {"id": 11, "number": 3},
+            ],
+            RuntimeError("gh exited with status 1"),
             {"id": 99, "number": 2, "title": "other repository"},
             {"id": 11, "number": 3, "title": "verified"},
             "Technical findings",

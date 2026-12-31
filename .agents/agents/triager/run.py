@@ -302,15 +302,23 @@ def triage(sdk, cfg, repo, number, emit):
                 other = candidate["number"]
                 if type(other) is not int or other < 1:
                     raise ValueError("Invalid related issue number")
-                related = run(
-                    [
-                        "gh",
-                        "api",
-                        f"{root}/issues/{other}",
-                        "--jq",
-                        "{id,number,title,state}",
-                    ]
-                )
+                try:
+                    related = run(
+                        [
+                            "gh",
+                            "api",
+                            f"{root}/issues/{other}",
+                            "--jq",
+                            "{id,number,title,state}",
+                        ]
+                    )
+                except RuntimeError:
+                    print(
+                        f"Skipping unavailable related issue #{other}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
                 if related["id"] == candidate["id"] and related["number"] == other:
                     evidence["related"].append(related)
             report = run(
