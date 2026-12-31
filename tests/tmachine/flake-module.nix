@@ -111,7 +111,7 @@ in
             inherit (cfg) environments;
           };
           machines = t.mkTmachine {
-            flakeHash = self.narHash;
+            flakeSource = self.sourceInfo;
             environments = map (environment: resolve { inherit environment; }) (
               builtins.attrNames cfg.environments
             );

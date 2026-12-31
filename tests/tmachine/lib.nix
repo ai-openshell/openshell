@@ -241,14 +241,14 @@ rec {
   #   (TMACHINE_ARTIFACTS, `<repository root>/artifacts` by default), and a
   #   missing one is an error; `vars` are literal values, passed as they are.
   #
-  # - flakeHash: the consumer's self.narHash. Required for additions,
+  # - flakeSource: the consumer's self.sourceInfo. Required for additions,
   #   whose hooks must come from the wrapper's source, not the current repo.
   mkTmachine =
     {
       environments,
       installers,
       testsuites,
-      flakeHash ? null,
+      flakeSource ? { },
       envsAttr ? "tmachine-envs",
       name ? "tmachine",
     }:
@@ -268,20 +268,16 @@ rec {
         text = ''
           root=$(git rev-parse --show-toplevel)
           if (( $# > 1 )); then
-            # Verify the immutable snapshot before evaluating it. Pinning its
-            # hash keeps the entire checkout out of the wrapper's closure.
+            # Pin Git metadata without pulling the checkout into the closure.
+            export TMACHINE_SOURCE=${
+              pkgs.lib.escapeShellArg (builtins.toJSON (removeAttrs flakeSource [ "outPath" ]))
+            }
             export TMACHINE_ROOT="$root" TMACHINE_NAME="$1" TMACHINE_FEATURES="$2"
             exec nix build --out-link "$TMACHINE_ENVIRONMENT_OUT_LINK" --print-out-paths --impure --expr '
               let
-                src = builtins.fetchTree {
-                  type = "git";
-                  url = builtins.getEnv "TMACHINE_ROOT";
-                  shallow = true; # Actions checks out only the requested commit.
-                };
-                flake = builtins.getFlake (builtins.unsafeDiscardStringContext src.outPath);
-              in if src.narHash != ${builtins.toJSON flakeHash} then
-                throw "tmachine: wrapper source mismatch; rebuild the wrapper from this checkout with flakeHash = self.narHash"
-              else flake.legacyPackages.${pkgs.stdenv.hostPlatform.system}.tmachine-select {
+                flake = import ${./verified-flake.nix} (builtins.getEnv "TMACHINE_ROOT")
+                  (builtins.fromJSON (builtins.getEnv "TMACHINE_SOURCE"));
+              in flake.legacyPackages.${pkgs.stdenv.hostPlatform.system}.tmachine-select {
                 environment = builtins.getEnv "TMACHINE_NAME";
                 additions = builtins.fromJSON (builtins.getEnv "TMACHINE_FEATURES");
               }'

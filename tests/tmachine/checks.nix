@@ -512,7 +512,7 @@ in
       guest = toolchains."${pkgs.stdenv.hostPlatform.parsed.cpu.name}-musl";
       consumerWith =
         environments:
-        flake-parts.lib.mkFlake { inputs.self.narHash = "test-consumer"; } {
+        flake-parts.lib.mkFlake { inputs.self.sourceInfo.narHash = "test-consumer"; } {
           systems = [ system ];
           imports = [ tmachineModule ];
           perSystem.tmachine = {

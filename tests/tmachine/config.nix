@@ -3,7 +3,7 @@
 
 {
   pkgs,
-  flakeHash,
+  flakeSource,
   toolchains,
   rustToolchain,
   qemuPkgs ? pkgs,
@@ -183,7 +183,7 @@ let
       environments
       installers
       testsuites
-      flakeHash
+      flakeSource
       ;
   };
   # Runs a test family in a tmachine environment with tests/runner
