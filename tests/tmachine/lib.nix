@@ -273,7 +273,11 @@ rec {
             export TMACHINE_ROOT="$root" TMACHINE_NAME="$1" TMACHINE_FEATURES="$2"
             exec nix build --out-link "$TMACHINE_ENVIRONMENT_OUT_LINK" --print-out-paths --impure --expr '
               let
-                src = builtins.fetchTree { type = "git"; url = builtins.getEnv "TMACHINE_ROOT"; };
+                src = builtins.fetchTree {
+                  type = "git";
+                  url = builtins.getEnv "TMACHINE_ROOT";
+                  shallow = true; # Actions checks out only the requested commit.
+                };
                 flake = builtins.getFlake (builtins.unsafeDiscardStringContext src.outPath);
               in if src.narHash != ${builtins.toJSON flakeHash} then
                 throw "tmachine: wrapper source mismatch; rebuild the wrapper from this checkout with flakeHash = self.narHash"
