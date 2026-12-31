@@ -105,8 +105,8 @@ rows:
   - { suite: features/child-sandboxes,                environment: ubuntu-k3s,   features: [gateway-ocsf, child-sandboxes], installer: k3s }
   - { suite: features/service-router-envoy,           environment: ubuntu-k3s,   features: [envoy-shared, app-listener-tls, config-push, service-router-envoy], installer: k3s }
   - { suite: features/service-router-envoy,           environment: ubuntu-k3s,   features: [envoy, app-listener-tls, config-push, service-router-envoy], installer: k3s }
-  - { suite: drivers/kubernetes/credential-drivers,   environment: ubuntu-k3s,   features: [secrets],                   installer: k3s }
-  - { suite: drivers/kubernetes/credential-drivers,   environment: ubuntu-k3s,   features: [openbao, vault],            installer: k3s }
+  - { suite: drivers/kubernetes/credential-drivers,   environment: ubuntu-k3s,   features: [credential-driver-kubernetes-secrets], installer: k3s }
+  - { suite: drivers/kubernetes/credential-drivers,   environment: ubuntu-k3s,   features: [openbao, credential-driver-vault], installer: k3s }
   - { suite: conformance,                             environment: ubuntu-k3s,   features: [external-driver],           installer: k3s, kubernetes_driver: true }
   - { suite: conformance,                             environment: ubuntu-k3s,   features: [postgres, ha],              installer: k3s }
   - { suite: continuity/gateway-restart,              environment: ubuntu-k3s,   features: [postgres, ha],              installer: k3s }

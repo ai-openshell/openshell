@@ -213,7 +213,8 @@ selected. CI builds no deb, rpm, or snap packages, and no Docker, Podman or VM
 drivers or lanes: those live in `ai-openshell/desktop` (`tests/suites/drivers`).
 Conformance and the feature suites (`tests/suites/features`) run on the k3s
 installer. The Kubernetes driver suite (`tests/suites/drivers/kubernetes`) configures
-the chart per package with features such as `managed-workspace` or `vault` (see `TESTING.md`).
+the chart per package with features such as `managed-workspace` or
+`credential-driver-vault` (see `TESTING.md`).
 The Kubernetes driver suite runs only in `Branch E2E Checks`.
 The required core E2E result also checks five tmachine boots: Ubuntu, Fedora,
 rootful Docker on Ubuntu, and rootful and rootless Podman on Fedora.
