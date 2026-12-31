@@ -46,10 +46,11 @@ pub fn openshell_config_dir() -> Result<PathBuf> {
 
 /// Resolve the XDG state base directory.
 ///
-/// Returns `$XDG_STATE_HOME` if set, otherwise `$HOME/.local/state`.
+/// Returns `$XDG_STATE_HOME` if set and non-empty, otherwise
+/// `$HOME/.local/state`.
 pub fn xdg_state_dir() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("XDG_STATE_HOME") {
-        return Ok(PathBuf::from(path));
+    if let Some(path) = non_empty_xdg_base(std::env::var("XDG_STATE_HOME").ok()) {
+        return Ok(path);
     }
     #[cfg(target_os = "windows")]
     if let Ok(path) = std::env::var("LOCALAPPDATA") {
@@ -86,10 +87,11 @@ pub fn gateway_audit_log_dir() -> PathBuf {
 
 /// Resolve the XDG data base directory.
 ///
-/// Returns `$XDG_DATA_HOME` if set, otherwise `$HOME/.local/share`.
+/// Returns `$XDG_DATA_HOME` if set and non-empty, otherwise
+/// `$HOME/.local/share`.
 pub fn xdg_data_dir() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("XDG_DATA_HOME") {
-        return Ok(PathBuf::from(path));
+    if let Some(path) = non_empty_xdg_base(std::env::var("XDG_DATA_HOME").ok()) {
+        return Ok(path);
     }
     #[cfg(target_os = "windows")]
     if let Ok(path) = std::env::var("LOCALAPPDATA") {
@@ -213,6 +215,28 @@ mod tests {
         assert_eq!(
             non_empty_xdg_base(Some("/tmp/xdg config".to_string())),
             Some(PathBuf::from("/tmp/xdg config"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_xdg_state_and_data_home_fall_back_to_home() {
+        temp_env::with_vars(
+            [
+                ("XDG_STATE_HOME", Some("")),
+                ("XDG_DATA_HOME", Some("")),
+                ("HOME", Some("/home/openshell-test")),
+            ],
+            || {
+                assert_eq!(
+                    xdg_state_dir().unwrap(),
+                    PathBuf::from("/home/openshell-test/.local/state")
+                );
+                assert_eq!(
+                    xdg_data_dir().unwrap(),
+                    PathBuf::from("/home/openshell-test/.local/share")
+                );
+            },
         );
     }
 
