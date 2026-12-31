@@ -242,7 +242,11 @@ in
 }
 ```
 
-tmachine selects exactly one implementation. This example fails on k3s and plain bases. Only `name` and runtime keys may appear at the top level in this form. There is no inheritance or merging between implementations. See [OTLP](features/otlp/default.nix) for a fixture with Podman and k3s implementations.
+tmachine selects exactly one implementation. This example fails on k3s and plain bases. Only `name`, optional `requires` and runtime keys may appear at the top level in this form. There is no inheritance or merging between implementations. See [OTLP](features/otlp/default.nix) for a fixture with Podman and k3s implementations.
+
+Use `requires = [ "app-listener-tls" ];` beside `name` to require another
+feature. tmachine checks names after expanding the entire selection, including
+inline definitions and composite features. It never inserts or reorders features.
 
 Implementation fields go beside `name` for universal features or inside the selected runtime for runtime-specific features. `container` and `driverSettings` are only valid inside `docker` and `podman`. The cluster fields (`namespace` through `helmValues` below) are only valid inside `k3s`, and rely on k3s itself, not just Kubernetes.
 

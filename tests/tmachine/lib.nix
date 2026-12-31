@@ -64,6 +64,10 @@ rec {
       };
       expanded = lib.flatten features;
       names = map (feature: feature.name) expanded;
+      missing = lib.concatMap (
+        feature:
+        map (need: "${feature.name} needs ${need}") (lib.subtractLists names (feature.requires or [ ]))
+      ) expanded;
       repeated = lib.filter (n: lib.count (m: m == n) names > 1) (lib.unique names);
       applied = map (feature: applyFeature feature target) expanded;
       dependencies = base.images or [ ] ++ lib.concatMap (a: a.images) applied ++ images;
@@ -165,12 +169,13 @@ rec {
         // lib.optionalAttrs (imageHooks != [ ]) { images = mergeHooks imageHooks; };
     in
     assert lib.assertMsg (repeated == [ ]) "environment ${name} repeats features: ${toString repeated}";
+    assert lib.assertMsg (missing == [ ]) "tmachine: ${toString missing}";
     builtins.deepSeq [ helmOwners setup ] (
       {
         inherit name;
         disk = assemble.mkBootFiles {
           # .github/actions/setup-nix/action.yml excludes this prefix from Cachix.
-          name = "tmachine-env-${name}";
+          name = "tmachine-env-media";
           inherit image inputs;
           layers = base.layers ++ lib.concatMap (a: a.layers) applied;
         };
@@ -185,7 +190,6 @@ rec {
       bases,
       features,
       environments,
-      requires ? { },
     }:
     {
       environment,
@@ -208,14 +212,10 @@ rec {
         && spec.images or [ ] == [ ]
         && spec.install or null == null;
       parts = if keyed then [ spec.base ] ++ selected else [ environment ] ++ additions;
-      missing = lib.concatMap (
-        key: map (need: "${key} needs ${need}") (lib.subtractLists selected (requires.${key} or [ ]))
-      ) (lib.filter builtins.isString selected);
     in
     assert lib.assertMsg (
       !(bases ? ${environment}) || bare
     ) "tmachine: environment shadows base ${environment}";
-    assert lib.assertMsg (missing == [ ]) "tmachine: ${toString missing}";
     mkEnvironment {
       name = lib.concatStringsSep "+" parts;
       base = lookup bases spec.base;

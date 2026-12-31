@@ -154,13 +154,8 @@ let
     )
   ) featureFiles;
 
-  requires = {
-    envoy = [ "app-listener-tls" ];
-    autoscaling = [ "postgres" ];
-    spire-node-local = [ "postgres" ];
-  };
   resolve = library.mkResolver {
-    inherit bases features requires;
+    inherit bases features;
     environments = { };
   };
   environments = map (environment: resolve { inherit environment; }) (builtins.attrNames bases);
@@ -232,7 +227,6 @@ in
       tmachineLib
       bases
       features
-      requires
       ;
     # The runner without VM tools, for `openshell-test-runner matrix`.
     testMatrix = testRunnerUnwrapped;

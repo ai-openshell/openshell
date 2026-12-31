@@ -64,6 +64,7 @@ in
 [
   {
     name = "keda";
+    requires = [ "postgres" ];
     k3s = {
       airgapImages = kedaImages;
       namespace = "keda";

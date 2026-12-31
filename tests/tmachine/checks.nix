@@ -125,6 +125,30 @@ in
           inherit additions;
         };
       invalid = additions: !(builtins.tryEval (select additions).disk.drvPath).success;
+      preset =
+        defaults: additions:
+        library.mkResolver
+          {
+            inherit bases features;
+            environments.identity = {
+              base = "ubuntu-k3s";
+              features = defaults;
+            };
+          }
+          {
+            environment = "identity";
+            inherit additions;
+          };
+      hookOnly =
+        value:
+        preset
+          [
+            {
+              name = "fixture";
+              install.vars.fixture = value;
+            }
+          ]
+          [ ];
       # The library alone, as another repository uses it.
       consumer = library.mkEnvironment {
         name = "consumer";
@@ -382,22 +406,30 @@ in
       ];
     # A downstream preset plus an addition resolves like the explicit list.
     assert
-      (library.mkResolver
-        {
-          inherit bases features;
-          environments.identity = {
-            base = "ubuntu-k3s";
-            features = [ "spire" ];
-          };
-        }
-        {
-          environment = "identity";
-          additions = [ "additional-ca" ];
-        }
-      ) == (select [
+      preset [ "spire" ] [ "additional-ca" ] == select [
         "spire"
         "additional-ca"
-      ]);
+      ];
+    assert
+      (preset [ features.spire ] [ "additional-ca" ]).disk.drvPath == (select [
+        "spire"
+        "additional-ca"
+      ]).disk.drvPath;
+    assert !(builtins.tryEval (preset [ features.envoy ] [ ]).disk.drvPath).success;
+    assert
+      (preset [ "envoy" features.app-listener-tls ] [ ]).disk.drvPath == (select [
+        "envoy"
+        "app-listener-tls"
+      ]).disk.drvPath;
+    assert invalid [ "spire-node-local" ];
+    assert invalid [ "autoscaling" ];
+    assert
+      (select [ "spire" ]).disk.drvPath != (select [
+        "spire-node-local"
+        "postgres"
+      ]).disk.drvPath;
+    assert (hookOnly "a").disk.drvPath == (hookOnly "b").disk.drvPath;
+    assert (hookOnly "a").install != (hookOnly "b").install;
     assert invalid [ "envoy" ];
     assert invalid [
       "keycloak"
@@ -413,7 +445,8 @@ in
         "envoy"
         "app-listener-tls"
       ]).disk.drvPath != "";
-    assert (select [ "workloads" ]).disk.drvPath != "";
+    assert (select [ "workloads" ]).disk.drvPath == (select [ ]).disk.drvPath;
+    assert (select [ "workloads" ]).images != (select [ ]).images;
     assert (select [ "workloads" ]).images.inputs ? openshell_workload_e2e_make;
     assert (select [ "mcp-conformance" ]).install.inputs ? mcp_conformance_runner;
     assert expect features.corporate-proxy "docker" true;

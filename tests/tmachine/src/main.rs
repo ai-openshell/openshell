@@ -14,32 +14,44 @@ struct Cli {
     #[arg(long, default_value = "config.yaml")]
     config: PathBuf,
 
-    /// Append a feature to the environment (repeat in layer order).
-    #[arg(long = "feature", global = true)]
-    features: Vec<String>,
-
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(clap::Args)]
+struct Selection {
+    environment: String,
+    /// Append a feature to the environment (repeat in layer order).
+    #[arg(long = "feature")]
+    features: Vec<String>,
+}
+
+impl Selection {
+    fn key(&self) -> Result<String> {
+        selection_key(&self.environment, &self.features)
+    }
 }
 
 #[derive(Subcommand)]
 enum Command {
     /// Print the environment's directory, from TMACHINE_RESOLVE_ENVIRONMENT.
-    Setup { environment: String },
+    Setup(Selection),
     Install {
         /// The environment's boot files: `rootfs.qcow2`, `vmlinuz`, `initrd`,
         /// `root-args`, `layers.tar`, `identity` and optional `inputs.ext4`.
         /// With added features, this must be the directory printed by setup.
         #[arg(long, value_name = "DIR")]
         environment_dir: Option<PathBuf>,
-        environment: String,
+        #[command(flatten)]
+        selection: Selection,
         installer: String,
     },
     Test {
         /// As for `install`.
         #[arg(long, value_name = "DIR")]
         environment_dir: Option<PathBuf>,
-        environment: String,
+        #[command(flatten)]
+        selection: Selection,
         installer: String,
         testsuite: String,
     },
@@ -57,17 +69,17 @@ async fn main() -> Result<()> {
 async fn run(cli: Cli) -> Result<()> {
     let config = Config::load(&cli.config)?;
     match cli.command {
-        Command::Setup { environment } => {
-            let key = selection_key(&environment, &cli.features)?;
+        Command::Setup(selection) => {
+            let key = selection.key()?;
             let resolved = ResolvedEnvironment::resolve(&config, &key, None).await?;
             println!("{}", resolved.disk.path().display());
         }
         Command::Install {
             environment_dir,
-            environment,
+            selection,
             installer,
         } => {
-            let key = selection_key(&environment, &cli.features)?;
+            let key = selection.key()?;
             let installer = config.installer(&installer)?;
             let resolved =
                 ResolvedEnvironment::resolve(&config, &key, environment_dir.as_deref()).await?;
@@ -75,11 +87,11 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Test {
             environment_dir,
-            environment,
+            selection,
             installer,
             testsuite,
         } => {
-            let key = selection_key(&environment, &cli.features)?;
+            let key = selection.key()?;
             let installer = config.installer(&installer)?;
             let testsuite = config.testsuite(&testsuite)?;
             let resolved =
@@ -89,4 +101,46 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[test]
+fn features_belong_to_the_subcommand_and_keep_their_order() {
+    let args = [
+        "--feature",
+        "spire",
+        "ubuntu-k3s",
+        "--feature",
+        "additional-ca",
+    ];
+    for (cmd, tail) in [
+        ("setup", &[][..]),
+        ("install", &["none"][..]),
+        ("test", &["none", "boot"][..]),
+    ] {
+        let cli = Cli::try_parse_from(
+            ["tmachine", cmd]
+                .into_iter()
+                .chain(args)
+                .chain(tail.iter().copied()),
+        )
+        .unwrap();
+        let selection = match cli.command {
+            Command::Setup(s)
+            | Command::Install { selection: s, .. }
+            | Command::Test { selection: s, .. } => s,
+        };
+        assert_eq!(selection.key().unwrap(), "ubuntu-k3s+spire+additional-ca");
+    }
+    assert!(
+        Cli::try_parse_from([
+            "tmachine",
+            "--feature",
+            "spire",
+            "setup",
+            "ubuntu-k3s",
+            "--feature",
+            "additional-ca"
+        ])
+        .is_err()
+    );
 }

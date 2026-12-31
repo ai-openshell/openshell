@@ -101,7 +101,7 @@ in
             else
               value;
           resolve = t.mkResolver {
-            inherit (t) bases requires;
+            inherit (t) bases;
             features = t.features // cfg.features;
             inherit (cfg) environments;
           };

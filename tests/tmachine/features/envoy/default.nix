@@ -33,6 +33,7 @@ let
 in
 {
   name = "envoy";
+  requires = [ "app-listener-tls" ];
   k3s = {
     airgapImages = envoyGatewayImages;
     manifests = [ envoyGatewayManifest ];

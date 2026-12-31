@@ -81,6 +81,20 @@ pub(super) async fn run_playbooks(playbooks: &[PathBuf], extra_vars: &ExtraVars)
     Ok(())
 }
 
+#[test]
+fn changing_only_a_hook_variable_changes_the_install_cache_key() {
+    let digest = |value: &str| {
+        let mut hasher = Hasher::new();
+        let vars = ExtraVars {
+            inputs: Default::default(),
+            vars: [("fixture".to_owned(), value.to_owned())].into(),
+        };
+        hash_extra_vars(&mut hasher, &vars).unwrap();
+        hasher.finalize()
+    };
+    assert_ne!(digest("a"), digest("b"));
+}
+
 /// Hashes the input files' names and contents and the literal vars.
 pub(super) fn hash_extra_vars(hasher: &mut Hasher, extra_vars: &ExtraVars) -> Result<()> {
     hasher.update(&(extra_vars.inputs.len() as u64).to_le_bytes());
