@@ -139,6 +139,14 @@ in
             environment = "identity";
             inherit additions;
           };
+      # Composition only: both deployments consume the same explicit fixture.
+      sharedPostgres = preset [ "postgres" ] [ "ha" "session-migration" ];
+      pushedListener = select [
+        "app-listener-tls"
+        "app-listener"
+        "listener-pool"
+        "config-push"
+      ];
       hookOnly =
         value:
         preset
@@ -461,6 +469,18 @@ in
       "spire-node-local"
     ];
     assert (select [ "workloads" ]).disk.drvPath == (select [ ]).disk.drvPath;
+    assert (select [ "ha" ]).disk.drvPath == (select [ ]).disk.drvPath;
+    assert (select [ "ha" ]).k3s.vars.openshell_k3s_tls == "true";
+    assert sharedPostgres.disk.drvPath == (select [ "postgres" ]).disk.drvPath;
+    assert lib.hasSuffix "k3s-values-ha.yaml" sharedPostgres.k3s.inputs.openshell_k3s_values_00;
+    assert lib.hasSuffix "k3s-values-session-migration.yaml"
+      sharedPostgres.k3s.inputs.openshell_k3s_values_03;
+    assert pushedListener.k3s.vars.openshell_test_env_OPENSHELL_TEST_APP_LISTENER_TOPOLOGY == "shared";
+    assert lib.hasSuffix "k3s-values-config-push.yaml"
+      pushedListener.k3s.inputs.openshell_k3s_values_02;
+    assert lib.hasSuffix "k3s-values-sandbox-node-selector.yaml"
+      (select [ "agent-sandbox-v1" ]).k3s.inputs.openshell_k3s_values_00;
+    assert !((select [ "middleware-http-hooks" ]).k3s.inputs ? openshell_k3s_values_00);
     assert (select [ "workloads" ]).images != (select [ ]).images;
     assert (select [ "workloads" ]).images.inputs ? openshell_workload_e2e_make;
     assert (select [ "mcp-conformance" ]).install.inputs ? mcp_conformance_runner;

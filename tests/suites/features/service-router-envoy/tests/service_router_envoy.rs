@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Real discovery and dedicated or shared supervisors behind the Helm-deployed Envoy router.
-//! The k3s-service-router-envoy installer provides a trusted discovery identity,
+//! The `envoy` feature provides a trusted discovery identity,
 //! the application certificate, and a router image built from the candidate.
 
 use std::collections::HashSet;

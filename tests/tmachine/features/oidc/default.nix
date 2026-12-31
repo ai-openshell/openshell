@@ -5,7 +5,7 @@
 # Testkit connects as an mTLS operator. On Docker the gateway's
 # systemd user unit serves mTLS and an ExecStartPre makes its client
 # certificate an operator's. On k3s the installer must serve mTLS with no
-# unauthenticated users (k3s-tls), and the chart uses the TLS Secrets
+# unauthenticated users (authenticated), and the chart uses the TLS Secrets
 # k3s-tls-secrets.sh makes.
 { pkgs, tmachineLib, ... }:
 let

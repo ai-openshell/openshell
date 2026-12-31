@@ -4,6 +4,7 @@
   pkgs,
   tmachineLib,
   nodeLocal ? false,
+  dedicated ? false,
   ...
 }:
 let
@@ -110,6 +111,18 @@ in
   {
     name = "spire";
     k3s = {
+      deployment = {
+        tls = true;
+        values =
+          if nodeLocal then
+            [
+              (tmachineLib.chartValues "supervisor-spiffe-node-local")
+              (tmachineLib.fixtureValues "spire-node-local")
+            ]
+          else
+            [ (tmachineLib.chartValues (if dedicated then "dedicated-spiffe" else "supervisor-spiffe")) ];
+        testEnv = pkgs.lib.optionalAttrs dedicated { OPENSHELL_TEST_SPIRE_DEDICATED = "true"; };
+      };
       airgapImages = spireImages;
       namespace = "spire";
       helmChart = {

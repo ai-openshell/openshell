@@ -11,6 +11,7 @@
   assemble,
   mkInputsDisk,
   applyFeature,
+  k3sInstaller,
   tmachine,
   testRunnerUnwrapped,
 }:
@@ -66,6 +67,7 @@ rec {
       names = map (feature: feature.name) expanded;
       repeated = lib.filter (n: lib.count (m: m == n) names > 1) (lib.unique names);
       applied = map (feature: applyFeature feature target) expanded;
+      deployments = lib.filter (d: d != null) (map (a: a.deployment) applied);
       dependencies = base.images or [ ] ++ lib.concatMap (a: a.images) applied ++ images;
       diskImages = lib.filter (entry: !(entry ? install)) dependencies;
       installImages = lib.filter (entry: entry ? install) dependencies;
@@ -162,7 +164,8 @@ rec {
       };
       setup =
         lib.optionalAttrs (hooks != [ ]) { install = mergeHooks hooks; }
-        // lib.optionalAttrs (imageHooks != [ ]) { images = mergeHooks imageHooks; };
+        // lib.optionalAttrs (imageHooks != [ ]) { images = mergeHooks imageHooks; }
+        // lib.optionalAttrs (deployments != [ ]) { k3s = k3sInstaller deployments; };
     in
     assert lib.assertMsg (repeated == [ ]) "environment ${name} repeats features: ${toString repeated}";
     builtins.deepSeq [ helmOwners setup ] (

@@ -65,6 +65,14 @@ in
   {
     name = "keda";
     k3s = {
+      deployment = {
+        tls = true;
+        values = [
+          (tmachineLib.chartValues "keda")
+          (tmachineLib.chartValues "keda-e2e")
+          (tmachineLib.fixtureValues "config-push")
+        ];
+      };
       airgapImages = kedaImages;
       namespace = "keda";
       helmChart = {

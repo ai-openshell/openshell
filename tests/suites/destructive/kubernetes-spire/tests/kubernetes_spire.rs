@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Gateway-owned SPIFFE identities for shared supervisors against real SPIRE
-//! (`ci/values-supervisor-spiffe.yaml`, with the `k3s-spire` fixture), as the
+//! (`ci/values-supervisor-spiffe.yaml`, with the `spire` fixture), as the
 //! SPIRE agents serving the Broker API and the supervisors owning a sandbox
 //! change.
 //!

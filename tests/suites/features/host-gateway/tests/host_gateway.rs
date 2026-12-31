@@ -54,7 +54,7 @@ async fn python_sandbox_reaches_host_server(cx: &mut Context) -> testkit::Result
     let image = testkit::python_image();
 
     // The client runs as the main process. It usually finishes before the CLI
-    // attaches, so on a gateway with several replicas (k3s-ha) this also
+    // attaches, so on a gateway with several replicas (HA) this also
     // covers attaching to a finished main process through a replica that
     // doesn't hold the sandbox's supervisor session.
     let client = cx

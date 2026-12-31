@@ -16,11 +16,11 @@ The same suite runs against dedicated and shared supervisors:
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite features/service-router-envoy --environment ubuntu-k3s --feature envoy --feature app-listener-tls \
-  --installer k3s-service-router-envoy-dedicated
+  --installer k3s
 
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
-  --suite features/service-router-envoy --environment ubuntu-k3s --feature envoy --feature app-listener-tls \
-  --installer k3s-service-router-envoy
+  --suite features/service-router-envoy --environment ubuntu-k3s --feature envoy-shared --feature app-listener-tls \
+  --installer k3s
 ```
 
 The two installers deploy pinned Envoy Gateway v1.7.2 from its upstream release

@@ -120,7 +120,7 @@ Nothing relies on byte-identical outputs: an environment records a digest of its
 | `lib.nix` | The library the flake exports as `lib.<system>.tmachine`: `mkEnvironment` (applies features to a base, merges their images and install hooks) and `mkTmachine` |
 | `flake-module.nix` | The flake-parts module the flake exports as `flakeModules.tmachine`: environments, installers and testsuites as options, over `lib.nix` |
 | `config.nix` | Core's use of the library: bases, k3s feature environments, testsuites, and core's `tmachine` / `openshell-test-runner` wrappers |
-| `installers.nix` | Core's installers: `none`, `binaries`, and the `k3s*` variants (`k3sInstaller`) |
+| `installers.nix` | Core's installers: `none`, `binaries`, and `k3s` |
 | `checks.nix` | The `tmachine-layers` and `tmachine-flake-module` flake checks |
 | `assemble.nix` | Packages the selected layers with links to the distro and inputs disks |
 | `artifacts.nix` | `nix run .#build-artifacts`: builds the installers' inputs into `artifacts/` |
@@ -182,7 +182,7 @@ The module wraps `lib.<system>.tmachine`, which you can also use directly:
 | `tmachineLib` | The helpers features use for their files and images (see "Adding a feature") |
 | `mkEnvironment { name, base, features ? [], images ? [], install ? null }` | An environment: a base, features, images and an optional install hook |
 | `mkTmachine { environments, installers, testsuites, envsAttr ? "tmachine-envs" }` | The config and the wrappers: `tmachine`, `testRunner` (without toolchains), `mkTestRunner`, and `environments`, the disks by name |
-| `installers`, `testsuites` | Core's installers (such as `binaries`, `none`, the k3s ones) and testsuites (`shell`, `boot`), by name |
+| `installers`, `testsuites` | Core's installers (such as `binaries`, `none`, `k3s`) and testsuites (`shell`, `boot`), by name |
 | `ansible` | Core's Ansible tree, for playbooks: `"${ansible}/playbooks/<playbook>.yaml"` |
 
 Expose its environments as `legacyPackages.<system>.tmachine-envs` (or the `envsAttr` you pass): the wrappers build `<repository root>#tmachine-envs.<environment>` on demand.
@@ -278,24 +278,28 @@ Implementation fields go beside `name` for universal features or inside the sele
    - Use only `tmachineLib`, so the feature works from another repository as is. Run `git add` on new files so Nix flakes can see them.
 2. Add `features: [<feature>]` to a row in `tests/suites/ci-matrix.yaml`. Downstream flakes can register their own definitions under `perSystem.tmachine.features.<name>` and keep inline defaults in named environments.
 
-### k3s installer prerequisites
+### Compose a k3s deployment
 
-Use the environment selected in `tests/suites/ci-matrix.yaml`. Each environment waits for its fixtures before Ansible installs OpenShell.
+Use `--environment ubuntu-k3s --feature ipv6 --feature postgres --feature ha --installer k3s` for
+`features: [ipv6, postgres, ha]`. `postgres` supplies the database.
+[HA](features/ha.nix) configures TLS and Helm values. Selecting `ha` alone
+leaves the boot disk unchanged. If a preset supplies PostgreSQL, append only
+`ha` or another consumer of that fixture.
 
-| CI label | Fixtures | Installers |
-|---|---|---|
-| `ubuntu-k3s+postgres` | PostgreSQL | `k3s-ha`, `k3s-shared-supervisor-ha`, `k3s-session-migration` |
-| `ubuntu-k3s+ipv6+postgres` | IPv6 and PostgreSQL | `k3s-ha` |
-| `ubuntu-k3s+regcred` | Image pull Secret | Managed workspaces and naming upgrades |
-| `ubuntu-k3s+app-listener-tls` | Wildcard TLS Secret and test CA | App listeners |
-| `ubuntu-k3s+envoy+app-listener-tls` | Listener TLS, Envoy Gateway and GatewayClass | Both `k3s-service-router-envoy` variants |
-| `ubuntu-k3s+keycloak+oidc` | Keycloak and gateway OIDC configuration | `k3s-tls` |
-| `ubuntu-k3s+corporate-proxy` | Node proxy, cluster DNS, credentials and CA | `k3s-corporate-proxy` |
-| `ubuntu-k3s+openbao` | OpenBao with persistent storage, static unseal and Kubernetes auth | `k3s-credentials-vault` |
-| `ubuntu-k3s+spire` | SPIRE server, agents, CSI driver and Broker Service | `k3s-spire`, `k3s-spire-dedicated` |
-| `ubuntu-k3s+spire+additional-ca` | SPIRE and the test CA for HTTPS token refresh at `host.openshell.internal` | `k3s-spire` for `features/provider-token-exchange` |
-| `ubuntu-k3s+spire-node-local+postgres` | SPIRE without the Broker Service, plus PostgreSQL | `k3s-spire-node-local` |
-| `ubuntu-k3s+autoscaling+postgres` | PostgreSQL, KEDA, Prometheus and scrape policy | `k3s-autoscaling` |
+Set `k3s.deployment` on a feature to configure OpenShell after the guest is
+ready. These settings stay out of boot media. Only the `k3s` installer uses them.
+Named environment defaults come first, then caller features in order.
+
+| Field | Composition |
+|---|---|
+| `values` | Append Helm files after the guest's `helmValues`. Later files override earlier ones. If no feature declares `values`, use the default sandbox node selector. An explicit `[]` suppresses that default. |
+| `fixtures` | Append `k3s-<fixture>.yaml` playbooks before the chart install. |
+| `inputs`, `testEnv` | Merge artifact paths and test variables by key. Later entries win. |
+| `tls`, `agentSandbox` | Last explicit setting wins. |
+
+For example, `[app-listener-tls, app-listener, listener-pool, config-push]` configures the
+listener, switches its test topology to shared and enables push delivery.
+See the [matrix](../suites/ci-matrix.yaml) for the combinations CI runs.
 
 Anyone with access to cached layers can read the disposable listener, proxy and OpenBao keys. OpenBao generates the root token in the guest on first boot. The service router image and its discovery credentials stay with the installer.
 
@@ -308,7 +312,7 @@ Distro packages belong in the distro's package-manager layer (`packages.nix`): a
 
 ## Add an installer
 
-Follow `binaries` or a `k3sInstaller` variant in [installers.nix](installers.nix).
+Follow `binaries` or `k3sInstaller` in [installers.nix](installers.nix).
 For k3s, list Helm values in application order and exported variables. Keep
 playbooks for build artifacts and steps that depend on install order. Put
 pre-install fixtures and their pinned inputs in [features/](features/). Check that

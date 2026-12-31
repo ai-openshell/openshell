@@ -10,7 +10,7 @@
 #   - test: conformance::<module>::<name>
 #     issue: https://github.com/ai-openshell/openshell/issues/<n>
 #     environments:
-#       - ubuntu-k3s+postgres/k3s-ha   # a tmachine row: <environment>/<installer>
+#       - ubuntu-k3s+postgres+ha/k3s   # a tmachine row: <environment>/<installer>
 #       - kubernetes          # a host lane: kubernetes
 #
 # Each linked issue must have the state:frozen label so the stale bot won't
@@ -25,26 +25,26 @@
 - test: kubernetes_spire_node_local::node_local_broker_follows_the_gateway_across_nodes
   issue: https://github.com/ai-openshell/openshell/issues/6249
   environments:
-    - ubuntu-k3s+spire-node-local+postgres/k3s-spire-node-local
+    - ubuntu-k3s+spire-node-local+postgres/k3s
 
 # One supervisor per node needs two nodes or more to show that each sandbox
 # stays on its own node's supervisor.
 - test: kubernetes_shared_supervisor_node::each_workload_is_served_by_its_own_nodes_supervisor
   issue: https://github.com/ai-openshell/openshell/issues/6249
   environments:
-    - ubuntu-k3s/k3s-shared-supervisor-node
+    - ubuntu-k3s+supervisor-per-node/k3s
 - test: kubernetes_shared_supervisor_node::a_supervisor_claiming_another_nodes_member_id_is_refused
   issue: https://github.com/ai-openshell/openshell/issues/6249
   environments:
-    - ubuntu-k3s/k3s-shared-supervisor-node
+    - ubuntu-k3s+supervisor-per-node/k3s
 
 # A create right after a gateway restart can cold-start with either supervisor
 # topology while the ready spare reconnects.
 - test: kubernetes_warm_pool::claims_existing_pod_refills_pool_and_restarts_with_fresh_identity
   issue: https://github.com/ai-openshell/openshell/issues/6502
   environments:
-    - ubuntu-k3s/k3s-warm-pool
-    - ubuntu-k3s/k3s-warm-pool-shared-supervisor
+    - ubuntu-k3s+warm-pool/k3s
+    - ubuntu-k3s+shared-supervisor+warm-pool/k3s
 
 # The sandbox seccomp filter denies setresuid even when the IDs don't change,
 # so make can't start the compiler (#4102).

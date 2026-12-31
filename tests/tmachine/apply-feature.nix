@@ -46,10 +46,18 @@ let
     "helmValues"
   ];
   runtimeFields = lib.genAttrs engines (_: engineFields) // {
-    k3s = commonFields ++ clusterFields;
+    k3s = commonFields ++ clusterFields ++ [ "deployment" ];
   };
   # Fields whose own fields are checked too.
   nestedFields.container = containerFields;
+  nestedFields.deployment = [
+    "values"
+    "tls"
+    "fixtures"
+    "inputs"
+    "testEnv"
+    "agentSandbox"
+  ];
 
 in
 declaration: target:
@@ -171,6 +179,7 @@ else
       }
       ++ clusterSpec.images or [ ];
     install = feature.install or null;
+    deployment = feature.deployment or null;
     # OpenShell chart values, which mkEnvironment checks don't collide with
     # another feature's.
     helmValues = clusterSpec.helmValues or { };

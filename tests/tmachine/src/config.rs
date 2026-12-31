@@ -27,6 +27,8 @@ pub struct Environment {
     /// Host-built archives and overrides used by the installer's playbooks.
     #[serde(default)]
     pub images: Option<Playbooks>,
+    /// Complete K3s deployment, including the selected features' ordered values.
+    pub k3s: Option<Playbooks>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -55,7 +57,11 @@ impl Installer {
             .images
             .as_ref()
             .filter(|_| !self.hook.playbooks.is_empty());
-        env.install.iter().chain(images).chain([&self.hook])
+        let deployment = match self.name.as_str() {
+            "k3s" => env.k3s.as_ref().unwrap_or(&self.hook),
+            _ => &self.hook,
+        };
+        env.install.iter().chain(images).chain([deployment])
     }
 }
 
@@ -64,7 +70,8 @@ fn fixture_setup_is_independent_of_image_loading() {
     let env: Environment = serde_json::from_value(serde_json::json!({
         "name": "docker",
         "install": {"playbooks": ["boot.yaml"], "inputs": {"fixture": "fixture.txt"}},
-        "images": {"playbooks": [], "inputs": {"image": "missing.tar"}}
+        "images": {"playbooks": [], "inputs": {"image": "missing.tar"}},
+        "k3s": {"playbooks": ["deploy.yaml"], "inputs": {"values": "ha.yaml"}}
     }))
     .unwrap();
     let mut installer: Installer = serde_json::from_value(serde_json::json!({
@@ -82,8 +89,15 @@ fn fixture_setup_is_independent_of_image_loading() {
         installer.hooks(&env).next().unwrap().playbooks,
         [PathBuf::from("boot.yaml")]
     );
+    installer.name = "binaries".into();
     installer.hook.playbooks.push("gateway.yaml".into());
-    assert_eq!(inputs(&installer), ["fixture", "image"]);
+    installer
+        .hook
+        .inputs
+        .insert("binary".into(), "gateway".into());
+    assert_eq!(inputs(&installer), ["fixture", "image", "binary"]);
+    installer.name = "k3s".into();
+    assert_eq!(inputs(&installer), ["fixture", "image", "values"]);
 }
 
 #[derive(Clone, Deserialize)]

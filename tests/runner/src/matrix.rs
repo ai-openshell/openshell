@@ -71,6 +71,9 @@ struct Row {
     environment: String,
     #[serde(default)]
     features: Vec<String>,
+    /// This row needs the standalone driver even if other rows use the same installer.
+    #[serde(default, skip_serializing)]
+    kubernetes_driver: bool,
     installer: String,
 }
 
@@ -100,11 +103,11 @@ pub struct Job<'a> {
 
 impl Select<'_> {
     /// Whether to run a row of `suite` installed by `installer`.
-    fn admits(&self, suite: &Suite, installer: &Installer) -> bool {
+    fn admits(&self, suite: &Suite, needs_driver: bool) -> bool {
         let in_family = self.family.is_none_or(|family| {
             suite.family == family || suite.family.starts_with(&format!("{family}/"))
         });
-        in_family && (!installer.kubernetes_driver || self.kubernetes_driver)
+        in_family && (!needs_driver || self.kubernetes_driver)
     }
 }
 
@@ -134,7 +137,8 @@ impl Matrix {
                 "{at}: no installer {} under installers",
                 row.installer
             );
-            ensure!(seen.insert(row), "{at} is listed twice");
+            let key = (&row.suite, &row.environment, &row.features, &row.installer);
+            ensure!(seen.insert(key), "{at} is listed twice");
         }
         Ok(matrix)
     }
@@ -177,7 +181,8 @@ impl Matrix {
                 // `load` checked that every row's suite and installer exist.
                 let suite = &self.suites[&row.suite];
                 let installer = &self.installers[&row.installer];
-                select.admits(suite, installer).then(|| {
+                let needs_driver = row.kubernetes_driver || installer.kubernetes_driver;
+                select.admits(suite, needs_driver).then(|| {
                     let label = tmachine::Selection {
                         environment: row.environment.clone(),
                         features: row.features.clone(),
@@ -213,6 +218,7 @@ rows:
   - {suite: conformance, environment: base, features: [postgres], installer: ha}
   - {suite: conformance, environment: base, features: [ipv6, postgres], installer: ha}
   - {suite: conformance, environment: plain, installer: ha}
+  - {suite: conformance, environment: base, features: [external-driver], installer: ha, kubernetes_driver: true}
 ",
     )
     .unwrap();
@@ -222,6 +228,15 @@ rows:
             kubernetes_driver: false,
         })
         .unwrap();
+    assert_eq!(jobs.len(), 3);
+    let all = matrix
+        .jobs(&Select {
+            family: None,
+            kubernetes_driver: true,
+        })
+        .unwrap();
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[3].label, "base+external-driver");
     let job = serde_json::to_value(&jobs[1]).unwrap();
     assert_eq!(job["environment"], "base");
     assert_eq!(job["features"], serde_json::json!(["ipv6", "postgres"]));

@@ -12,14 +12,14 @@ writes its OCSF events as JSONL (`OPENSHELL_OCSF_JSON=1`) to a directory the
 tests can read, named by `OPENSHELL_TEST_GATEWAY_OCSF_DIR`, where the suite
 reads the audit event of an MCP tool call.
 
-The `gateway-ocsf` feature creates `/var/lib/openshell-test/ocsf`
+The `ubuntu-k3s+gateway-ocsf+child-sandboxes` environment creates `/var/lib/openshell-test/ocsf`
 for the gateway user and publishes its path to the tests.
-The `k3s-child-sandboxes` installer's Helm values
+The `child-sandboxes` feature's Helm values
 ([`values-child-sandboxes.yaml`](../../../../deploy/helm/openshell/ci/values-child-sandboxes.yaml))
 enable child sandboxes and mount that directory into the gateway Pod.
 
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
-  --suite features/child-sandboxes --environment ubuntu-k3s --feature gateway-ocsf \
-  --installer k3s-child-sandboxes
+  --suite features/child-sandboxes --environment ubuntu-k3s --feature gateway-ocsf --feature child-sandboxes \
+  --installer k3s
 ```

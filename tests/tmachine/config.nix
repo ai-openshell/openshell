@@ -57,6 +57,8 @@ let
     inherit (library) workload;
     # Core's Ansible tree, for install hooks: "${ansible}/playbooks/...".
     inherit ansible;
+    chartValues = name: "${../../deploy/helm/openshell/ci}/values-${name}.yaml";
+    fixtureValues = name: "${ansible}/playbooks/files/k3s-values-${name}.yaml";
   };
   tmachine = pkgs.callPackage ./. { };
   testRunnerUnwrapped = pkgs.callPackage ../runner { };
@@ -70,10 +72,12 @@ let
       testRunnerUnwrapped
       ;
     inherit (layers) mkInputsDisk applyFeature;
+    inherit (installerLib) k3sInstaller;
   };
   inherit (library) ansible mkTmachine;
 
-  installers = import ./installers.nix {
+  inherit (installerLib) installers;
+  installerLib = import ./installers.nix {
     inherit
       pkgs
       guestInputs
@@ -150,7 +154,14 @@ let
   features = pkgs.lib.mapAttrs' (
     file: _:
     pkgs.lib.nameValuePair (pkgs.lib.removeSuffix ".nix" file) (
-      import (./features + "/${file}") { inherit pkgs muslTarget tmachineLib; }
+      import (./features + "/${file}") {
+        inherit
+          pkgs
+          muslTarget
+          gnuTarget
+          tmachineLib
+          ;
+      }
     )
   ) featureFiles;
 

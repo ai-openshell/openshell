@@ -71,6 +71,7 @@ in
   docker = local;
   podman = local;
   k3s = common // {
+    deployment.values = [ (tmachineLib.chartValues "corporate-proxy") ];
     namespace = "kube-system";
     ready = [ "deployment/coredns" ];
     setup = ./setup.sh;

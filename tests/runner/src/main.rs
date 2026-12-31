@@ -162,7 +162,7 @@ struct MatrixArgs {
     /// `drivers` for `drivers/kubernetes`.
     #[arg(long)]
     family: Option<String>,
-    /// Include the rows whose installer runs the standalone Kubernetes
+    /// Include the rows that run the standalone Kubernetes
     /// compute driver, which needs its binary in the integration inputs.
     #[arg(long)]
     kubernetes_driver: bool,
@@ -422,7 +422,7 @@ mod tests {
             "--environment",
             "ubuntu-k3s",
             "--installer",
-            "k3s-ha",
+            "k3s",
             "--family",
             "drivers/kubernetes",
             "--test-timeout",

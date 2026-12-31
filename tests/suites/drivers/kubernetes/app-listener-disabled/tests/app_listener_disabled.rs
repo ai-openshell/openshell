@@ -6,10 +6,9 @@
 //! and nothing listening on its port. Exposed services stay reachable through
 //! the gateway.
 //!
-//! The tmachine `k3s-app-listener-disabled` (dedicated supervisors) and
-//! `k3s-app-listener-disabled-shared` (a shared supervisor pool) installers
-//! configure the listener as the `app-listener` suite's installers do, then
-//! disable it and enable gateway service routing. [`app_listener::fixture`]
+//! Both `app-listener` configurations (with and without `listener-pool`)
+//! apply `listener-disabled` last to disable the listener and enable
+//! gateway service routing. [`app_listener::fixture`]
 //! lists what they publish.
 
 use std::time::Duration;
