@@ -7,8 +7,9 @@
 //! broker stages that connect for the supervisor, whose proxy hands the
 //! resulting duplex stream to [`OtlpConnectionServer::serve`] instead of
 //! dialing upstream. The server detects HTTP/1.1 or HTTP/2 on that stream and
-//! accepts OTLP/HTTP `POST /v1/traces` and OTLP/gRPC `TraceService/Export`,
-//! both with uncompressed protobuf. No socket is ever bound.
+//! accepts OTLP/HTTP `POST /v1/traces`, `/v1/logs`, and `/v1/metrics` and the
+//! matching OTLP/gRPC `Export` methods, all with uncompressed protobuf. No
+//! socket is ever bound.
 
 use std::convert::Infallible;
 use std::ops::Range;
@@ -38,10 +39,9 @@ use tonic_types::{ErrorDetails, Status as RpcStatus, StatusExt as _};
 use super::{
     BODY_READ_TIMEOUT, ENRICHMENT_CONCURRENCY, HEADER_READ_TIMEOUT, IDLE_TIMEOUT, MAX_BODY_BYTES,
     MAX_CONCURRENT_CONNECTIONS, MAX_ENRICHED_BYTES, RECEIVER_SHUTDOWN_TIMEOUT, RETRY_AFTER_SECS,
-    RelayCounters, enrichment,
+    RelayCounters, Signal, enrichment,
 };
 
-const GRPC_TRACE_EXPORT: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
 /// A gRPC message prefix: the compressed flag and a big-endian `u32` length.
 const GRPC_PREFIX_LEN: usize = 5;
 /// An empty export response, framed as one gRPC message.
@@ -281,29 +281,16 @@ impl OtlpConnectionServer {
     }
 
     async fn handle_http(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
-        // The relay forwards traces only. Agents whose SDK also exports
-        // metrics or logs to the generic endpoint get an OTLP success, so they
-        // do not retry forever, and the body is drained without being kept.
-        if request.method() == Method::POST
-            && let Some(signal) = discarded_signal(request.uri().path())
-        {
-            // A body that is not delivered in time is abandoned; hyper closes
-            // the connection because the request was not consumed.
-            let _ = tokio::time::timeout(BODY_READ_TIMEOUT, drain_body(request.into_body())).await;
-            self.counters.record_discarded_signal(signal);
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "application/x-protobuf")
-                .body(Full::new(Bytes::new()))
-                .expect("static response builds");
-        }
-        if request.method() != Method::POST || request.uri().path() != "/v1/traces" {
+        let Some(signal) = (request.method() == Method::POST)
+            .then(|| Signal::from_path(request.uri().path()))
+            .flatten()
+        else {
             return rejected(
                 StatusCode::NOT_FOUND,
                 "not found",
-                "not found; the relay serves POST /v1/traces only",
+                "not found; the relay serves POST /v1/traces, /v1/logs and /v1/metrics only",
             );
-        }
+        };
         // `identity` declares an uncompressed body; every other coding is
         // refused rather than decoded.
         if !is_identity(request.headers().get(CONTENT_ENCODING)) {
@@ -360,7 +347,7 @@ impl OtlpConnectionServer {
             }
         };
 
-        match self.accept(body).await {
+        match self.accept(signal, body).await {
             Ok(()) => Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/x-protobuf")
@@ -382,19 +369,14 @@ impl OtlpConnectionServer {
     }
 
     async fn handle_grpc(&self, request: Request<Incoming>) -> Response<ResponseBody> {
-        let path = request.uri().path();
-        if request.method() == Method::POST
-            && let Some(signal) = discarded_grpc_signal(path)
-        {
-            let _ = tokio::time::timeout(BODY_READ_TIMEOUT, drain_body(request.into_body())).await;
-            self.counters.record_discarded_signal(signal);
-            return grpc_ok();
-        }
-        if request.method() != Method::POST || path != GRPC_TRACE_EXPORT {
+        let Some(signal) = (request.method() == Method::POST)
+            .then(|| Signal::from_grpc_path(request.uri().path()))
+            .flatten()
+        else {
             return grpc_error(tonic::Status::unimplemented(
-                "the relay serves TraceService/Export only",
+                "the relay serves TraceService, LogsService and MetricsService Export only",
             ));
-        }
+        };
         if !is_identity(request.headers().get("grpc-encoding")) {
             return grpc_error(tonic::Status::unimplemented(COMPRESSION_REFUSED));
         }
@@ -429,7 +411,7 @@ impl OtlpConnectionServer {
         };
         drop(body);
 
-        match self.accept(message).await {
+        match self.accept(signal, message).await {
             Ok(()) => grpc_ok(),
             Err(Refusal::Malformed(message)) => {
                 grpc_error(tonic::Status::invalid_argument(message))
@@ -450,7 +432,7 @@ impl OtlpConnectionServer {
     }
 
     /// Enriches one export body and hands it to the buffer.
-    async fn accept(&self, body: Bytes) -> Result<(), Refusal> {
+    async fn accept(&self, signal: Signal, body: Bytes) -> Result<(), Refusal> {
         let enriched = {
             let _slot = self
                 .enrichment_slots
@@ -479,14 +461,16 @@ impl OtlpConnectionServer {
 
         let sent = lock(&self.buffer_tx)
             .as_ref()
-            .map_or(Err(SendError::BufferClosed), |tx| tx.try_send(enriched));
+            .map_or(Err(SendError::BufferClosed), |tx| {
+                tx.try_send(signal, enriched)
+            });
         match sent {
             Ok(()) => {
-                self.counters.record_accepted();
+                self.counters.record_accepted(signal);
                 Ok(())
             }
             Err(SendError::BufferFull) => {
-                self.counters.record_rejection();
+                self.counters.record_rejection(signal);
                 Err(Refusal::BufferFull)
             }
             Err(SendError::BufferClosed) => {
@@ -564,16 +548,6 @@ fn grpc_message(body: &[u8]) -> Result<Range<usize>, tonic::Status> {
     Ok(GRPC_PREFIX_LEN..body.len())
 }
 
-/// The OTLP signal a gRPC method exports when the relay accepts and
-/// discards it.
-fn discarded_grpc_signal(path: &str) -> Option<&'static str> {
-    match path {
-        "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export" => Some("metrics"),
-        "/opentelemetry.proto.collector.logs.v1.LogsService/Export" => Some("logs"),
-        _ => None,
-    }
-}
-
 /// A successful export: an empty response message, then `grpc-status: 0`.
 ///
 /// The body has no exact size, so hyper adds no `content-length`; gRPC
@@ -612,30 +586,6 @@ enum BodyRead {
     Complete(Bytes),
     TooLarge,
     Failed(hyper::Error),
-}
-
-/// The OTLP signal a path exports when the relay accepts and discards it.
-fn discarded_signal(path: &str) -> Option<&'static str> {
-    match path {
-        "/v1/metrics" => Some("metrics"),
-        "/v1/logs" => Some("logs"),
-        _ => None,
-    }
-}
-
-/// Reads and drops a discarded export body, up to [`OVERSIZE_DRAIN_CAP`], so
-/// the response is delivered on a connection the client has finished writing
-/// to. Nothing is buffered.
-async fn drain_body(mut body: Incoming) {
-    let mut total = 0usize;
-    while let Some(Ok(frame)) = body.frame().await {
-        if let Some(data) = frame.data_ref() {
-            total += data.len();
-            if total > OVERSIZE_DRAIN_CAP {
-                break;
-            }
-        }
-    }
 }
 
 /// Reads the body up to `limit` bytes. Once the limit is crossed, or when
@@ -984,11 +934,16 @@ mod tests {
 
     use super::super::buffer::{BatchReceiver, new_buffer};
     use super::super::enrichment::test_util::{
-        encoded_request, encoded_request_with_large_span, resource_attributes,
+        encoded_request, encoded_request_with_large_span, logs_and_metrics_requests,
+        resource_attributes,
     };
     use futures::StreamExt as _;
     use http_body_util::{BodyExt, StreamBody};
     use hyper::body::Frame;
+
+    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+    use opentelemetry_proto::tonic::resource::v1::Resource;
 
     use super::super::{BUFFER_CAPACITY, IDLE_TIMEOUT, enrichment};
     use super::test_util::{
@@ -1022,7 +977,7 @@ mod tests {
         assert_eq!(head.status, 200);
         assert_eq!(head.header("content-type"), Some(PROTOBUF));
 
-        let buffered = rx.recv().await.expect("one batch buffered");
+        let buffered = rx.recv().await.expect("one batch buffered").1;
         let attributes = resource_attributes(&buffered);
         assert!(attributes.contains(&("service.name".to_string(), "unit-agent".to_string())));
         assert!(attributes.contains(&(
@@ -1047,30 +1002,61 @@ mod tests {
         assert_eq!(head.status, 404);
     }
 
+    /// The attribute keys of a decoded batch's resource, sorted.
+    fn resource_keys(resource: Option<Resource>) -> Vec<String> {
+        let mut keys = resource
+            .expect("resource present")
+            .attributes
+            .into_iter()
+            .map(|attribute| attribute.key)
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys
+    }
+
+    fn enriched_keys() -> Vec<String> {
+        vec![
+            enrichment::SANDBOX_ID_KEY.to_string(),
+            enrichment::SOURCE_KEY.to_string(),
+            "service.name".to_string(),
+        ]
+    }
+
+    /// Asserts that the buffer holds one enriched logs and one enriched
+    /// metrics batch.
+    async fn assert_logs_and_metrics_buffered(rx: &mut BatchReceiver) {
+        let mut batches = [rx.recv().await.unwrap(), rx.recv().await.unwrap()];
+        batches.sort_by_key(|(signal, _)| signal.index());
+        let [(logs_signal, logs), (metrics_signal, metrics)] = batches;
+        assert_eq!(logs_signal, Signal::Logs);
+        let decoded = ExportLogsServiceRequest::decode(logs).unwrap();
+        assert_eq!(
+            resource_keys(decoded.resource_logs[0].resource.clone()),
+            enriched_keys()
+        );
+        assert_eq!(metrics_signal, Signal::Metrics);
+        let decoded = ExportMetricsServiceRequest::decode(metrics).unwrap();
+        assert_eq!(
+            resource_keys(decoded.resource_metrics[0].resource.clone()),
+            enriched_keys()
+        );
+    }
+
     #[tokio::test]
-    async fn metrics_and_logs_are_acknowledged_and_discarded() {
+    async fn logs_and_metrics_are_enriched_and_buffered() {
+        let (logs, metrics) = logs_and_metrics_requests();
+        let (logs, metrics) = (logs.encode_to_vec(), metrics.encode_to_vec());
+
         let (server, _handle, mut rx) = start(BUFFER_CAPACITY);
         let mut client = connect(&server);
-        for path in ["/v1/metrics", "/v1/logs"] {
-            let head = send(&mut client, &request("POST", path, PROTOBUF, &[1, 2, 3])).await;
+        for (path, body) in [("/v1/logs", &logs), ("/v1/metrics", &metrics)] {
+            let head = send(&mut client, &request("POST", path, PROTOBUF, body)).await;
             assert_eq!(head.status, 200, "{path}");
             assert_eq!(head.header("content-type"), Some(PROTOBUF));
         }
-        // The same connection still serves a trace export afterwards, so the
-        // discarded bodies were consumed.
-        let head = send(
-            &mut client,
-            &request("POST", "/v1/traces", PROTOBUF, &body()),
-        )
-        .await;
-        assert_eq!(head.status, 200);
-        assert!(rx.recv().await.is_some(), "the trace batch is buffered");
-        assert_eq!(
-            server.counters.accepted.load(Ordering::Relaxed),
-            1,
-            "metrics and logs are not buffered"
-        );
-        assert_eq!(server.counters.discarded_signals(), 2);
+
+        assert_logs_and_metrics_buffered(&mut rx).await;
+        assert_eq!(server.counters.pending(), 2);
     }
 
     #[tokio::test]
@@ -1222,7 +1208,7 @@ mod tests {
         )
         .await;
         assert_eq!(head.status, 200);
-        let buffered = rx.recv().await.expect("the valid batch is buffered");
+        let buffered = rx.recv().await.expect("the valid batch is buffered").1;
         let attributes = resource_attributes(&buffered);
         assert!(attributes.contains(&("service.name".to_string(), "unit-agent".to_string())));
         let rejections = server.counters.snapshot().rejected;
@@ -1500,8 +1486,8 @@ mod tests {
         let first_head = read_head(&mut first).await;
         assert_eq!(first_head.status, 200);
 
-        let a = resource_attributes(&rx.recv().await.unwrap());
-        let b = resource_attributes(&rx.recv().await.unwrap());
+        let a = resource_attributes(&rx.recv().await.unwrap().1);
+        let b = resource_attributes(&rx.recv().await.unwrap().1);
         let id = |attrs: &Vec<(String, String)>| {
             attrs
                 .iter()
@@ -1653,8 +1639,8 @@ mod tests {
             grpc_frame(&[]).as_slice(),
             "an empty ExportTraceServiceResponse"
         );
-        assert_attributed(&rx.recv().await.expect("one batch buffered"));
-        assert_eq!(server.counters.accepted.load(Ordering::Relaxed), 1);
+        assert_attributed(&rx.recv().await.expect("one batch buffered").1);
+        assert_eq!(server.counters.pending(), 1);
     }
 
     #[tokio::test]
@@ -1679,31 +1665,28 @@ mod tests {
         )
         .unwrap();
         exporter
-            .export(Bytes::from(body()))
+            .export(Signal::Traces, Bytes::from(body()))
             .await
             .expect("the relay accepts a tonic gRPC export");
-        assert_attributed(&rx.recv().await.expect("one batch buffered"));
+        assert_attributed(&rx.recv().await.expect("one batch buffered").1);
     }
 
     #[tokio::test]
-    async fn grpc_metrics_and_logs_are_acknowledged_and_discarded() {
+    async fn grpc_logs_and_metrics_are_enriched_and_buffered() {
+        let (logs, metrics) = logs_and_metrics_requests();
+        let (logs, metrics) = (logs.encode_to_vec(), metrics.encode_to_vec());
+
         let (server, _handle, mut rx) = start(BUFFER_CAPACITY);
         let mut sender = connect_h2(&server).await;
-        for path in [
-            "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
-            "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
-        ] {
-            let reply = grpc_call(&mut sender, path, &[], grpc_body(grpc_frame(&[1, 2, 3]))).await;
+        for (signal, body) in [(Signal::Logs, &logs), (Signal::Metrics, &metrics)] {
+            let path = format!("/{}/Export", signal.grpc_service());
+            let reply = grpc_call(&mut sender, &path, &[], grpc_body(grpc_frame(body))).await;
             assert_eq!(reply.status().code(), tonic::Code::Ok, "{path}");
             assert_eq!(reply.message.as_ref(), grpc_frame(&[]).as_slice());
         }
-        assert_eq!(server.counters.discarded_signals(), 2);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), rx.recv())
-                .await
-                .is_err(),
-            "metrics and logs are not buffered"
-        );
+
+        assert_logs_and_metrics_buffered(&mut rx).await;
+        assert_eq!(server.counters.pending(), 2);
     }
 
     #[tokio::test]
