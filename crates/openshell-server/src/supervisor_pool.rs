@@ -63,7 +63,8 @@ use openshell_supervisor_control::{
     ActivationRequest, ConnectedMember, InstanceOwner, InstancePlacement, MemberReport, MemberView,
     PlacementFuture, PlacementRequest, PoolView, PreparationRelease, PreparationRequest,
     PreparationRetirement, PreparationRevision, PreparedRuntime, PreparedRuntimeOwner,
-    SandboxInstanceRegistration, SupervisorHostController,
+    SandboxInstancePhaseReport, SandboxInstanceRegistration, SandboxInstanceStatusReport,
+    SupervisorHostController,
 };
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
@@ -365,6 +366,47 @@ struct ReportPayload {
     /// stream's report wins.
     #[serde(default)]
     connected_at_ms: i64,
+}
+
+impl ReportPayload {
+    /// Whether the process that owns the instance reported this in its
+    /// current term.
+    fn is_from(&self, owner: &OwnerPayload) -> bool {
+        self.auth_epoch == owner.auth_epoch
+            && self.member_id == owner.member_id
+            && self.process_id == owner.process_id
+            && self.sandbox_id == owner.sandbox_id
+    }
+
+    fn status(&self) -> SandboxInstanceStatus {
+        SandboxInstanceStatus {
+            route: self.route.clone(),
+            sandbox_id: self.sandbox_id.clone(),
+            phase: self.phase,
+            ready: self.ready,
+            exit_code: self.exit_code,
+            error: String::new(),
+            network_policy_refusal: self.network_policy_refusal,
+        }
+    }
+}
+
+/// Whether `report` is what `owner` reports in its current term to the replica
+/// that serves it.
+fn served_by(owner: &OwnerPayload, report: &MemberReport) -> bool {
+    owner.route == report.status.route
+        && owner.member_id == report.member_id
+        && owner.process_id == report.process_id
+        && owner.auth_epoch == report.auth_epoch
+        && owner.sandbox_id == report.status.sandbox_id
+}
+
+/// Whether `status` says that the supervisor refused to start the workload.
+fn reports_refusal(status: &SandboxInstanceStatus) -> bool {
+    matches!(
+        SandboxInstanceStatusReport::from_proto(status).phase,
+        SandboxInstancePhaseReport::Refused { .. }
+    )
 }
 
 /// Listed report rows by object id, with their resource versions.
@@ -856,23 +898,9 @@ fn reports_of_owners(
                 &owner.payload.route,
                 owner.payload.auth_epoch,
             ))?;
-            (report.member_id == owner.payload.member_id
-                && report.process_id == owner.payload.process_id
-                && report.sandbox_id == owner.payload.sandbox_id)
-                .then(|| {
-                    (
-                        report.route.clone(),
-                        SandboxInstanceStatus {
-                            route: report.route.clone(),
-                            sandbox_id: report.sandbox_id.clone(),
-                            phase: report.phase,
-                            ready: report.ready,
-                            exit_code: report.exit_code,
-                            error: String::new(),
-                            network_policy_refusal: report.network_policy_refusal,
-                        },
-                    )
-                })
+            report
+                .is_from(&owner.payload)
+                .then(|| (report.route.clone(), report.status()))
         })
         .collect()
 }
@@ -2722,6 +2750,15 @@ impl SupervisorPool {
                 Some(record) if record.payload.phase == OwnerPhase::Granting => {
                     self.complete_takeover(record.clone()).await
                 }
+                // The refusal is the verdict on this launch even when its
+                // supervisor is gone, so it stays readable and no other
+                // supervisor starts the workload.
+                Some(record)
+                    if !owner_alive(&record.payload, &members)
+                        && self.owner_refused(&record.payload).await? =>
+                {
+                    Ok(Reconciled::Unchanged)
+                }
                 Some(record) if !owner_alive(&record.payload, &members) => {
                     let failure = self.owner_failure(&record.payload).await;
                     if !matches!(failure, Ok(None)) {
@@ -2992,11 +3029,7 @@ impl SupervisorPool {
         for report in reports {
             let route = report.status.route.clone();
             if !owners.get(&route).is_some_and(|owner| {
-                owner.payload.phase == OwnerPhase::Granted
-                    && owner.payload.member_id == report.member_id
-                    && owner.payload.process_id == report.process_id
-                    && owner.payload.auth_epoch == report.auth_epoch
-                    && owner.payload.sandbox_id == report.status.sandbox_id
+                owner.payload.phase == OwnerPhase::Granted && served_by(&owner.payload, &report)
             }) {
                 continue;
             }
@@ -3169,6 +3202,30 @@ impl SupervisorPool {
                 unowned.entry(route.clone()).or_insert(now);
             }
         }
+    }
+
+    /// Whether `owner` refused, in its current term, to start the workload.
+    /// The sandbox may not show it yet, and this replica may be the only one
+    /// that has the report.
+    async fn owner_refused(&self, owner: &OwnerPayload) -> Result<bool, PersistenceError> {
+        if self
+            .served_reports()
+            .iter()
+            .any(|report| served_by(owner, report) && reports_refusal(&report.status))
+        {
+            return Ok(true);
+        }
+        let row = self
+            .store
+            .get(
+                REPORT_OBJECT_TYPE,
+                &report_object_id(&owner.route, owner.auth_epoch),
+            )
+            .await?;
+        Ok(row
+            .as_ref()
+            .and_then(decode_report)
+            .is_some_and(|report| report.is_from(owner) && reports_refusal(&report.status())))
     }
 
     /// The members that an instance without a live owner may go to: none if
@@ -3886,6 +3943,7 @@ mod tests {
     use super::*;
     use crate::auth::sandbox_session::PersistedSandboxIdentity;
     use crate::persistence::test_postgres::TestSchema;
+    use openshell_core::driver_utils::NetworkPolicyRefusal;
     use openshell_core::jwt::{AuthenticatedSandboxSession, CredentialEpoch};
     use openshell_core::proto::datamodel::v1::ObjectMeta;
     use openshell_core::proto::{SandboxPhase, SandboxStatus};
@@ -4773,6 +4831,127 @@ mod tests {
             assert_eq!(term > owner.auth_epoch, taken_over, "{case}");
             if !chosen && !taken_over {
                 assert_eq!(fixture.owner(&route).await, Some(owner), "{case}");
+            }
+        }
+    }
+
+    /// A refusal decides the launch from the moment its supervisor reports it,
+    /// also when that supervisor leaves before the sandbox shows the refusal
+    /// or an older gateway replica recorded the report.
+    #[tokio::test]
+    async fn a_refusal_that_the_sandbox_does_not_show_yet_prevents_a_takeover() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Reported {
+            Recorded,
+            RecordedByOlderReplica,
+            OnlyServed,
+            InEarlierTerm,
+            ByAnotherProcess,
+        }
+        let refused = |refusal| SandboxInstancePhaseReport::Refused { refusal };
+        let failed = SandboxInstancePhaseReport::Failed {
+            error: "boom".to_string(),
+        };
+        let mut cases = vec![
+            (
+                Reported::InEarlierTerm,
+                refused(NetworkPolicyRefusal::NotEnforced),
+                true,
+            ),
+            (
+                Reported::ByAnotherProcess,
+                refused(NetworkPolicyRefusal::NotEnforced),
+                true,
+            ),
+            (Reported::Recorded, failed.clone(), true),
+            (Reported::RecordedByOlderReplica, failed, true),
+        ];
+        for refusal in NetworkPolicyRefusal::ALL {
+            cases.extend(
+                [
+                    Reported::Recorded,
+                    Reported::RecordedByOlderReplica,
+                    Reported::OnlyServed,
+                ]
+                .map(|reported| (reported, refused(refusal), false)),
+            );
+        }
+        for (reported, phase, taken_over) in cases {
+            // The owner reported that it leaves, or its process is gone.
+            for leaving in [true, false] {
+                let case = format!("{reported:?}, {phase:?}, leaving: {leaving}");
+                let fixture = Fixture::new().await;
+                fixture.member("m1", "p1", false).await;
+                fixture
+                    .sandbox("sandbox-a", "generation-1", SandboxPhase::Provisioning)
+                    .await;
+                let route = "rt-refused-0001";
+                fixture.publish(route, "sandbox-a", "generation-1").await;
+                fixture.own(route, "sandbox-a", "m1", "p1").await;
+                let owner = fixture.owner(route).await.unwrap();
+
+                let status = SandboxInstanceStatusReport {
+                    route: route.to_string(),
+                    sandbox_id: "sandbox-a".to_string(),
+                    phase: phase.clone(),
+                    ready: false,
+                }
+                .to_proto();
+                let mut row = ReportPayload {
+                    route: route.to_string(),
+                    member_id: "m1".to_string(),
+                    process_id: "p1".to_string(),
+                    auth_epoch: owner.auth_epoch,
+                    sandbox_id: "sandbox-a".to_string(),
+                    phase: status.phase,
+                    ready: status.ready,
+                    exit_code: status.exit_code,
+                    network_policy_refusal: status.network_policy_refusal,
+                    connected_at_ms: 1,
+                };
+                let pool = fixture.replica("gw-a");
+                match reported {
+                    Reported::Recorded => {}
+                    Reported::RecordedByOlderReplica => row.network_policy_refusal = 0,
+                    Reported::OnlyServed => pool.serve_reports(vec![MemberReport {
+                        member_id: "m1".to_string(),
+                        process_id: "p1".to_string(),
+                        auth_epoch: owner.auth_epoch,
+                        connected_at_ms: 1,
+                        status,
+                    }]),
+                    Reported::InEarlierTerm => row.auth_epoch -= 1,
+                    Reported::ByAnotherProcess => row.process_id = "p0".to_string(),
+                }
+                if reported != Reported::OnlyServed {
+                    fixture.write_report(row).await;
+                }
+                if leaving {
+                    fixture.member("m1", "p1", true).await;
+                } else {
+                    fixture.member("m1", "p2", true).await;
+                }
+                fixture.member("m2", "p3", false).await;
+
+                for _ in 0..3 {
+                    pool.reconcile_once().await.unwrap();
+                    // As if the process had been gone past its recovery deadline.
+                    for (_, first_seen) in lock(&pool.owner_gone_since).values_mut() {
+                        *first_seen = first_seen.checked_sub(Duration::from_hours(1)).unwrap();
+                    }
+                }
+                let current = fixture.owner(route).await.unwrap();
+                assert_eq!(current != owner, taken_over, "{case}");
+                if !taken_over {
+                    let (openshell_supervisor_control::ObservedInstance::Reported(status), term) =
+                        pool.controller.observed_in_term(route)
+                    else {
+                        panic!("{case}: the refusal is not visible");
+                    };
+                    let seen = SandboxInstanceStatusReport::from_proto(&status);
+                    assert_eq!(seen.phase, phase, "{case}");
+                    assert_eq!(term, Some(owner.auth_epoch), "{case}");
+                }
             }
         }
     }

@@ -81,9 +81,11 @@ impl SandboxInstanceStatusReport {
                     NetworkPolicyRefusal::NotEnforced => proto::NetworkPolicyRefusal::NotEnforced,
                     NetworkPolicyRefusal::Unverified => proto::NetworkPolicyRefusal::Unverified,
                 };
+                // An older gateway replica drops the refusal field but records
+                // the exit code.
                 (
                     SandboxInstancePhase::Failed,
-                    0,
+                    refusal.exit_status(),
                     refusal.message().to_string(),
                 )
             }
@@ -111,17 +113,25 @@ impl SandboxInstanceStatusReport {
             Ok(SandboxInstancePhase::Exited) => SandboxInstancePhaseReport::Exited {
                 exit_code: status.exit_code,
             },
-            Ok(SandboxInstancePhase::Failed) => match status.network_policy_refusal() {
-                proto::NetworkPolicyRefusal::NotEnforced => SandboxInstancePhaseReport::Refused {
-                    refusal: NetworkPolicyRefusal::NotEnforced,
-                },
-                proto::NetworkPolicyRefusal::Unverified => SandboxInstancePhaseReport::Refused {
-                    refusal: NetworkPolicyRefusal::Unverified,
-                },
-                proto::NetworkPolicyRefusal::Unspecified => SandboxInstancePhaseReport::Failed {
-                    error: status.error.clone(),
-                },
-            },
+            Ok(SandboxInstancePhase::Failed) => {
+                let refusal = match status.network_policy_refusal() {
+                    proto::NetworkPolicyRefusal::NotEnforced => {
+                        Some(NetworkPolicyRefusal::NotEnforced)
+                    }
+                    proto::NetworkPolicyRefusal::Unverified => {
+                        Some(NetworkPolicyRefusal::Unverified)
+                    }
+                    proto::NetworkPolicyRefusal::Unspecified => {
+                        NetworkPolicyRefusal::from_exit_status(status.exit_code)
+                    }
+                };
+                refusal.map_or_else(
+                    || SandboxInstancePhaseReport::Failed {
+                        error: status.error.clone(),
+                    },
+                    |refusal| SandboxInstancePhaseReport::Refused { refusal },
+                )
+            }
             Ok(SandboxInstancePhase::Unspecified) | Err(_) => SandboxInstancePhaseReport::Failed {
                 error: "sandbox instance reported an unknown phase".to_string(),
             },
@@ -159,7 +169,8 @@ mod tests {
             SandboxInstanceStatusReport {
                 route: "rt-a".to_string(),
                 sandbox_id: "sandbox-a".to_string(),
-                phase: SandboxInstancePhaseReport::Exited { exit_code: 3 },
+                // A workload may exit with a status reserved for a refusal.
+                phase: SandboxInstancePhaseReport::Exited { exit_code: 79 },
                 ready: false,
             },
             SandboxInstanceStatusReport {
