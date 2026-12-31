@@ -27,22 +27,13 @@ pub struct Selection {
     pub features: Vec<String>,
 }
 
-/// Display a selection borrowed from a matrix row without copying its fields.
-pub struct SelectionLabel<'a>(pub &'a str, pub &'a [String]);
-
-impl fmt::Display for SelectionLabel<'_> {
+impl fmt::Display for Selection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)?;
-        for feature in self.1 {
+        f.write_str(&self.environment)?;
+        for feature in &self.features {
             write!(f, "+{feature}")?;
         }
         Ok(())
-    }
-}
-
-impl fmt::Display for Selection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        SelectionLabel(&self.environment, &self.features).fmt(f)
     }
 }
 

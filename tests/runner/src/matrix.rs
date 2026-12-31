@@ -178,8 +178,11 @@ impl Matrix {
                 let suite = &self.suites[&row.suite];
                 let installer = &self.installers[&row.installer];
                 select.admits(suite, installer).then(|| {
-                    let label =
-                        tmachine::SelectionLabel(&row.environment, &row.features).to_string();
+                    let label = tmachine::Selection {
+                        environment: row.environment.clone(),
+                        features: row.features.clone(),
+                    }
+                    .to_string();
                     Job {
                         row,
                         family: &suite.family,
@@ -225,25 +228,5 @@ rows:
     assert_eq!(job["label"], "base+ipv6+postgres");
     assert_ne!(jobs[0].artifact, jobs[1].artifact);
     assert_eq!(jobs[2].label, "plain");
-    for Job { row, label, .. } in jobs {
-        let selection = tmachine::Selection {
-            environment: row.environment.clone(),
-            features: row.features.clone(),
-        };
-        assert_eq!(label, selection.to_string());
-        matrix
-            .check_row(&row.suite, &row.environment, &row.features, &row.installer)
-            .unwrap();
-    }
     assert!(matrix.check_row("conformance", "base", &[], "ha").is_err());
-    assert!(
-        matrix
-            .check_row(
-                "conformance",
-                "base",
-                &["postgres".into(), "ipv6".into()],
-                "ha"
-            )
-            .is_err()
-    );
 }

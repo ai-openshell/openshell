@@ -441,35 +441,37 @@ mod tests {
 
     #[test]
     fn matrix_run_matches_ordered_feature_flags() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../suites/ci-matrix.yaml");
-        if !path.exists() {
-            return;
-        }
-        let suite = "features/oidc-auth";
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            r"
+installers: {ha: {}}
+suites: {demo: {family: demo}}
+rows:
+  - {suite: demo, environment: base, features: [ipv6, postgres], installer: ha}
+",
+        )
+        .unwrap();
         let run = |features: [&str; 2]| {
             let argv = [
                 "runner",
                 "run",
                 "--matrix",
-                path.to_str().unwrap(),
-                "--suite",
-                suite,
-                "--environment",
-                "ubuntu-k3s",
-                "--installer",
-                "k3s-tls",
+                file.path().to_str().unwrap(),
+                "--suite=demo",
+                "--environment=base",
+                "--installer=ha",
             ]
             .into_iter()
             .chain(features)
             .map(OsString::from)
             .collect::<Vec<_>>();
             Cli::try_parse_from(&argv).unwrap();
-            with_suite(argv, &path, suite)
+            with_suite(argv, file.path(), "demo")
         };
-        let args = run(["--feature=keycloak", "--feature=oidc"]).unwrap();
-        assert_eq!(args.environment, "ubuntu-k3s");
-        assert_eq!(args.features, ["keycloak", "oidc"]);
-        assert!(run(["--feature=oidc", "--feature=keycloak"]).is_err());
+        let args = run(["--feature=ipv6", "--feature=postgres"]).unwrap();
+        assert_eq!(args.features, ["ipv6", "postgres"]);
+        assert!(run(["--feature=postgres", "--feature=ipv6"]).is_err());
     }
 
     /// The repository's matrix file reads and every suite's flags parse.
