@@ -1,0 +1,64 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: "Choose a Supervisor Topology"
+sidebar-title: "Supervisor Topology"
+description: "Compare the dedicated, gateway, and node supervisor topologies of the Kubernetes driver and choose one for your isolation, density, and failover needs."
+keywords: "Kubernetes, Supervisor, Topology, Shared Supervisor, Multi-tenant, Helm, DaemonSet, High Availability"
+position: 8
+---
+
+The Kubernetes driver runs the sandbox supervisor in one of three topologies. Set `supervisor_topology` in the driver table of `gateway.toml`. Helm users set it under `gatewayConfig`. The topology applies to new sandboxes.
+
+| | Dedicated (default) | `gateway` | `node` |
+|---|---|---|---|
+| Supervisor | One Pod per sandbox | A Deployment shared by many sandboxes | A DaemonSet, one Pod per node |
+| Extra Pods per sandbox | One | None | None |
+| Sandboxes per supervisor | One | Up to `supervisor.pool.maxInstancesPerMember` (128 by default) | Up to `supervisor.pool.maxInstancesPerMember` (300 by default) |
+| If the supervisor fails | One sandbox is affected | Another pool member takes over its sandboxes | Sandboxes on that node pause until the replacement attaches |
+| Scaling | Follows sandbox count | `supervisor.replicas` or memory-based autoscaling | Follows node count |
+| Warm pools | Supported | Supported | Not supported |
+| Sandbox identity credentials | Local SPIFFE Workload API socket | Gateway SPIFFE Broker API integration | Gateway SPIFFE Broker API integration |
+| Status | Stable | Experimental | Experimental |
+
+## Dedicated
+
+Each sandbox gets its own supervisor Pod beside its workload Pod. A supervisor fault or compromise reaches only its own sandbox. The cost is a second Pod for every sandbox, which limits density on small nodes and adds scheduling load. Use it for single-tenant clusters, strict per-sandbox isolation, or when you want the default behavior with no extra configuration.
+
+## Gateway
+
+A shared Deployment hosts many sandboxes. Each sandbox keeps its own policy and identity, but sandboxes on one supervisor share its process. Pods per sandbox drop, so this topology suits many small sandboxes.
+
+If a pool member fails, the gateway moves its sandboxes to a live member without restarting their workloads. Run at least two replicas and spread them across nodes. If no member takes over within `supervisor.recoveryTimeoutSeconds`, the sandbox terminates its workload.
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    supervisor_topology: gateway
+
+supervisor:
+  replicas: 2
+```
+
+For anti-affinity, autoscaling, and recovery behavior, refer to [Multi-tenant supervisor](/kubernetes/high-availability#experimental-multi-tenant-supervisor).
+
+## Node
+
+A DaemonSet runs one supervisor on each node, and each sandbox uses the supervisor on its workload's node. A sandbox never moves to another node's supervisor, and a lost node takes its sandboxes with it. It suits nodes with GPUs or taints because the supervisor runs wherever sandboxes run.
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    supervisor_topology: node
+```
+
+Run a supervisor on every node that can host a sandbox, and copy sandbox tolerations and node selectors to `supervisor.tolerations` and `supervisor.nodeSelector`. For sizing, rollouts, and node identity checks, refer to [Run one supervisor per node](/kubernetes/high-availability#run-one-supervisor-per-node).
+
+## Switch Topologies
+
+Drain warm pools before you change topology. Switching between `gateway` and `node` terminates running shared sandboxes at the recovery timeout, so restart them to run under the new topology. Switching from or to the dedicated topology applies to new sandboxes only.
+
+## Next Steps
+
+- To tune the shared pool, refer to [Shared Supervisor Pool](/how-it-works/gateways/configuration#shared-supervisor-pool).
+- To scrape shared supervisor metrics, refer to [Supervisor Metrics](/observability/supervisor-metrics).
