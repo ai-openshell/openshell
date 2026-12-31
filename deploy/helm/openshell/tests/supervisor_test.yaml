@@ -107,6 +107,17 @@ tests:
           path: data["gateway.toml"]
           pattern: '(?m)^metrics_bind_address\s*=\s*"0\.0\.0\.0:9090"$'
         template: templates/gateway-config.yaml
+  - it: rejects a metrics port that the egress check needs
+    template: templates/supervisor.yaml
+    set:
+      supervisor.metrics.enabled: true
+      supervisor.metrics.port: 5505
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+    asserts:
+      - failedTemplate:
+          errorMessage: supervisors reserve port 5505 to check NetworkPolicy enforcement; choose another port for supervisor.metrics.port
   - it: rejects a metrics port that conflicts with the shared runtime listener
     template: templates/supervisor.yaml
     set:
@@ -474,6 +485,14 @@ tests:
             ports:
               - protocol: TCP
                 port: 5500
+              - protocol: TCP
+                port: 5504
+              - protocol: UDP
+                port: 5504
+              - protocol: TCP
+                port: 5505
+              - protocol: UDP
+                port: 5505
         template: templates/supervisor-networkpolicy.yaml
         documentIndex: 0
   - it: admits runtimes only from this gateway's managed namespaces
@@ -712,6 +731,14 @@ tests:
           value:
             - protocol: TCP
               port: 5500
+            - protocol: TCP
+              port: 5504
+            - protocol: UDP
+              port: 5504
+            - protocol: TCP
+              port: 5505
+            - protocol: UDP
+              port: 5505
         template: templates/supervisor-networkpolicy.yaml
         documentIndex: 0
       - equal:

@@ -607,12 +607,12 @@ impl OpenShellRuntimeBackend {
                 "sandbox session snapshot generation does not match runtime descriptor".to_string(),
             ));
         }
-        let takeover = self.takeover.is_some().then(|| RecoveredSession {
-            // Later reconnects reattach without the grant, with the launch
-            // controls the runtime already enforces.
-            reattach_policy: snapshot.bound_policy.clone().unwrap_or(policy),
-            processes: RecoveredProcesses::from_snapshot(&snapshot),
-        });
+        // Later reconnects reattach without the grant, with the launch
+        // controls the runtime already enforces.
+        let takeover = self
+            .takeover
+            .is_some()
+            .then(|| snapshot.bound_policy.clone().unwrap_or(policy));
         Ok(Box::new(BoundBoundary {
             client: client.clone(),
             agent: sandbox.agent,
@@ -657,12 +657,6 @@ impl RecoveredProcesses {
         }
         recovered
     }
-}
-
-/// What a takeover attach learned from the runtime.
-struct RecoveredSession {
-    reattach_policy: Box<SandboxPolicyWire>,
-    processes: RecoveredProcesses,
 }
 
 fn validate_runtime_descriptor(
@@ -796,7 +790,8 @@ pub struct BoundBoundary {
     session_id: openshell_core::SandboxSessionId,
     resource_claims: std::collections::BTreeMap<String, String>,
     provisioning_evidence: openshell_isolation_interface::contract::ProvisioningEvidence,
-    takeover: Option<RecoveredSession>,
+    /// The policy that a confirmed replacement reattaches with.
+    takeover: Option<Box<SandboxPolicyWire>>,
 }
 
 impl BoundBoundary {
@@ -811,15 +806,6 @@ impl BoundBoundary {
     #[must_use]
     pub fn is_takeover(&self) -> bool {
         self.takeover.is_some()
-    }
-
-    /// Whether the runtime already runs the canonical process, which a
-    /// replacement adopts instead of starting.
-    #[must_use]
-    pub fn adopts_running_agent(&self) -> bool {
-        self.takeover
-            .as_ref()
-            .is_some_and(|takeover| takeover.processes.main.is_some())
     }
 
     pub fn host_gateway_ip(&self) -> Option<std::net::IpAddr> {
@@ -845,11 +831,7 @@ impl BoundBoundary {
         // A confirmed takeover pins this process at the granted epoch. From
         // now on a reconnect reattaches without the grant, so its expiry
         // cannot break transport recovery while confirmation is validated.
-        let reattach_policy = self
-            .takeover
-            .as_ref()
-            .map(|takeover| takeover.reattach_policy.clone());
-        if let Some(policy) = &reattach_policy {
+        if let Some(policy) = &self.takeover {
             self.client.forget_takeover_grant(policy.clone())?;
         }
         if confirmation.generation != self.generation
@@ -870,7 +852,7 @@ impl BoundBoundary {
         // Adopt from a snapshot taken after the promotion: the replaced owner
         // may have started processes after the takeover attach, and it can
         // start none once this process is promoted.
-        let recovered = match reattach_policy {
+        let recovered = match self.takeover {
             Some(policy) => Some(client.refresh_recovered_processes(policy).await?),
             None => None,
         };
@@ -3243,6 +3225,15 @@ impl ConfirmedBoundary {
     /// Return the record carried by this confirmed state.
     pub fn confirmation(&self) -> &BoundaryConfirmation {
         &self.confirmation
+    }
+
+    /// Whether the runtime already runs the canonical process, which a
+    /// replacement adopts instead of starting. The previous owner may have
+    /// started it right before this confirmation.
+    #[must_use]
+    pub fn adopts_running_agent(&self) -> bool {
+        let recovered = self.boundary.recovered.as_ref();
+        recovered.is_some_and(|recovered| recovered.main.is_some())
     }
 
     /// Try the supervisor's egress probe ports once from the workload's
@@ -5757,13 +5748,10 @@ mod tests {
                 truncated: false,
             },
         };
-        // The staged snapshot predates an exec the previous owner started
-        // before the promotion; only the refreshed snapshot shows it.
+        // The previous owner started the agent and an exec after the attach;
+        // only the snapshot refreshed after the promotion shows them.
         let attach_snapshots = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
-            vec![process(
-                "test-generation:main:0",
-                crate::boundary_protocol::ProcessKindWire::Main,
-            )],
+            Vec::new(),
             vec![
                 process(
                     "test-generation:main:0",
@@ -5823,15 +5811,9 @@ mod tests {
             .await
             .unwrap();
         assert!(bound.is_takeover());
-        assert!(bound.adopts_running_agent());
-        let running = bound
-            .confirm()
-            .await
-            .unwrap()
-            .into_boundary()
-            .start_agent()
-            .await
-            .unwrap();
+        let confirmed = bound.confirm().await.unwrap();
+        assert!(confirmed.adopts_running_agent());
+        let running = confirmed.into_boundary().start_agent().await.unwrap();
         assert!(running.agent_adopted());
         assert_eq!(running.agent().process_id(), "test-generation:main:0");
         assert_eq!(

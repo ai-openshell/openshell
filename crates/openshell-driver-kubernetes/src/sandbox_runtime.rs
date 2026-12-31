@@ -140,7 +140,9 @@ pub struct SandboxRuntimeNames {
     pub control_policy: String,
     /// Per-sandbox egress allowance to the gateway's shared supervisor.
     pub shared_control_policy: String,
-    /// Per-sandbox egress allowance used only by the egress check.
+    /// Per-sandbox egress allowance for the egress check on a shared supervisor.
+    pub shared_egress_probe_policy: String,
+    /// Per-sandbox egress allowance for the egress check on its own supervisor.
     pub egress_probe_policy: String,
     pub supervisor_pod: String,
     pub workload_policy: String,
@@ -159,6 +161,7 @@ impl SandboxRuntimeNames {
             supervisor_service: format!("os-supervisor-{suffix}"),
             control_policy: format!("os-control-{suffix}"),
             shared_control_policy: format!("os-shared-control-{suffix}"),
+            shared_egress_probe_policy: format!("os-shared-egress-probe-{suffix}"),
             egress_probe_policy: format!("os-egress-probe-{suffix}"),
             supervisor_pod: format!("os-supervisor-{suffix}"),
             workload_policy: NAMESPACE_WORKLOAD_POLICY_NAME.to_string(),
@@ -366,6 +369,29 @@ pub fn shared_control_policy(
     );
     policy.metadata.owner_references = Some(vec![owner]);
     policy.metadata.labels = Some(common_labels(sandbox_id, "sandbox-shared-control-egress"));
+    policy
+}
+
+/// Egress allowance from this sandbox's workload Pod to the port of the shared
+/// supervisor that the egress check must reach.
+#[must_use]
+pub fn shared_egress_probe_policy(
+    namespace: &str,
+    names: &SandboxRuntimeNames,
+    sandbox_id: &str,
+    supervisor_namespace: &str,
+    supervisor_selector: BTreeMap<String, String>,
+    owner: OwnerReference,
+) -> NetworkPolicy {
+    let mut policy = crate::isolation::shared_egress_probe_policy(
+        namespace,
+        &names.shared_egress_probe_policy,
+        &pair_label_value(sandbox_id),
+        supervisor_namespace,
+        supervisor_selector,
+    );
+    policy.metadata.owner_references = Some(vec![owner]);
+    policy.metadata.labels = Some(common_labels(sandbox_id, "sandbox-shared-egress-probe"));
     policy
 }
 

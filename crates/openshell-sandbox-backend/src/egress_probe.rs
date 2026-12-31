@@ -29,6 +29,12 @@ pub const ALLOWED_PORT: u16 = 5504;
 /// Supervisor port that no workload egress rule allows.
 pub const FORBIDDEN_PORT: u16 = 5505;
 
+/// Resource claim of a generation that a shared supervisor must check before it
+/// starts the workload. A generation without it comes from an older gateway,
+/// whose policies do not allow [`ALLOWED_PORT`].
+pub const EGRESS_CHECK_CLAIM: &str = "openshell.workload_egress_check";
+pub const EGRESS_CHECK_REQUIRED: &str = "required";
+
 /// The only thing either port says. Request and answer have the same size, so
 /// the UDP side cannot amplify traffic.
 const TOKEN: &[u8; 22] = b"openshell-egress-probe";

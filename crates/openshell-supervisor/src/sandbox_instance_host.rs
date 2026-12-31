@@ -722,12 +722,22 @@ fn run_hosted_sandbox_instance(
         }
         Err(error) => Err(miette::miette!("build sandbox instance runtime: {error}")),
     };
-    exit.outcome = Some(match outcome {
+    exit.outcome = Some(ended(outcome));
+}
+
+/// How a sandbox instance's result reads in its status.
+fn ended(result: Result<i32>) -> SandboxInstancePhaseReport {
+    match result {
         Ok(exit_code) => SandboxInstancePhaseReport::Exited { exit_code },
-        Err(error) => SandboxInstancePhaseReport::Failed {
-            error: error.to_string(),
-        },
-    });
+        Err(error) => error
+            .downcast_ref::<crate::egress_policy::NetworkPolicyRefused>()
+            .map_or_else(
+                || SandboxInstancePhaseReport::Failed {
+                    error: error.to_string(),
+                },
+                |refused| SandboxInstancePhaseReport::Refused { refusal: refused.0 },
+            ),
+    }
 }
 
 /// Prepare a hosted sandbox instance of `config` whose private files live in
@@ -1336,6 +1346,24 @@ mod tests {
         );
         host.relinquish_all().await;
         assert!(host.list().is_empty());
+    }
+
+    #[test]
+    fn a_refused_launch_is_reported_with_its_reason() {
+        use crate::egress_policy::NetworkPolicyRefused;
+        use openshell_core::driver_utils::NetworkPolicyRefusal::NotEnforced;
+        assert_eq!(
+            ended(Err(NetworkPolicyRefused(NotEnforced).into())),
+            SandboxInstancePhaseReport::Refused {
+                refusal: NotEnforced
+            }
+        );
+        assert_eq!(
+            ended(Err(miette::miette!("boom"))),
+            SandboxInstancePhaseReport::Failed {
+                error: "boom".to_string()
+            }
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

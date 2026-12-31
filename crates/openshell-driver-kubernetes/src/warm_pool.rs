@@ -698,6 +698,7 @@ impl KubernetesComputeDriver {
                         workload_pod_uid: pod_uid.into(),
                         workload_pod_uid_path: SANDBOX_POD_UID_PATH.into(),
                         supervisor: target.supervisor.clone(),
+                        checks_egress: self.config.verify_network_policy,
                         egress_policy_uid: fence_coordinates.uid.clone(),
                         egress_policy_resource_version: fence_coordinates.resource_version.clone(),
                         control_path: KubernetesControlPath::RuntimeInitiatedShared {

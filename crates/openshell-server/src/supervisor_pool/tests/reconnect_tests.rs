@@ -81,6 +81,7 @@ async fn connect_host(
             }),
             accepts_redirect: false,
             app_listener_port: 0,
+            checks_workload_egress: true,
         })),
     })
     .await

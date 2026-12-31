@@ -21,8 +21,8 @@ use crate::sandbox_runtime::{
     SandboxRuntimeNames, SupervisorClientTls, boundary_service, boundary_service_matches_mode,
     control_policy, egress_probe_policies, generate_proxy_ca_material, image_pull_secret_copy,
     sandbox_bootstrap_secret, sandbox_owner_reference as sandbox_runtime_sandbox_owner_reference,
-    shared_control_policy, shared_instance_secret, supervisor_bootstrap_secret, supervisor_pod,
-    with_egress_check, workload_fence,
+    shared_control_policy, shared_egress_probe_policy, shared_instance_secret,
+    supervisor_bootstrap_secret, supervisor_pod, with_egress_check, workload_fence,
 };
 use crate::shared_supervisor::{
     ANNOTATION_SANDBOX_RUNTIME_NODE, ANNOTATION_SUPERVISOR_SESSION, ANNOTATION_SUPERVISOR_TOPOLOGY,
@@ -126,6 +126,9 @@ const SANDBOX_RUNTIME_LAUNCH_FAILURE_HOLD: Duration = Duration::from_secs(30);
 const ANNOTATION_SANDBOX_RUNTIME_GENERATION: &str = "openshell.ai/sandbox-runtime-generation";
 const ANNOTATION_SANDBOX_RUNTIME_READINESS: &str = "openshell.ai/sandbox-runtime-readiness";
 const ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: &str = "openshell.ai/sandbox-runtime-workload-uid";
+/// Set on a sandbox whose current generation starts its workload without a check
+/// of `NetworkPolicy` enforcement.
+const ANNOTATION_EGRESS_CHECK_SKIPPED: &str = "openshell.ai/egress-check-skipped";
 /// Gateway runtime generation the bound workload Pod was launched for.
 const ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION: &str =
     "openshell.ai/sandbox-runtime-workload-gateway-generation";
@@ -1415,7 +1418,7 @@ impl KubernetesComputeDriver {
                 "warm_pool.enabled and warm_pool.revision are ignored; templates with ready_within and max_burst define warm pools"
             );
         }
-        if !config.verify_network_policy && config.shared_supervisor.is_none() {
+        if !config.verify_network_policy {
             warn!(
                 "verify_network_policy is false: sandboxes start even if this cluster does not enforce NetworkPolicy, and an agent could then reach the network without going through its supervisor"
             );
@@ -4113,6 +4116,28 @@ impl KubernetesComputeDriver {
         Ok(Some(node_supervisor_pod_affinity(&target)))
     }
 
+    /// Create or validate the policy that lets a shared supervisor check this
+    /// sandbox's egress.
+    async fn ensure_shared_egress_probe_policy(
+        &self,
+        namespace: &str,
+        names: &SandboxRuntimeNames,
+        sandbox_id: &str,
+        target: &SharedSupervisorTarget,
+        owner: OwnerReference,
+    ) -> Result<(), KubernetesDriverError> {
+        let policies = Api::namespaced(self.client.clone(), namespace);
+        let probe = shared_egress_probe_policy(
+            namespace,
+            names,
+            sandbox_id,
+            &target.namespace,
+            target.selector.clone(),
+            owner,
+        );
+        create_or_validate_sandbox_runtime_fence(&policies, &probe).await
+    }
+
     /// Create or validate this sandbox's egress allowance to the shared
     /// supervisor and return the stored coordinates bound into its evidence.
     async fn ensure_sandbox_runtime_shared_control_policy(
@@ -4124,6 +4149,16 @@ impl KubernetesComputeDriver {
         owner: OwnerReference,
     ) -> Result<VerifiedControlPolicy, KubernetesDriverError> {
         let policies: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), namespace);
+        if self.config.verify_network_policy {
+            self.ensure_shared_egress_probe_policy(
+                namespace,
+                names,
+                sandbox_id,
+                target,
+                owner.clone(),
+            )
+            .await?;
+        }
         let expected = shared_control_policy(
             namespace,
             names,
@@ -4322,6 +4357,8 @@ impl KubernetesComputeDriver {
                 launch_authentication.supervisor.runtime_generation.to_string(),
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_UID: fence_uid.clone(),
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_GENERATION: fence_generation.to_string(),
+            ANNOTATION_EGRESS_CHECK_SKIPPED:
+                (!self.config.verify_network_policy).then_some("true"),
         });
         if let GenerationLaunchTarget::Dedicated { pod_uid, .. } = &target {
             annotations[ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID] = pod_uid.clone().into();
@@ -4399,6 +4436,7 @@ impl KubernetesComputeDriver {
             workload_pod_uid: workload_pod_uid.clone(),
             workload_pod_uid_path: PathBuf::from(SANDBOX_POD_UID_PATH),
             supervisor: supervisor_claim,
+            checks_egress: self.config.verify_network_policy,
             egress_policy_uid: fence_uid,
             egress_policy_resource_version: fence_resource_version,
             control_path,
@@ -5951,6 +5989,7 @@ impl KubernetesComputeDriver {
                 }
                 match sandbox_runtime_supervisor_generation(
                     &self.client,
+                    self.shared_supervisor.as_ref(),
                     namespace,
                     &sandbox_id,
                     &object,
@@ -6011,6 +6050,7 @@ impl KubernetesComputeDriver {
                 // this cannot miss the refusal.
                 let (supervisor, check) = sandbox_runtime_supervisor_generation(
                     &self.client,
+                    self.shared_supervisor.as_ref(),
                     namespace,
                     &sandbox_id,
                     &object,
@@ -8322,38 +8362,58 @@ fn workload_runtime_termination(pod: &Pod) -> Option<DriverRuntimeTermination> {
     })
 }
 
+/// Why a supervisor did not start the workload.
+struct SupervisorRefusal {
+    cause: NetworkPolicyRefusal,
+    /// Credential epoch of a shared supervisor, which another one can replace
+    /// within a generation.
+    auth_epoch: Option<u64>,
+}
+
 /// What is known of a generation's check that the cluster enforces the
 /// workload's `NetworkPolicy`.
-#[derive(Default)]
 struct EnforcementCheck {
-    /// Why the supervisor did not start the workload.
-    refusal: Option<NetworkPolicyRefusal>,
+    refusal: Option<SupervisorRefusal>,
     /// The workload starts without the check.
     skipped: bool,
 }
 
 /// Whether the generation bound to `sandbox` still has its dedicated supervisor
-/// Pod, and what is known of its check.
+/// Pod, and what its supervisor said about the cluster's enforcement.
 async fn sandbox_runtime_supervisor_generation(
     client: &Client,
+    shared: Option<&SharedSupervisor>,
     namespace: &str,
     sandbox_id: &str,
     sandbox: &DynamicObject,
 ) -> (SandboxRuntimeControlAvailability, EnforcementCheck) {
+    // Recorded at launch, so the answer survives a Pod that cannot be read.
+    let recorded = EnforcementCheck {
+        refusal: None,
+        skipped: sandbox
+            .metadata
+            .annotations
+            .as_ref()
+            .is_some_and(|all| all.contains_key(ANNOTATION_EGRESS_CHECK_SKIPPED)),
+    };
     match supervisor_placement(sandbox) {
         Ok(SupervisorPlacement::Dedicated) => {}
         // The sandbox instance's sandbox is checked with its availability.
-        Ok(SupervisorPlacement::Shared { .. }) => {
-            return (
-                SandboxRuntimeControlAvailability::Available,
-                EnforcementCheck::default(),
-            );
+        Ok(SupervisorPlacement::Shared { route }) => {
+            let refusal = shared
+                .and_then(|shared| shared.supervision().launch_refusal(&route, sandbox_id))
+                .map(|(cause, term)| SupervisorRefusal {
+                    cause,
+                    auth_epoch: Some(term),
+                });
+            let check = EnforcementCheck {
+                refusal,
+                ..recorded
+            };
+            return (SandboxRuntimeControlAvailability::Available, check);
         }
         Err(_) => {
-            return (
-                SandboxRuntimeControlAvailability::Unavailable,
-                EnforcementCheck::default(),
-            );
+            return (SandboxRuntimeControlAvailability::Unavailable, recorded);
         }
     }
     let Some(expected_uid) = sandbox
@@ -8362,41 +8422,32 @@ async fn sandbox_runtime_supervisor_generation(
         .as_ref()
         .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID))
     else {
-        return (
-            SandboxRuntimeControlAvailability::Unavailable,
-            EnforcementCheck::default(),
-        );
+        return (SandboxRuntimeControlAvailability::Unavailable, recorded);
     };
     let names = SandboxRuntimeNames::new(&warm_pool::physical_resource_id(sandbox, sandbox_id));
     let pods = Api::<Pod>::namespaced(client.clone(), namespace);
     match tokio::time::timeout(KUBE_API_TIMEOUT, pods.get_opt(&names.supervisor_pod)).await {
-        Ok(Ok(Some(pod))) if pod.metadata.uid.as_deref() == Some(expected_uid.as_str()) => {
-            let check = EnforcementCheck {
-                refusal: supervisor_refusal(&pod),
-                skipped: !checks_workload_egress(&pod),
-            };
-            (SandboxRuntimeControlAvailability::Available, check)
-        }
-        Ok(Ok(_)) => (
-            SandboxRuntimeControlAvailability::Unavailable,
-            EnforcementCheck::default(),
+        Ok(Ok(Some(pod))) if pod.metadata.uid.as_deref() == Some(expected_uid.as_str()) => (
+            SandboxRuntimeControlAvailability::Available,
+            EnforcementCheck {
+                refusal: supervisor_refusal(&pod).map(|cause| SupervisorRefusal {
+                    cause,
+                    auth_epoch: None,
+                }),
+                skipped: recorded.skipped || !checks_workload_egress(&pod),
+            },
         ),
+        Ok(Ok(_)) => (SandboxRuntimeControlAvailability::Unavailable, recorded),
         Ok(Err(error)) => {
             warn!(pod = names.supervisor_pod, %error, "could not verify sandbox-runtime supervisor generation");
-            (
-                SandboxRuntimeControlAvailability::Unknown,
-                EnforcementCheck::default(),
-            )
+            (SandboxRuntimeControlAvailability::Unknown, recorded)
         }
         Err(_) => {
             warn!(
                 pod = names.supervisor_pod,
                 "timed out checking sandbox-runtime supervisor generation"
             );
-            (
-                SandboxRuntimeControlAvailability::Unknown,
-                EnforcementCheck::default(),
-            )
+            (SandboxRuntimeControlAvailability::Unknown, recorded)
         }
     }
 }
@@ -8454,6 +8505,7 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
         ));
         let supervisor_generation = Box::pin(sandbox_runtime_supervisor_generation(
             client,
+            shared,
             &object_namespace,
             &sandbox_id,
             &obj,
@@ -8511,34 +8563,20 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
         if let Some(refusal) = check.refusal
             && sandbox_runtime_bootstrap_operation(&obj) != Some("stop")
         {
-            mark_sandbox_not_ready(&mut sandbox, refusal.reason(), refusal.message());
+            let cause = refusal.cause;
+            mark_sandbox_not_ready(&mut sandbox, cause.reason(), cause.message());
+            if let Some(status) = sandbox.status.as_mut() {
+                status.refusal_auth_epoch = refusal.auth_epoch;
+            }
         }
-        let unverified = if matches!(
-            supervisor_placement(&obj),
-            Ok(SupervisorPlacement::Shared { .. })
-        ) {
-            Some((
-                "Unknown",
-                "SharedSupervisor",
-                "Shared supervisors do not check that the cluster enforces the workload's NetworkPolicy",
-            ))
-        } else if check.skipped {
-            Some((
-                "False",
-                "NotChecked",
-                "The agent started without a check that the cluster enforces the workload's NetworkPolicy",
-            ))
-        } else {
-            None
-        };
-        if let Some((verified, reason, message)) = unverified
+        if check.skipped
             && let Some(status) = sandbox.status.as_mut()
         {
             status.conditions.push(SandboxCondition {
                 r#type: "NetworkPolicyVerified".to_string(),
-                status: verified.to_string(),
-                reason: reason.to_string(),
-                message: message.to_string(),
+                status: "False".to_string(),
+                reason: "NotChecked".to_string(),
+                message: "The agent started without a check that the cluster enforces the workload's NetworkPolicy".to_string(),
                 transition_time: None,
             });
         }
@@ -11369,6 +11407,86 @@ mod tests {
         }
     }
 
+    // A sandbox keeps its control policy when it restarts, also across an
+    // upgrade or a rollback of the gateway.
+    #[tokio::test]
+    async fn a_restart_adds_the_probe_policy_next_to_an_older_control_policy() {
+        const POLICIES: &str = "/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies";
+        const PROBE: &str = "/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/os-shared-egress-probe-sandbox-1";
+        const CONTROL: &str = "/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/os-shared-control-sandbox-1";
+        let target = SharedSupervisorTarget {
+            address: "10.0.0.9:5500".parse().unwrap(),
+            authority: "supervisor.gateway.svc".to_string(),
+            namespace: "gateway".to_string(),
+            selector: BTreeMap::from([("app".to_string(), "supervisor".to_string())]),
+        };
+        // What a gateway that predates the check wrote.
+        let older = serde_json::json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {
+                "name": "os-shared-control-sandbox-1", "uid": "policy-uid",
+                "generation": 1, "resourceVersion": "7",
+                "labels": {
+                    LABEL_MANAGED_BY: LABEL_MANAGED_BY_VALUE,
+                    LABEL_SANDBOX_ID: "sandbox-1",
+                    "openshell.ai/component": "sandbox-shared-control-egress"
+                }
+            },
+            "spec": {
+                "podSelector": {"matchLabels": {
+                    BOUNDARY_PAIR_LABEL: "sandbox-1", BOUNDARY_ROLE_LABEL: "workload"
+                }},
+                "policyTypes": ["Egress"],
+                "egress": [{
+                    "to": [{
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "gateway"}},
+                        "podSelector": {"matchLabels": {"app": "supervisor"}}
+                    }],
+                    "ports": [{"port": 5500, "protocol": "TCP"}]
+                }]
+            }
+        });
+        let probe = shared_egress_probe_policy(
+            "openshell",
+            &SandboxRuntimeNames::new("sandbox-1"),
+            "sandbox-1",
+            &target.namespace,
+            target.selector.clone(),
+            OwnerReference::default(),
+        );
+        let found = |body| kube_test_response(http::StatusCode::OK, body);
+        let (driver, steps, created) = scripted_driver(
+            KubernetesComputeConfig::default(),
+            vec![
+                (
+                    http::Method::GET,
+                    PROBE,
+                    kube_test_not_found("networkpolicies", "os-shared-egress-probe-sandbox-1"),
+                ),
+                (
+                    http::Method::POST,
+                    POLICIES,
+                    found(serde_json::to_value(&probe).unwrap()),
+                ),
+                (http::Method::GET, CONTROL, found(older.clone())),
+                (http::Method::GET, CONTROL, found(older)),
+            ],
+        );
+        let bound = driver
+            .ensure_sandbox_runtime_shared_control_policy(
+                "openshell",
+                &SandboxRuntimeNames::new("sandbox-1"),
+                "sandbox-1",
+                &target,
+                OwnerReference::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bound.uid, "policy-uid");
+        assert!(steps.lock().unwrap().is_empty());
+        assert_eq!(created.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn restart_reconciles_latest_aliases_after_resource_version_conflict() {
         use http_body_util::BodyExt as _;
@@ -12341,6 +12459,7 @@ mod tests {
             workload_pod_uid: "pod-uid".to_string(),
             workload_pod_uid_path: PathBuf::from(SANDBOX_POD_UID_PATH),
             supervisor: KubernetesSupervisorClaim::SandboxInstance(route.clone()),
+            checks_egress: true,
             egress_policy_uid: "fence-uid".to_string(),
             egress_policy_resource_version: "1".to_string(),
             control_path: KubernetesControlPath::RuntimeInitiatedShared {
@@ -14545,12 +14664,24 @@ mod tests {
     #[tokio::test]
     async fn snapshot_says_when_nothing_checks_the_network_policy() {
         let not_checked = Some(("False", "NotChecked"));
-        for (shared, checks, expected) in [
-            (true, false, Some(("Unknown", "SharedSupervisor"))),
-            (false, false, not_checked),
-            (false, true, None),
+        for (shared, checks, recorded, readable, expected) in [
+            (true, false, true, true, not_checked),
+            (true, true, false, true, None),
+            // An older gateway records nothing.
+            (false, false, false, true, not_checked),
+            (false, true, false, true, None),
+            (false, false, true, false, not_checked),
         ] {
             let supervisor = || {
+                if !readable {
+                    return kube_test_response(
+                        http::StatusCode::FORBIDDEN,
+                        serde_json::json!({
+                            "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                            "reason": "Forbidden", "code": 403
+                        }),
+                    );
+                }
                 let mut pod = healthy_supervisor_pod_json();
                 if checks {
                     pod["spec"]["containers"] = serde_json::json!([{"name": "supervisor", "command": [EGRESS_PROBE_ARGUMENT]}]);
@@ -14571,6 +14702,10 @@ mod tests {
                         "rt-running-route-0001".to_string(),
                     ),
                 ]);
+            }
+            if recorded {
+                let annotations = object.metadata.annotations.get_or_insert_default();
+                annotations.insert(ANNOTATION_EGRESS_CHECK_SKIPPED.into(), "true".into());
             }
             let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
                 &driver.client,

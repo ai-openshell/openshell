@@ -48,11 +48,10 @@ Make sure the following are in place before you install.
 
 ### NetworkPolicy enforcement
 
-A dedicated supervisor, the default, checks enforcement before it starts an
-agent. It opens ports 5504 and 5505 for the time of the check. The workload
-Pod's `NetworkPolicy` allows only 5504, so the Pod must reach 5504 and must not
-reach 5505. Otherwise the agent doesn't start, and the sandbox reports
-`Ready=False` with one of these reasons:
+The supervisor checks enforcement before it starts an agent. It listens on ports
+5504 and 5505. The workload Pod's `NetworkPolicy` allows only 5504, so the Pod
+must reach 5504 and must not reach 5505. Otherwise the agent doesn't start, and
+the sandbox reports `Ready=False` with one of these reasons:
 
 | Reason | Meaning | Fix |
 |---|---|---|
@@ -79,8 +78,17 @@ The check has limits:
   or the second family of a dual-stack cluster.
 - It shows that the CNI enforces policies, not that no other `NetworkPolicy`
   opens egress to addresses outside the cluster.
-- Shared supervisors don't run it. Their sandboxes report the condition
-  `NetworkPolicyVerified=Unknown`. Verify enforcement yourself.
+
+The check starts with an upgrade to a release that has it:
+
+- A sandbox that already runs, or that a gateway replica of the old release
+  starts during the upgrade, isn't checked until its next start.
+- With shared supervisors, a new gateway starts sandboxes only on supervisors of
+  the new release. Until one is ready, creating or starting a sandbox fails. With
+  `supervisor_topology: node`, that applies to the supervisor of each node.
+- The chart lets sandboxes reach ports 5504 and 5505 of shared supervisors. If
+  you set `networkPolicy.enabled=false` and restrict ingress to them yourself,
+  allow both ports over TCP and UDP.
 
 #### Turn off the check
 

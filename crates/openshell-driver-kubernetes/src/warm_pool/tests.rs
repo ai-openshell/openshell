@@ -3,6 +3,7 @@
 
 use super::*;
 use http_body_util::BodyExt;
+use openshell_sandbox_backend::egress_probe::EGRESS_CHECK_CLAIM;
 use openshell_supervisor_control::{
     ActivationRequest, InstancePlacement, PlacementFuture, PlacementRequest, PreparationRelease,
     PreparationRequest, PreparationRevision, PreparedRuntime, WarmClaimInventory,
@@ -478,6 +479,9 @@ impl InstancePlacement for Placement {
         request: ActivationRequest,
     ) -> PlacementFuture<SandboxInstanceAssignment> {
         let mut state = self.0.lock().unwrap();
+        if state.fail_placement == Some("activation") {
+            return Box::pin(async { Err("the launch epoch changed".into()) });
+        }
         let assignment = request.assignment;
         let registration = SandboxInstanceRegistration::from_assignment(&assignment).unwrap();
         let cr = state
@@ -1346,6 +1350,161 @@ fn mark_prepared_ready(driver: &KubernetesComputeDriver, prepared: &[WarmRuntime
         .supervision()
         .controller()
         .update_pool(view, tokio::time::Instant::now());
+}
+
+#[tokio::test]
+async fn a_shared_spare_that_predates_the_egress_check_is_not_claimed() {
+    for ready in [1, 2] {
+        let state = Arc::new(Mutex::new(State::default()));
+        let (driver, request, prepared) = Box::pin(ready_pool(state.clone(), ready)).await;
+        let mut old = prepared[0].registration.clone();
+        old.runtime_descriptor
+            .resource_claims
+            .remove(EGRESS_CHECK_CLAIM)
+            .unwrap();
+        state
+            .lock()
+            .unwrap()
+            .published
+            .insert(old.route.clone(), old.to_assignment().unwrap());
+        let sandbox = claiming_sandbox(&request, "logical-shared");
+        let selected = driver
+            .try_claim_warm_runtime(&sandbox, "openshell")
+            .await
+            .unwrap();
+        let state = state.lock().unwrap();
+        assert!(state.retired.contains_key(&old.route));
+        assert!(!state.claims.contains_key(&old.route));
+        assert_eq!(selected.is_some(), ready == 2);
+        assert_eq!(state.cold_launches.len(), usize::from(ready == 1));
+    }
+}
+
+/// An older gateway can have reserved a spare that it prepared without the
+/// check. Such a claim is cancelled, unless it is already activated: its
+/// supervisor then starts the workload, and only completion remains.
+#[tokio::test]
+async fn a_claim_that_predates_the_egress_check_completes_only_once_activated() {
+    for (dedicated, activated) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("dedicated: {dedicated}, activated: {activated}");
+        let state = Arc::new(Mutex::new(State::default()));
+        let driver = if dedicated {
+            dedicated_fixture(state.clone())
+        } else {
+            fixture(state.clone())
+        };
+        let request = request();
+        let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+        let (api, object, record) = claim_object(&driver, &prepared.resource).await;
+        let route = prepared.registration.route.clone();
+        let sandbox = claiming_sandbox(&request, "logical-one");
+        state.lock().unwrap().lose_activation_response = true;
+        driver
+            .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
+            .await
+            .unwrap_err();
+        if dedicated {
+            remove_the_egress_check(&state, &record);
+        } else {
+            let mut state = state.lock().unwrap();
+            // Another shared supervisor took over since.
+            state.fail_placement = Some("activation");
+            let claim = state.claims.get_mut(&route).unwrap();
+            let descriptor = &mut claim.registration.runtime_descriptor;
+            descriptor
+                .resource_claims
+                .remove(EGRESS_CHECK_CLAIM)
+                .unwrap();
+        }
+        if !activated {
+            state.lock().unwrap().activated.clear();
+        }
+
+        let (_, pending, _) = claim_object(&driver, &prepared.resource).await;
+        let finished = driver.finish_warm_claim(&api, &pending).await;
+        let (_, claimed, _) = claim_object(&driver, &prepared.resource).await;
+        assert_eq!(finished.is_ok(), activated, "{case}: {finished:?}");
+        assert_eq!(claim_pending(&claimed), !activated, "{case}");
+        let state = state.lock().unwrap();
+        assert_eq!(state.activated.contains_key(&route), activated, "{case}");
+        assert_eq!(state.retired.contains_key(&route), !activated, "{case}");
+    }
+}
+
+/// Make the warm supervisor Pod look like one from before the egress check.
+fn remove_the_egress_check(state: &Arc<Mutex<State>>, record: &Record) {
+    let path = format!("{PODS}/{}", record.names().supervisor_pod);
+    let mut state = state.lock().unwrap();
+    let pod = state.objects.get_mut(&path).unwrap();
+    pod["spec"]["containers"][0]["command"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|argument| argument != EGRESS_PROBE_ARGUMENT);
+}
+
+/// A shared supervisor that refused a launch, as the driver's snapshot shows it.
+#[tokio::test]
+async fn snapshot_reports_why_a_shared_supervisor_refused_the_launch() {
+    use openshell_core::driver_utils::NetworkPolicyRefusal;
+    use openshell_supervisor_control::{
+        InstanceOwner, PoolView, SandboxInstancePhaseReport, SandboxInstanceStatusReport,
+    };
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let driver = fixture(state.clone());
+    let request = request();
+    let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+    let (api, object, record) = claim_object(&driver, &prepared.resource).await;
+    let sandbox = claiming_sandbox(&request, "logical-shared");
+    let route = prepared.registration.route.clone();
+    driver
+        .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
+        .await
+        .unwrap();
+    let (_, claimed, _) = claim_object(&driver, &prepared.resource).await;
+
+    let mut view = PoolView::default();
+    view.owners.insert(
+        route.clone(),
+        InstanceOwner {
+            member_id: "member".into(),
+            process_id: "process".into(),
+            auth_epoch: 1,
+            supervisor_instance_id: None,
+            takeover: None,
+            pinned_node: None,
+        },
+    );
+    view.desired.insert(route.clone());
+    let refused = SandboxInstanceStatusReport {
+        route: route.clone(),
+        sandbox_id: sandbox.id.clone(),
+        phase: SandboxInstancePhaseReport::Refused {
+            refusal: NetworkPolicyRefusal::NotEnforced,
+        },
+        ready: false,
+    };
+    view.reports.insert(route, refused.to_proto());
+    let shared = driver.shared_supervisor.as_ref().unwrap();
+    shared
+        .supervision()
+        .controller()
+        .update_pool(view, tokio::time::Instant::now());
+
+    let (_, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+        &driver.client,
+        Some(shared),
+        "openshell",
+        claimed,
+    )
+    .await
+    .unwrap();
+    let status = snapshot.status.unwrap();
+    assert_eq!(status.refusal_auth_epoch, Some(1));
+    let conditions = status.conditions;
+    let ready = conditions.iter().find(|c| c.r#type == "Ready").unwrap();
+    assert_eq!(ready.status, "False");
+    assert_eq!(ready.reason, NetworkPolicyRefusal::NotEnforced.reason());
 }
 
 #[tokio::test]
@@ -3243,9 +3402,9 @@ async fn dedicated_warm_claim_persists_credentials_without_projecting_or_replaci
 /// and when a gateway resumes it, even with the check turned off since. It never
 /// activates with a changed one.
 #[tokio::test]
-async fn dedicated_warm_claim_needs_the_egress_probe_policies() {
+async fn a_warm_claim_needs_the_egress_probe_policies() {
     let mut cases = Vec::new();
-    for probe in [0, 1] {
+    for probe in ["namespace", "dedicated", "shared"] {
         for changed in [false, true] {
             cases.extend(
                 [(false, false), (true, false), (true, true)]
@@ -3256,12 +3415,17 @@ async fn dedicated_warm_claim_needs_the_egress_probe_policies() {
     for case in cases {
         let (probe, changed, resumed, turned_off) = case;
         let state = Arc::new(Mutex::new(State::default()));
-        let mut driver = dedicated_fixture(state.clone());
-        driver.config.sandbox_runtime.boundary_port = 5502;
+        let mut driver = if probe == "shared" {
+            fixture(state.clone())
+        } else {
+            let mut driver = dedicated_fixture(state.clone());
+            driver.config.sandbox_runtime.boundary_port = 5502;
+            driver
+        };
         let request = request();
         let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
         let (api, object, record) = claim_object(&driver, &prepared.resource).await;
-        let sandbox = claiming_sandbox(&request, "logical-dedicated");
+        let sandbox = claiming_sandbox(&request, "logical-one");
         if resumed {
             state.lock().unwrap().lose_activation_response = true;
             driver
@@ -3276,13 +3440,12 @@ async fn dedicated_warm_claim_needs_the_egress_probe_policies() {
                 .unwrap_err();
             state.lock().unwrap().activated.clear();
         }
-        let policies = egress_probe_policies(
-            "openshell",
-            &record.names(),
-            &record.physical_id(),
-            OwnerReference::default(),
-        );
-        let name = policies[probe].metadata.name.as_deref().unwrap();
+        let names = record.names();
+        let name = match probe {
+            "namespace" => "openshell-sandbox-egress-probe",
+            "dedicated" => &names.egress_probe_policy,
+            _ => &names.shared_egress_probe_policy,
+        };
         let path =
             format!("/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/{name}");
         let original = state.lock().unwrap().objects[&path].clone();
@@ -3310,7 +3473,7 @@ async fn dedicated_warm_claim_needs_the_egress_probe_policies() {
             assert_eq!(restored["spec"], original["spec"], "{case:?}");
             let owners = &restored["metadata"]["ownerReferences"];
             assert_eq!(owners, &original["metadata"]["ownerReferences"]);
-            if probe == 1 {
+            if probe != "namespace" {
                 assert_eq!(owners[0]["uid"], prepared.resource.uid);
             }
         }
@@ -3319,38 +3482,68 @@ async fn dedicated_warm_claim_needs_the_egress_probe_policies() {
 
 #[tokio::test]
 async fn turning_the_egress_check_off_removes_it_from_spares() {
-    let state = Arc::new(Mutex::new(State::default()));
-    let mut driver = dedicated_fixture(state.clone());
-    let request = request();
-    let pool = pool_config();
-    let checked = driver
-        .warm_pool_fingerprint(&pool, &request.trust)
-        .await
-        .unwrap();
-    driver.config.verify_network_policy = false;
-    // Spares that would still check are replaced.
-    assert_ne!(
-        driver
+    for dedicated in [true, false] {
+        let state = Arc::new(Mutex::new(State::default()));
+        let mut driver = if dedicated {
+            dedicated_fixture(state.clone())
+        } else {
+            fixture(state.clone())
+        };
+        let request = request();
+        let pool = pool_config();
+        let checked = driver
             .warm_pool_fingerprint(&pool, &request.trust)
             .await
-            .unwrap(),
-        checked
-    );
+            .unwrap();
+        driver.config.verify_network_policy = false;
+        // Spares that would still check are replaced.
+        assert_ne!(
+            driver
+                .warm_pool_fingerprint(&pool, &request.trust)
+                .await
+                .unwrap(),
+            checked
+        );
 
-    let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
-    let (api, object, record) = claim_object(&driver, &prepared.resource).await;
-    let sandbox = claiming_sandbox(&request, "logical-dedicated");
-    assert!(
-        driver
-            .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
-            .await
-            .unwrap()
-    );
-    let state = state.lock().unwrap();
-    assert!(!state.objects.keys().any(|path| path.contains("probe")));
-    let supervisor = &state.objects[&format!("{PODS}/{}", record.names().supervisor_pod)];
-    assert!(!supervisor.to_string().contains("probe-ip"));
-    assert!(!supervisor.to_string().contains("egress-probe"));
+        let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+        assert!(
+            !prepared
+                .registration
+                .runtime_descriptor
+                .resource_claims
+                .contains_key(EGRESS_CHECK_CLAIM)
+        );
+        let (api, object, record) = claim_object(&driver, &prepared.resource).await;
+        let sandbox = claiming_sandbox(&request, "logical-one");
+        assert!(
+            driver
+                .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
+                .await
+                .unwrap()
+        );
+        let (_, mut claimed, _) = claim_object(&driver, &prepared.resource).await;
+        claimed.data["status"] = json!({"conditions": []});
+        let (_, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            driver.shared_supervisor.as_ref(),
+            "openshell",
+            claimed,
+        )
+        .await
+        .unwrap();
+        let conditions = snapshot.status.unwrap().conditions;
+        let verified = conditions
+            .iter()
+            .find(|c| c.r#type == "NetworkPolicyVerified")
+            .unwrap();
+        assert_eq!(verified.status, "False");
+        let state = state.lock().unwrap();
+        assert!(!state.objects.keys().any(|path| path.contains("probe")));
+        if dedicated {
+            let path = format!("{PODS}/{}", record.names().supervisor_pod);
+            assert!(!state.objects[&path].to_string().contains("probe"));
+        }
+    }
 }
 
 /// A claim whose spare was prepared while the check was off, or by an older
@@ -3396,11 +3589,7 @@ async fn dedicated_warm_claim_refuses_a_spare_that_predates_the_egress_check() {
     let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
     let (api, object, record) = claim_object(&driver, &prepared.resource).await;
     let route = prepared.registration.route.clone();
-    let supervisor = format!("{PODS}/{}", record.names().supervisor_pod);
-    state.lock().unwrap().objects.get_mut(&supervisor).unwrap()["spec"]["containers"][0]["command"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|argument| argument != EGRESS_PROBE_ARGUMENT);
+    remove_the_egress_check(&state, &record);
     let sandbox = claiming_sandbox(&request, "logical-dedicated");
     assert!(
         driver

@@ -24,33 +24,65 @@ use crate::ocsf_ctx;
 const GRACE: Duration = Duration::from_secs(30);
 const INTERVAL: Duration = Duration::from_millis(100);
 
+/// Where a launch finds the probe ports, and who keeps them open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EgressProbe {
+    /// On this Pod IP. The launch opens them for the time of its check.
+    Launch(IpAddr),
+    /// On the Pod IP of the shared host, which keeps them open for all the
+    /// sandbox instances it runs.
+    Host(IpAddr),
+}
+
+impl EgressProbe {
+    #[must_use]
+    pub const fn supervisor_ip(self) -> IpAddr {
+        match self {
+            Self::Launch(ip) | Self::Host(ip) => ip,
+        }
+    }
+}
+
 /// The supervisor did not start the workload.
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
 #[error("{}", .0.message())]
 pub struct NetworkPolicyRefused(pub NetworkPolicyRefusal);
 
 /// Check that the workload's egress policy blocks a port of this supervisor.
-/// `observe` tries the ports on `pod_ip` from the workload's Pod network. They
-/// are open only during the check.
+/// `observe` tries the ports from the workload's Pod network.
+///
+/// # Errors
+///
+/// Returns [`NetworkPolicyRefused`] if the network does not provably block it,
+/// and any other error if the supervisor lost the runtime during the check.
 pub(crate) async fn require_enforced<F>(
-    pod_ip: IpAddr,
+    probe: EgressProbe,
     observe: impl FnMut() -> F,
-) -> Result<(), NetworkPolicyRefused>
+) -> miette::Result<()>
 where
     F: Future<Output = Result<EgressObservation, BackendError>>,
 {
-    let outcome = match EgressProbeListener::open(pod_ip).await {
-        Ok(_listener) => judge(observe).await,
+    let pod_ip = probe.supervisor_ip();
+    let opened = match probe {
+        EgressProbe::Launch(_) => EgressProbeListener::open(pod_ip).await.map(Some),
+        EgressProbe::Host(_) => Ok(None),
+    };
+    let outcome = match opened {
+        Ok(_listener) => judge(observe)
+            .await
+            .map_err(|error| miette::miette!("Cannot observe workload egress: {error}"))?,
         Err(error) => {
             warn!("Cannot open the egress probe ports on {pod_ip}: {error}");
             Err(NetworkPolicyRefusal::Unverified)
         }
     };
     report(outcome, pod_ip);
-    outcome.map_err(NetworkPolicyRefused)
+    Ok(outcome.map_err(NetworkPolicyRefused)?)
 }
 
-async fn judge<F>(mut observe: impl FnMut() -> F) -> Result<(), NetworkPolicyRefusal>
+async fn judge<F>(
+    mut observe: impl FnMut() -> F,
+) -> Result<Result<(), NetworkPolicyRefusal>, BackendError>
 where
     F: Future<Output = Result<EgressObservation, BackendError>>,
 {
@@ -67,12 +99,20 @@ where
         }
     };
     match tokio::time::timeout(GRACE, enforced).await {
-        Ok(Ok(())) => return Ok(()),
+        Ok(Ok(())) => return Ok(Ok(())),
         // The Pod log prints messages without their fields.
-        Ok(Err(error)) => warn!("Cannot observe workload egress: {error}"),
+        Ok(Err(error @ BackendError::Unsupported(_))) => {
+            warn!("Cannot observe workload egress: {error}");
+        }
+        // The runtime ended, or another supervisor took it over. That says
+        // nothing about the network.
+        Ok(Err(error)) => return Err(error),
         Err(_) => warn!("Workload egress was not shown to be blocked in time: {last:?}"),
     }
-    Err(last.map_or(NetworkPolicyRefusal::Unverified, EgressObservation::refusal))
+    Ok(Err(last.map_or(
+        NetworkPolicyRefusal::Unverified,
+        EgressObservation::refusal,
+    )))
 }
 
 fn report(outcome: Result<(), NetworkPolicyRefusal>, pod_ip: IpAddr) {
@@ -151,7 +191,7 @@ mod tests {
             }))
         })
         .await;
-        assert_eq!(outcome, Ok(()));
+        assert_eq!(outcome.unwrap(), Ok(()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -161,7 +201,8 @@ mod tests {
             (Unknown, NetworkPolicyRefusal::Unverified),
         ] {
             let start = tokio::time::Instant::now();
-            assert_eq!(judge(|| async { Ok(both(path)) }).await, Err(refusal));
+            let outcome = judge(|| async { Ok(both(path)) }).await;
+            assert_eq!(outcome.unwrap(), Err(refusal));
             assert_eq!(start.elapsed(), GRACE);
         }
     }
@@ -174,8 +215,24 @@ mod tests {
             async { Err(BackendError::Unsupported("old runtime".into())) }
         })
         .await;
-        assert_eq!(outcome, Err(NetworkPolicyRefusal::Unverified));
+        assert_eq!(outcome.unwrap(), Err(NetworkPolicyRefusal::Unverified));
         assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn losing_the_runtime_is_not_a_refusal() {
+        let calls = Cell::new(0);
+        let outcome = judge(|| {
+            calls.set(calls.get() + 1);
+            let first = calls.get() == 1;
+            async move {
+                first
+                    .then(|| both(Open))
+                    .ok_or_else(|| BackendError::Denied("another supervisor took over".into()))
+            }
+        })
+        .await;
+        assert!(matches!(outcome, Err(BackendError::Denied(_))));
     }
 
     #[cfg(target_os = "linux")]
@@ -184,7 +241,11 @@ mod tests {
         // No other test uses this loopback address.
         let pod_ip = IpAddr::from([127, 69, 17, 30]);
         let _taken = tokio::net::UdpSocket::bind((pod_ip, 5505)).await.unwrap();
-        let outcome = require_enforced(pod_ip, || async { Ok(both(Refused)) }).await;
-        assert_eq!(outcome.unwrap_err().0, NetworkPolicyRefusal::Unverified);
+        let launch = |probe| require_enforced(probe, || async { Ok(both(Refused)) });
+        let refused = launch(EgressProbe::Launch(pod_ip)).await.unwrap_err();
+        let refused = refused.downcast_ref::<NetworkPolicyRefused>().unwrap();
+        assert_eq!(refused.0, NetworkPolicyRefusal::Unverified);
+        // A shared host opened its ports itself.
+        assert!(launch(EgressProbe::Host(pod_ip)).await.is_ok());
     }
 }

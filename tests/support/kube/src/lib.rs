@@ -31,6 +31,7 @@ use kube::config::{KubeConfigOptions, Kubeconfig};
 use kube::{Api, Client, Config};
 use testkit::{Error, Result};
 
+pub mod egress;
 mod steps;
 mod workload;
 

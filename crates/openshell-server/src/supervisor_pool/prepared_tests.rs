@@ -121,6 +121,95 @@ async fn setup() -> (Fixture, Arc<SupervisorPool>, PreparationRequest) {
     (fixture, pool, prepared)
 }
 
+#[tokio::test]
+async fn a_spare_on_a_member_that_predates_the_egress_check_is_not_used() {
+    let (fixture, pool, prepared) = setup().await;
+    fixture.member_that("m1", "p1", false, false).await;
+    assert!(!inventory(&pool, &prepared).await.owner.unwrap().available);
+    // Nothing ties the launch to the spare, so it can still start cold.
+    let intent = claim_intent(&prepared, "sandbox-a");
+    assert!(matches!(
+        pool.reserve_warm_claim("default", intent.clone())
+            .await
+            .unwrap(),
+        openshell_supervisor_control::WarmClaimReservation::Unavailable
+    ));
+    assert!(
+        pool.choose_cold_launch(claim_lookup(&intent))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let error = pool
+        .activate_runtime(activation(&prepared, "sandbox-a"))
+        .await
+        .unwrap_err();
+    assert!(error.contains("no longer available"), "{error}");
+}
+
+/// An instance without a live owner whose launch data asks for the egress check
+/// goes to a member that predates it only once its workload runs.
+#[tokio::test]
+async fn a_launch_moves_only_to_a_member_that_makes_its_egress_check() {
+    const ROUTE: &str = "rt-moved-0123456789";
+    let claim = "openshell.workload_egress_check";
+    for (asks, runs, had_owner) in [
+        (true, false, false),
+        (true, false, true),
+        (true, true, true),
+        (false, false, false),
+    ] {
+        let case = format!("asks: {asks}, runs: {runs}, had an owner: {had_owner}");
+        let fixture = Fixture::new().await;
+        fixture.member_that("m1", "p1", false, false).await;
+        let pool = fixture.replica("gateway-a");
+        fixture
+            .sandbox("sandbox-a", "generation-1", SandboxPhase::Provisioning)
+            .await;
+        let mut sandbox = pool
+            .store
+            .get_message::<Sandbox>("sandbox-a")
+            .await
+            .unwrap()
+            .unwrap();
+        sandbox.status.as_mut().unwrap().main_process_started_time =
+            runs.then(|| std::time::SystemTime::now().into());
+        pool.store.put_message(&sandbox).await.unwrap();
+
+        let prepared = preparation(&fixture, ROUTE).await;
+        let launch = activation(&prepared, "sandbox-a").assignment;
+        let mut registration =
+            SandboxInstanceRegistration::from_launch_material(&launch.launch_material).unwrap();
+        let claims = &mut registration.runtime_descriptor.resource_claims;
+        claims.remove(claim);
+        if asks {
+            claims.insert(claim.into(), "required".into());
+        }
+        let mut assignment = registration.to_assignment().unwrap();
+        assignment.generation = "generation-1".into();
+        pool.record_assignment(&assignment).await.unwrap();
+        if had_owner {
+            fixture.own(ROUTE, "sandbox-a", "m0", "p0").await;
+        }
+        for _ in 0..2 {
+            pool.reconcile_once().await.unwrap();
+        }
+        let owner = fixture.owner(ROUTE).await.map(|owner| owner.member_id);
+        if asks && !runs {
+            let expected = had_owner.then(|| "m0".to_string());
+            assert_eq!(owner, expected, "{case}");
+            fixture.member("m2", "p2", false).await;
+            for _ in 0..2 {
+                pool.reconcile_once().await.unwrap();
+            }
+            let owner = fixture.owner(ROUTE).await.unwrap();
+            assert_eq!(owner.member_id, "m2", "{case}");
+        } else {
+            assert_eq!(owner.as_deref(), Some("m1"), "{case}");
+        }
+    }
+}
+
 async fn inventory(pool: &SupervisorPool, prepared: &PreparationRequest) -> PreparedRuntime {
     let mut runtimes = pool
         .prepared_runtimes("default", vec![prepared.registration.route.clone()])

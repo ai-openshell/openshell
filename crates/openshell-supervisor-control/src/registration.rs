@@ -278,6 +278,15 @@ impl SandboxInstanceRegistration {
         Ok(())
     }
 
+    /// Whether the supervisor must check workload egress before it starts the
+    /// workload. A registration from an older gateway does not ask for it.
+    #[must_use]
+    pub fn asks_for_egress_check(&self) -> bool {
+        self.runtime_descriptor
+            .resource_claims
+            .contains_key(openshell_sandbox_backend::egress_probe::EGRESS_CHECK_CLAIM)
+    }
+
     /// Encode this registration as the launch material of one assignment.
     pub fn to_assignment(&self) -> Result<SandboxInstanceAssignment, RegistrationError> {
         let launch_material = serde_json::to_vec(self).map_err(|error| {

@@ -1052,7 +1052,9 @@ fn main() -> Result<()> {
                     ),
                     takeover: None,
                     supervisor_recovery_timeout_secs: None,
-                    egress_probe_ip: args.egress_probe_ip,
+                    egress_probe: args
+                        .egress_probe_ip
+                        .map(openshell_supervisor::egress_policy::EgressProbe::Launch),
                     otlp_agent_endpoint: args.otlp_agent_endpoint.clone(),
                     otlp_agent_protocol: args.otlp_agent_protocol,
                 };

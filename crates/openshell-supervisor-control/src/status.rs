@@ -4,9 +4,10 @@
 //! Status of a hosted sandbox instance, as the shared supervisor reports it
 //! on the private `openshell.supervisor.host.v1` stream.
 
+use openshell_core::driver_utils::NetworkPolicyRefusal;
 use serde::{Deserialize, Serialize};
 
-use crate::proto::{SandboxInstancePhase, SandboxInstanceStatus};
+use crate::proto::{self, SandboxInstancePhase, SandboxInstanceStatus};
 
 /// Lifecycle phase of a hosted sandbox instance.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,15 +17,27 @@ pub enum SandboxInstancePhaseReport {
     Starting,
     Supervising,
     Stopping,
-    Exited { exit_code: i32 },
-    Failed { error: String },
+    Exited {
+        exit_code: i32,
+    },
+    Failed {
+        error: String,
+    },
+    /// The workload was not started, because nothing proved that its egress
+    /// policy is enforced.
+    Refused {
+        refusal: NetworkPolicyRefusal,
+    },
 }
 
 impl SandboxInstancePhaseReport {
     /// Supervision has ended and cannot resume for this generation.
     #[must_use]
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Exited { .. } | Self::Failed { .. })
+        matches!(
+            self,
+            Self::Exited { .. } | Self::Failed { .. } | Self::Refused { .. }
+        )
     }
 }
 
@@ -43,6 +56,7 @@ impl SandboxInstanceStatusReport {
     /// The wire form of this report.
     #[must_use]
     pub fn to_proto(&self) -> SandboxInstanceStatus {
+        let mut refused = proto::NetworkPolicyRefusal::Unspecified;
         let (phase, exit_code, error) = match &self.phase {
             SandboxInstancePhaseReport::Prepared => {
                 (SandboxInstancePhase::Prepared, 0, String::new())
@@ -62,6 +76,19 @@ impl SandboxInstanceStatusReport {
             SandboxInstancePhaseReport::Failed { error } => {
                 (SandboxInstancePhase::Failed, 0, error.clone())
             }
+            SandboxInstancePhaseReport::Refused { refusal } => {
+                refused = match refusal {
+                    NetworkPolicyRefusal::NotEnforced => proto::NetworkPolicyRefusal::NotEnforced,
+                    NetworkPolicyRefusal::Unverified => proto::NetworkPolicyRefusal::Unverified,
+                };
+                // An older gateway replica drops the refusal field but records
+                // the exit code.
+                (
+                    SandboxInstancePhase::Failed,
+                    refusal.exit_status(),
+                    refusal.message().to_string(),
+                )
+            }
         };
         SandboxInstanceStatus {
             route: self.route.clone(),
@@ -70,6 +97,7 @@ impl SandboxInstanceStatusReport {
             ready: self.ready,
             exit_code,
             error,
+            network_policy_refusal: refused.into(),
         }
     }
 
@@ -85,9 +113,25 @@ impl SandboxInstanceStatusReport {
             Ok(SandboxInstancePhase::Exited) => SandboxInstancePhaseReport::Exited {
                 exit_code: status.exit_code,
             },
-            Ok(SandboxInstancePhase::Failed) => SandboxInstancePhaseReport::Failed {
-                error: status.error.clone(),
-            },
+            Ok(SandboxInstancePhase::Failed) => {
+                let refusal = match status.network_policy_refusal() {
+                    proto::NetworkPolicyRefusal::NotEnforced => {
+                        Some(NetworkPolicyRefusal::NotEnforced)
+                    }
+                    proto::NetworkPolicyRefusal::Unverified => {
+                        Some(NetworkPolicyRefusal::Unverified)
+                    }
+                    proto::NetworkPolicyRefusal::Unspecified => {
+                        NetworkPolicyRefusal::from_exit_status(status.exit_code)
+                    }
+                };
+                refusal.map_or_else(
+                    || SandboxInstancePhaseReport::Failed {
+                        error: status.error.clone(),
+                    },
+                    |refusal| SandboxInstancePhaseReport::Refused { refusal },
+                )
+            }
             Ok(SandboxInstancePhase::Unspecified) | Err(_) => SandboxInstancePhaseReport::Failed {
                 error: "sandbox instance reported an unknown phase".to_string(),
             },
@@ -125,7 +169,8 @@ mod tests {
             SandboxInstanceStatusReport {
                 route: "rt-a".to_string(),
                 sandbox_id: "sandbox-a".to_string(),
-                phase: SandboxInstancePhaseReport::Exited { exit_code: 3 },
+                // A workload may exit with a status reserved for a refusal.
+                phase: SandboxInstancePhaseReport::Exited { exit_code: 79 },
                 ready: false,
             },
             SandboxInstanceStatusReport {
@@ -133,6 +178,14 @@ mod tests {
                 sandbox_id: "sandbox-a".to_string(),
                 phase: SandboxInstancePhaseReport::Failed {
                     error: "boom".to_string(),
+                },
+                ready: false,
+            },
+            SandboxInstanceStatusReport {
+                route: "rt-a".to_string(),
+                sandbox_id: "sandbox-a".to_string(),
+                phase: SandboxInstancePhaseReport::Refused {
+                    refusal: NetworkPolicyRefusal::Unverified,
                 },
                 ready: false,
             },
@@ -149,6 +202,7 @@ mod tests {
             ready: true,
             exit_code: 0,
             error: String::new(),
+            network_policy_refusal: 0,
         };
         let report = SandboxInstanceStatusReport::from_proto(&unknown);
         assert!(report.phase.is_terminal());

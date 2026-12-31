@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use openshell_core::driver_utils::NetworkPolicyRefusal;
 use openshell_core::jwt::{AuthenticatedSandboxSession, CredentialEpoch, SessionJwtError};
 use openshell_core::proto::{Sandbox, SandboxPhase};
 use openshell_core::sandbox_generation::SandboxGenerationId;
@@ -524,13 +525,24 @@ fn takeover_allowed(phase: SandboxPhase) -> bool {
     )
 }
 
+/// Whether the supervisor refused to start the workload of this launch. The
+/// sandbox reports that until a new start, so nothing else may start it.
+pub fn launch_refused(sandbox: &Sandbox) -> bool {
+    let conditions = sandbox.status.iter().flat_map(|status| &status.conditions);
+    sandbox.phase() == SandboxPhase::Error as i32
+        && conditions
+            .filter(|condition| condition.r#type == "Ready")
+            .any(|condition| NetworkPolicyRefusal::from_reason(&condition.reason).is_some())
+}
+
 /// Advance the persisted credential epoch of `generation` to `auth_epoch`
 /// and start a new gateway-token lineage, so every credential of earlier
 /// supervisor terms is rejected by every gateway replica. Ordinary refresh
 /// never changes the epoch; only an ownership takeover calls this.
 ///
 /// Stop and delete win: a sandbox that is stopping, stopped, deleting, or
-/// gone, or that runs another generation, refuses the takeover.
+/// gone, or that runs another generation, refuses the takeover. So does one
+/// whose supervisor refused the launch.
 pub async fn advance_identity_for_takeover(
     store: &Store,
     sandbox_id: &str,
@@ -549,6 +561,11 @@ pub async fn advance_identity_for_takeover(
         if !takeover_allowed(phase) {
             return Ok(TakeoverIdentity::Refused(
                 "sandbox is stopping, stopped, restarting, or deleting",
+            ));
+        }
+        if launch_refused(&sandbox) {
+            return Ok(TakeoverIdentity::Refused(
+                "the supervisor refused to start the workload",
             ));
         }
         let Some(metadata) = sandbox.metadata.as_ref() else {

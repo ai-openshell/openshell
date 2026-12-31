@@ -972,10 +972,10 @@ pub struct SandboxInstanceConfig {
     /// attach: how long it keeps the workload frozen after losing this
     /// supervisor. `None` leaves the runtime default.
     pub supervisor_recovery_timeout_secs: Option<u32>,
-    /// This Pod's own IP, when a compute driver relies on the cluster network
-    /// to enforce the workload's egress policy. The workload then starts only
-    /// if the runtime cannot reach a port that the policy must block.
-    pub egress_probe_ip: Option<std::net::IpAddr>,
+    /// Set when a compute driver relies on the cluster network to enforce the
+    /// workload's egress policy. The workload then starts only if the runtime
+    /// cannot reach a port that the policy must block.
+    pub egress_probe: Option<egress_policy::EgressProbe>,
     /// OTLP collector for relayed agent traces; `None` keeps the relay
     /// inactive.
     pub otlp_agent_endpoint: Option<String>,
@@ -1150,7 +1150,7 @@ pub async fn run_sandbox_instance(
         proxy_tls,
         takeover,
         supervisor_recovery_timeout_secs,
-        egress_probe_ip,
+        egress_probe,
         otlp_agent_endpoint,
         otlp_agent_protocol,
     } = config;
@@ -1496,7 +1496,6 @@ pub async fn run_sandbox_instance(
         .then(|| remote_boundary.0.network_mediation_source());
     let remote_host_gateway_ip = remote_boundary.0.host_gateway_ip();
     let takeover_attach = remote_boundary.0.is_takeover();
-    let adopts_running_agent = remote_boundary.0.adopts_running_agent();
     let (bound, backend_name, ca_file_paths) = remote_boundary;
     let confirm = Box::pin(async {
         let ready = bound
@@ -1505,8 +1504,9 @@ pub async fn run_sandbox_instance(
             .await
             .map_err(|error| miette::miette!(error.to_string()))?;
         // A replacement that adopts a running workload is not launching one.
-        if let Some(pod_ip) = egress_probe_ip.filter(|_| !adopts_running_agent) {
-            egress_policy::require_enforced(pod_ip, || ready.observe_egress(pod_ip)).await?;
+        if let Some(probe) = egress_probe.filter(|_| !ready.adopts_running_agent()) {
+            let observe = || ready.observe_egress(probe.supervisor_ip());
+            egress_policy::require_enforced(probe, observe).await?;
         }
         info!(backend = %backend_name, "Isolation boundary enforcement confirmed");
         Ok::<_, miette::Report>(ready)
@@ -1585,6 +1585,7 @@ pub async fn run_sandbox_instance(
     };
     let mut networking = Some(networking);
     if takeover_attach {
+        let adopts_running_agent = remote_ready.adopts_running_agent();
         info!(
             adopts_running_agent,
             "Supervisor takeover confirmed; previous owner fenced"
@@ -4984,7 +4985,7 @@ mod tests {
             proxy_tls: openshell_supervisor_network::run::ProxyTlsFiles::default(),
             takeover: None,
             supervisor_recovery_timeout_secs: None,
-            egress_probe_ip: None,
+            egress_probe: None,
             otlp_agent_endpoint: None,
             otlp_agent_protocol: openshell_core::sandbox_env::OtlpProtocol::Grpc,
         };

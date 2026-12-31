@@ -370,6 +370,7 @@ async fn port_change_reconciles_discovery_after_supervisor_rollout() {
         leaving: false,
         connected_at_ms: 1,
         node: None,
+        checks_workload_egress: true,
     };
     pool.write_member(&member).await.unwrap();
     report.lease_sequence += 1;
@@ -605,6 +606,7 @@ async fn confirmed_process_admits_installations_after_reconnect_to_a_slower_cloc
         leaving: false,
         connected_at_ms: 200,
         node: None,
+        checks_workload_egress: true,
     };
     pool.write_member(&member).await.unwrap();
     let report_id = report_object_id("pool-route:sandbox", owner.auth_epoch.unwrap().get());

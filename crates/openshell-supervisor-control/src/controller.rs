@@ -254,6 +254,8 @@ pub struct ConnectedMember {
     pub runtime_address: String,
     pub app_endpoint: Option<AppListenerEndpoint>,
     pub app_listener_port: u32,
+    /// The member checks workload egress before it starts a workload.
+    pub checks_workload_egress: bool,
     /// The member reported that it is leaving.
     pub leaving: bool,
     /// When this stream was accepted (Unix milliseconds); a newer stream of a
@@ -346,6 +348,7 @@ struct HostSession {
     member: PoolMember,
     app_endpoint: Option<AppListenerEndpoint>,
     app_listener_port: u32,
+    checks_workload_egress: bool,
     superseded: watch::Sender<bool>,
     /// Highest snapshot revision sent on this stream; acks beyond it are
     /// impossible and rejected.
@@ -917,6 +920,7 @@ impl SupervisorHostController {
                 runtime_address: session.member.runtime_address.clone(),
                 app_endpoint: session.app_endpoint.clone(),
                 app_listener_port: session.app_listener_port,
+                checks_workload_egress: session.checks_workload_egress,
                 leaving: session.status.as_ref().is_some_and(|status| status.leaving),
                 connected_at_ms: session.connected_at_ms,
                 node: session.identity.node.clone(),
@@ -947,9 +951,25 @@ impl SupervisorHostController {
     /// process, or the owner's recorded report when it streams elsewhere.
     #[must_use]
     pub fn observed(&self, route: &str) -> ObservedInstance {
+        self.observed_in_term(route).0
+    }
+
+    /// [`Self::observed`], and the ownership term that it describes.
+    #[must_use]
+    pub fn observed_in_term(&self, route: &str) -> (ObservedInstance, Option<u64>) {
         let desired = lock(&self.inner.desired);
         let pool = lock(&self.inner.pool);
         let observed = lock(&self.inner.observed);
+        let term = pool.view.owners.get(route).map(|owner| owner.auth_epoch);
+        (Self::observe(&desired, &pool, &observed, route), term)
+    }
+
+    fn observe(
+        desired: &Desired,
+        pool: &Pool,
+        observed: &Observed,
+        route: &str,
+    ) -> ObservedInstance {
         if pool.view.expired.contains(route) {
             return ObservedInstance::Absent;
         }
@@ -1312,6 +1332,7 @@ impl SupervisorHostController {
                 member,
                 app_endpoint,
                 app_listener_port: hello.app_listener_port,
+                checks_workload_egress: hello.checks_workload_egress,
                 superseded,
                 sent_revision: 0,
                 status: None,
@@ -1804,6 +1825,7 @@ mod tests {
                     ready: true,
                     exit_code: 0,
                     error: String::new(),
+                    network_policy_refusal: 0,
                 })
                 .collect(),
         }
@@ -2516,6 +2538,7 @@ mod tests {
             }),
             accepts_redirect: false,
             app_listener_port: 0,
+            checks_workload_egress: true,
         }
     }
 
@@ -3218,6 +3241,7 @@ mod tests {
                     member: None,
                     accepts_redirect: false,
                     app_listener_port: 0,
+                    checks_workload_egress: false,
                 },
             )
             .unwrap_err();

@@ -121,7 +121,7 @@ supervisor Pod identities. Supervisors have normal egress for gateway, DNS,
 and policy-approved upstream connections unless an operator policy restricts
 them. The cluster CNI must enforce ingress and egress `NetworkPolicy` for every
 sandbox namespace. Kubernetes accepts policy objects without confirming
-enforcement, so a dedicated supervisor checks it before each launch.
+enforcement, so the supervisor checks it before each launch.
 
 ### Egress check
 
@@ -176,9 +176,28 @@ the sandboxes carry the condition `NetworkPolicyVerified=False`. The setting
 applies from the next start of each sandbox, and changes the warm pool
 fingerprint, so spares are replaced.
 
-The check covers the Pod's primary IP family and not workload ingress. Shared
-supervisors do not run it, so their sandboxes carry the condition
-`NetworkPolicyVerified=Unknown`.
+The check covers the Pod's primary IP family and not workload ingress.
+
+Shared supervisors run the same check with these differences:
+
+- A host keeps both ports open, because launches of its sandboxes overlap. The
+  chart's supervisor `NetworkPolicy` admits them in the rule of the runtime port.
+- Each sandbox gets an `os-shared-egress-probe-<id>` policy that allows port
+  5504. It is separate from `os-shared-control-<id>`, which must stay valid when
+  the sandbox restarts under an older or newer gateway.
+- The driver asks for the check with the resource claim
+  `openshell.workload_egress_check`. A generation from an older gateway has
+  neither the claim nor the policy, and its launch is not checked. With
+  `verify_network_policy = false`, new generations have neither, and the driver
+  marks the Sandbox with the annotation `openshell.ai/egress-check-skipped`.
+- A host says in its hello that it runs the check. The gateway places launches,
+  moves launches that are still in progress, and activates warm spares only on
+  such hosts. A workload that already runs can move to any host.
+- The sandbox runtime enforces the claim too. It does not start the workload
+  until its supervisor has observed egress, so a host that predates the check
+  cannot start it, whichever gateway replica assigned it there.
+- A refused sandbox instance fails, and its status carries the reason. The host
+  keeps running.
 
 ### Control connection direction
 
@@ -523,8 +542,10 @@ fails closed.
   accepts the supervisor token alone and refuses a projected token.
 - **Create and start.** The driver creates a per-sandbox egress allowance
   `os-shared-control-<id>` from the workload Pod to the Pods the shared
-  supervisor's Service selects, on the runtime port, binds its UID and
-  resourceVersion into the boundary evidence, and builds the instance's
+  supervisor's Service selects, on the runtime port, and another one,
+  `os-shared-egress-probe-<id>`, for the [egress check](#egress-check). It binds
+  the first one's UID and resourceVersion into the boundary evidence, and builds
+  the instance's
   registration (route, sandbox name, main process spec and agent image from
   the Sandbox resource, the provisioned runtime descriptor, the generation's
   launch credentials, its proxy CA, and the current trace context). The

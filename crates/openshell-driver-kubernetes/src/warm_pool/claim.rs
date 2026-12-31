@@ -4,6 +4,7 @@
 use super::*;
 use openshell_core::sandbox_generation::SandboxGenerationId;
 use openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor;
+use openshell_sandbox_backend::egress_probe::EGRESS_CHECK_CLAIM;
 
 pub(super) const CLAIM: &str = "openshell.ai/warm-claim";
 const CLAIM_COMPLETE: &str = "openshell.ai/warm-claim-complete";
@@ -366,6 +367,10 @@ impl KubernetesComputeDriver {
             self.verify_warm_supervisor(api, record, resource, uid)
                 .await?;
         } else {
+            if self.config.verify_network_policy && !claims.contains_key(EGRESS_CHECK_CLAIM) {
+                // An older gateway prepared this spare without the check.
+                return Err(KubernetesDriverError::StalePreparation);
+            }
             let (_, target) = self.shared_supervisor_target().await?;
             let expected = shared_control_policy(
                 &resource.namespace,
@@ -410,25 +415,40 @@ impl KubernetesComputeDriver {
         api: &AgentSandboxApi,
         record: &Record,
         resource: &WarmRuntimeResource,
+        descriptor: &SandboxRuntimeDescriptor,
     ) -> Result<(), KubernetesDriverError> {
+        let namespace = resource.namespace.as_str();
         let names = record.names();
-        let supervisor = Api::<Pod>::namespaced(self.client.clone(), &resource.namespace)
-            .get_opt(&names.supervisor_pod)
-            .await
-            .map_err(KubernetesDriverError::from_kube)?;
-        if !supervisor.as_ref().is_some_and(checks_workload_egress) {
-            return Ok(());
-        }
         let owner = sandbox_runtime_sandbox_owner_reference(
             &resource.name,
             &resource.uid,
             &api.resource.api_version,
             false,
         );
-        let policies = Api::namespaced(self.client.clone(), &resource.namespace);
-        for policy in
-            egress_probe_policies(&resource.namespace, &names, &record.physical_id(), owner)
-        {
+        if self.shared_supervisor.is_some() {
+            if !descriptor.resource_claims.contains_key(EGRESS_CHECK_CLAIM) {
+                return Ok(());
+            }
+            let (_, target) = self.shared_supervisor_target().await?;
+            return self
+                .ensure_shared_egress_probe_policy(
+                    namespace,
+                    &names,
+                    &record.physical_id(),
+                    &target,
+                    owner,
+                )
+                .await;
+        }
+        let supervisor = Api::<Pod>::namespaced(self.client.clone(), namespace)
+            .get_opt(&names.supervisor_pod)
+            .await
+            .map_err(KubernetesDriverError::from_kube)?;
+        if !supervisor.as_ref().is_some_and(checks_workload_egress) {
+            return Ok(());
+        }
+        let policies = Api::namespaced(self.client.clone(), namespace);
+        for policy in egress_probe_policies(namespace, &names, &record.physical_id(), owner) {
             create_or_validate_sandbox_runtime_fence(&policies, &policy).await?;
         }
         Ok(())
@@ -447,9 +467,7 @@ impl KubernetesComputeDriver {
         let [expected_workload, expected_supervisor] =
             self.sandbox_runtime_fences(namespace, &names);
         let control_name = record.control_policy_name(self.shared_supervisor.is_none());
-        if self.shared_supervisor.is_none() {
-            Box::pin(self.claim_probe_policies(api, record, resource)).await?;
-        }
+        Box::pin(self.claim_probe_policies(api, record, resource, descriptor)).await?;
         let (workload, supervisor, control) = Box::pin(async {
             tokio::try_join!(
                 policies.get(&names.workload_policy),
@@ -852,6 +870,9 @@ impl KubernetesComputeDriver {
             )
             .await?;
         let annotations = claimed.metadata.annotations.get_or_insert_default();
+        if !intent.registration.asks_for_egress_check() {
+            annotations.insert(ANNOTATION_EGRESS_CHECK_SKIPPED.into(), "true".into());
+        }
         annotations.extend(BTreeMap::from([
             (CLAIM.into(), intent_name),
             (
@@ -1054,6 +1075,23 @@ impl KubernetesComputeDriver {
         self.verify_sandbox_runtime_control_path(object, &logical_id, &resource.namespace, true)
             .await?;
         let supervision = self.warm_supervision()?;
+        if self.shared_supervisor.is_some()
+            && self.config.verify_network_policy
+            && !intent.registration.asks_for_egress_check()
+        {
+            // An older gateway reserved this spare, which it prepared without
+            // the check. Once activated, only the completion is left. The
+            // activation cannot be repeated if its supervisor was replaced.
+            let cancelled = supervision
+                .cancel_warm_claim(&record.workspace, &record.route())
+                .await
+                .map_err(KubernetesDriverError::Message)?;
+            return if cancelled {
+                Err(KubernetesDriverError::StalePreparation)
+            } else {
+                complete_claim(&api.api, object).await
+            };
+        }
         if self.shared_supervisor.is_none() {
             self.publish_dedicated_claim_identity(object, &record, &intent.registration)
                 .await?;

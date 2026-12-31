@@ -667,8 +667,9 @@ policy that allows this egress:
 kubectl -n <sandbox-namespace> get networkpolicy
 ```
 
-If the reason is `NetworkPolicyUnverified`, read the end of the supervisor Pod's
-log. `sandbox runtime does not advertise` means that the supervisor and sandbox
+If the reason is `NetworkPolicyUnverified`, read the supervisor Pod's log. A
+shared supervisor logs for all its sandboxes, so filter by sandbox ID or time.
+`sandbox runtime does not advertise` means that the supervisor and sandbox
 runtime images are from different releases. `Unknown` for a protocol means that
 the workload Pod did not reach port 5504, which its policy allows. Check node
 firewalls for TCP and UDP ports 5504 and 5505. In a service mesh, only UDP gives
@@ -1471,8 +1472,8 @@ kubectl -n <sandbox-namespace> get sandbox <sandbox-resource-name> -o jsonpath='
 The Kubernetes driver creates a sandbox workload Pod and a separate, directly
 managed supervisor Pod. The cluster CNI must enforce ingress and egress
 Kubernetes NetworkPolicy in every sandbox namespace; the Kubernetes API cannot
-attest enforcement, so dedicated supervisors check workload egress before each
-start. Run sandboxes only in a trusted namespace
+attest enforcement, so supervisors check workload egress before each start. Run
+sandboxes only in a trusted namespace
 where tenants cannot create Pods, copy OpenShell role labels, or read the
 bootstrap Secret.
 

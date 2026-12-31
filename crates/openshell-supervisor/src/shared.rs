@@ -149,6 +149,13 @@ from sandbox runtimes)",
             otlp.as_ref(),
         )
         .await?;
+        // Open for the life of the host, because launches of different sandboxes
+        // overlap. The chart keeps the other listeners off these ports.
+        let _egress_probe =
+            openshell_sandbox_backend::egress_probe::EgressProbeListener::open(advertise_ip)
+                .await
+                .into_diagnostic()
+                .wrap_err("open the egress probe ports")?;
         let host = openshell_supervisor::shared_host::SharedHost::start(
             openshell_supervisor::shared_host::SharedHostConfig {
                 gateway_endpoint,

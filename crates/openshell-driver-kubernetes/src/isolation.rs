@@ -27,7 +27,9 @@ use openshell_sandbox_backend::boundary_protocol::{
     BoundaryConfig, BoundaryListener, GatewayVerificationKey, SandboxRuntimeDescriptor,
     SandboxTlsClientConfig, SandboxTlsServerConfig, SandboxTransport,
 };
-use openshell_sandbox_backend::egress_probe::{ALLOWED_PORT, FORBIDDEN_PORT};
+use openshell_sandbox_backend::egress_probe::{
+    ALLOWED_PORT, EGRESS_CHECK_CLAIM, EGRESS_CHECK_REQUIRED, FORBIDDEN_PORT,
+};
 use serde::Serialize;
 
 use crate::config::KubernetesControlConnection;
@@ -392,6 +394,54 @@ pub fn shared_runtime_control_policy(
     supervisor_selector: BTreeMap<String, String>,
     port: u16,
 ) -> NetworkPolicy {
+    shared_supervisor_egress(
+        namespace,
+        name,
+        pair,
+        supervisor_namespace,
+        supervisor_selector,
+        &[(port, "TCP")],
+    )
+}
+
+/// Per-sandbox allowance for the egress check on a shared supervisor.
+///
+/// The chart's supervisor policy admits both probe ports in one rule. This lets
+/// the pair's workload Pod reach only the allowed one, so its own egress policy
+/// is all that can block the other. It is separate from the control allowance,
+/// which keeps its name and content when a sandbox restarts: a policy written
+/// by an older or a newer gateway must stay valid for both.
+#[must_use]
+pub fn shared_egress_probe_policy(
+    namespace: &str,
+    name: &str,
+    pair: &str,
+    supervisor_namespace: &str,
+    supervisor_selector: BTreeMap<String, String>,
+) -> NetworkPolicy {
+    shared_supervisor_egress(
+        namespace,
+        name,
+        pair,
+        supervisor_namespace,
+        supervisor_selector,
+        &[(ALLOWED_PORT, "TCP"), (ALLOWED_PORT, "UDP")],
+    )
+}
+
+fn shared_supervisor_egress(
+    namespace: &str,
+    name: &str,
+    pair: &str,
+    supervisor_namespace: &str,
+    supervisor_selector: BTreeMap<String, String>,
+    ports: &[(u16, &str)],
+) -> NetworkPolicy {
+    let ports = ports.iter().map(|(port, protocol)| NetworkPolicyPort {
+        port: Some(IntOrString::Int(i32::from(*port))),
+        protocol: Some((*protocol).to_string()),
+        ..Default::default()
+    });
     NetworkPolicy {
         metadata: ObjectMeta {
             name: Some(name.to_string()),
@@ -419,11 +469,7 @@ pub fn shared_runtime_control_policy(
                     }),
                     ..Default::default()
                 }]),
-                ports: Some(vec![NetworkPolicyPort {
-                    port: Some(IntOrString::Int(i32::from(port))),
-                    protocol: Some("TCP".to_string()),
-                    ..Default::default()
-                }]),
+                ports: Some(ports.collect()),
             }]),
             ..Default::default()
         }),
@@ -492,6 +538,9 @@ pub struct KubernetesSandboxRuntimeBoundarySpec {
     pub workload_pod_uid: String,
     pub workload_pod_uid_path: PathBuf,
     pub supervisor: KubernetesSupervisorClaim,
+    /// Ask a shared supervisor to check workload egress before the workload
+    /// starts. A dedicated one learns it from an argument of its Pod.
+    pub checks_egress: bool,
     pub egress_policy_uid: String,
     pub egress_policy_resource_version: String,
     pub control_path: KubernetesControlPath,
@@ -569,6 +618,12 @@ impl KubernetesSandboxRuntimeBoundarySpec {
                 self.egress_policy_resource_version,
             ),
         ]);
+        if self.checks_egress {
+            resource_claims.insert(
+                EGRESS_CHECK_CLAIM.to_string(),
+                EGRESS_CHECK_REQUIRED.to_string(),
+            );
+        }
         let mut supervisor_namespace = None;
         let mut shared_port = None;
         let (listener, transport) = match self.control_path {
@@ -773,6 +828,7 @@ mod tests {
             workload_pod_uid: "pod-uid".to_string(),
             workload_pod_uid_path: PathBuf::from("/.openshell/pod-identity/uid"),
             supervisor: KubernetesSupervisorClaim::Pod("supervisor-pod-uid".to_string()),
+            checks_egress: true,
             egress_policy_uid: "network-policy-uid".to_string(),
             egress_policy_resource_version: "1945".to_string(),
             control_path: KubernetesControlPath::SupervisorInitiated {
@@ -832,6 +888,10 @@ mod tests {
         assert_eq!(
             provisioned.boundary_config.resource_claims,
             provisioned.runtime_descriptor.resource_claims
+        );
+        assert_eq!(
+            provisioned.runtime_descriptor.resource_claims[EGRESS_CHECK_CLAIM],
+            EGRESS_CHECK_REQUIRED
         );
         assert_eq!(
             provisioned.runtime_descriptor.resource_claims["kubernetes.sandbox_resource_uid"],
@@ -985,6 +1045,42 @@ mod tests {
             rule.to,
             Some(vec![peer(pair_role_labels("one", SUPERVISOR_ROLE))])
         );
+    }
+
+    #[test]
+    fn a_workload_reaches_a_shared_supervisor_only_on_its_control_and_allowed_probe_ports() {
+        let selector = BTreeMap::from([("app".to_string(), "supervisor".to_string())]);
+        let control = shared_runtime_control_policy(
+            "sandboxes",
+            "control",
+            "pair",
+            "gateway",
+            selector.clone(),
+            5500,
+        );
+        let probe = shared_egress_probe_policy("sandboxes", "probe", "pair", "gateway", selector);
+        // A change to the control policy would break restarts across versions.
+        for (policy, expected) in [
+            (control, vec![(5500, "TCP")]),
+            (probe, vec![(ALLOWED_PORT, "TCP"), (ALLOWED_PORT, "UDP")]),
+        ] {
+            let spec = policy.spec.unwrap();
+            assert_eq!(
+                spec.pod_selector.unwrap().match_labels,
+                Some(pair_role_labels("pair", WORKLOAD_ROLE))
+            );
+            assert_eq!(spec.policy_types, Some(vec!["Egress".to_string()]));
+            let [rule] = <[_; 1]>::try_from(spec.egress.unwrap()).expect("one rule");
+            let ports = rule.ports.unwrap().into_iter();
+            let expected = expected
+                .into_iter()
+                .map(|(port, protocol)| (IntOrString::Int(port.into()), protocol.to_string()));
+            assert!(
+                ports
+                    .map(|port| (port.port.unwrap(), port.protocol.unwrap()))
+                    .eq(expected)
+            );
+        }
     }
 
     #[test]

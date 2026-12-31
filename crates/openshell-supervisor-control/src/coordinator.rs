@@ -21,6 +21,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use openshell_core::driver_utils::NetworkPolicyRefusal;
 use tokio::sync::watch;
 
 use crate::controller::{
@@ -29,7 +30,7 @@ use crate::controller::{
 use crate::registration::{
     PreparedRuntimeRegistration, RegistrationError, SandboxInstanceRegistration,
 };
-use crate::status::SandboxInstanceStatusReport;
+use crate::status::{SandboxInstancePhaseReport, SandboxInstanceStatusReport};
 
 /// Interval at which [`SharedSupervision::wait_for_ready`] re-reads the
 /// host's observations.
@@ -1043,6 +1044,28 @@ impl SharedSupervision {
         }
     }
 
+    /// Why the host did not start the instance's workload, if it refused, and
+    /// the ownership term in which it did.
+    #[must_use]
+    pub fn launch_refusal(
+        &self,
+        route: &str,
+        sandbox_id: &str,
+    ) -> Option<(NetworkPolicyRefusal, u64)> {
+        let (ObservedInstance::Reported(status), Some(term)) =
+            self.controller.observed_in_term(route)
+        else {
+            return None;
+        };
+        let status = SandboxInstanceStatusReport::from_proto(&status);
+        match status.phase {
+            SandboxInstancePhaseReport::Refused { refusal } if status.sandbox_id == sandbox_id => {
+                Some((refusal, term))
+            }
+            _ => None,
+        }
+    }
+
     /// Wait for the instance to become available: `true` once the host
     /// reports it ready, `false` once the host has reconciled past the
     /// assignment without hosting it or reports it ended. A disconnected or
@@ -1187,6 +1210,49 @@ mod tests {
                 .is_err()
         );
         assert!(supervision.controller().pool_withdrawals().is_empty());
+    }
+
+    #[test]
+    fn only_the_sandbox_whose_launch_was_refused_gets_the_reason() {
+        let supervision = SharedSupervision::new();
+        let route = "rt-refused-0123456789".to_string();
+        let mut view = crate::PoolView::default();
+        view.owners.insert(
+            route.clone(),
+            crate::InstanceOwner {
+                member_id: "m1".into(),
+                process_id: "p1".into(),
+                auth_epoch: 1,
+                supervisor_instance_id: None,
+                takeover: None,
+                pinned_node: None,
+            },
+        );
+        view.desired.insert(route.clone());
+        view.reports.insert(
+            route.clone(),
+            SandboxInstanceStatusReport {
+                route: route.clone(),
+                sandbox_id: "sandbox-a".into(),
+                phase: SandboxInstancePhaseReport::Refused {
+                    refusal: NetworkPolicyRefusal::NotEnforced,
+                },
+                ready: false,
+            }
+            .to_proto(),
+        );
+        supervision
+            .controller()
+            .update_pool(view, tokio::time::Instant::now());
+        assert_eq!(
+            supervision.launch_refusal(&route, "sandbox-a"),
+            Some((NetworkPolicyRefusal::NotEnforced, 1))
+        );
+        assert_eq!(supervision.launch_refusal(&route, "sandbox-b"), None);
+        assert_eq!(
+            supervision.supervision(&route, "sandbox-a"),
+            InstanceSupervision::Unavailable
+        );
     }
 
     #[test]

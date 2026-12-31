@@ -40,6 +40,15 @@ const UNKNOWN_ROUTE: &str = "rt-00000000000000000000000000000000";
 /// Pods of dedicated supervisors, which the gateway topology never creates.
 const DEDICATED_SUPERVISOR: &str = "openshell.ai/boundary-role=supervisor";
 
+/// A stopped sandbox whose Pod egress was opened fails to start on the shared
+/// supervisor with reason `NetworkPolicyNotEnforced`, without running its main
+/// command. It starts once the extra policy is gone.
+#[testkit::test]
+async fn sandbox_with_open_egress_does_not_start(cx: &mut Context) -> testkit::Result {
+    cx.expect_compute_driver("kubernetes").await?;
+    kube_support::egress::open_egress_is_refused(cx).await
+}
+
 /// Two sandboxes on the one shared supervisor, each with a provider whose
 /// credential binds only to its own endpoint, inject only their own
 /// credential and enforce only their own policy, including the endpoint
