@@ -27,8 +27,9 @@ pub struct Environment {
     /// Host-built archives and overrides used by the installer's playbooks.
     #[serde(default)]
     pub images: Option<Playbooks>,
-    /// Complete K3s deployment, including the selected features' ordered values.
-    pub k3s: Option<Playbooks>,
+    /// Complete hooks composed by Nix for installers that opt in.
+    #[serde(default)]
+    pub deployments: BTreeMap<String, Playbooks>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -43,6 +44,8 @@ pub struct Playbooks {
 #[derive(Clone, Deserialize)]
 pub struct Installer {
     pub name: String,
+    /// Explicit binding, independent of the caller-visible installer name.
+    pub deployment: Option<String>,
     #[serde(flatten)]
     pub hook: Playbooks,
 }
@@ -52,16 +55,14 @@ impl Installer {
         &'a self,
         env: &'a Environment,
     ) -> impl Iterator<Item = &'a Playbooks> + Clone {
-        // Fixture hooks also run under `none`, which has no installer playbooks.
-        let images = env
-            .images
+        let hook = self
+            .deployment
             .as_ref()
-            .filter(|_| !self.hook.playbooks.is_empty());
-        let deployment = match self.name.as_str() {
-            "k3s" => env.k3s.as_ref().unwrap_or(&self.hook),
-            _ => &self.hook,
-        };
-        env.install.iter().chain(images).chain([deployment])
+            .and_then(|key| env.deployments.get(key))
+            .unwrap_or(&self.hook);
+        // Fixture hooks also run under `none`, which has no installer playbooks.
+        let images = env.images.as_ref().filter(|_| !hook.playbooks.is_empty());
+        env.install.iter().chain(images).chain([hook])
     }
 }
 
@@ -71,7 +72,7 @@ fn fixture_setup_is_independent_of_image_loading() {
         "name": "docker",
         "install": {"playbooks": ["boot.yaml"], "inputs": {"fixture": "fixture.txt"}},
         "images": {"playbooks": [], "inputs": {"image": "missing.tar"}},
-        "k3s": {"playbooks": ["deploy.yaml"], "inputs": {"values": "ha.yaml"}}
+        "deployments": {"openshell-k3s": {"playbooks": ["deploy.yaml"], "inputs": {"values": "ha.yaml"}}}
     }))
     .unwrap();
     let mut installer: Installer = serde_json::from_value(serde_json::json!({
@@ -96,8 +97,35 @@ fn fixture_setup_is_independent_of_image_loading() {
         .inputs
         .insert("binary".into(), "gateway".into());
     assert_eq!(inputs(&installer), ["fixture", "image", "binary"]);
-    installer.name = "k3s".into();
-    assert_eq!(inputs(&installer), ["fixture", "image", "values"]);
+}
+
+#[test]
+fn only_the_installer_bound_to_a_deployment_uses_its_hook() {
+    let env: Environment = serde_json::from_value(serde_json::json!({
+        "name": "ubuntu-k3s",
+        "images": {"playbooks": ["images.yaml"]},
+        "deployments": {"openshell-k3s": {"playbooks": ["deploy.yaml"]}}
+    }))
+    .unwrap();
+    let playbooks = |value| {
+        let installer: Installer = serde_json::from_value(value).unwrap();
+        installer
+            .hooks(&env)
+            .flat_map(|hook| hook.playbooks.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        playbooks(serde_json::json!({"name": "k3s", "playbooks": ["custom.yaml"]})),
+        [PathBuf::from("images.yaml"), PathBuf::from("custom.yaml")]
+    );
+    // Eligibility for image loading follows the selected hook, even when
+    // the installer's default hook has no playbooks.
+    assert_eq!(
+        playbooks(
+            serde_json::json!({"name": "k3s", "deployment": "openshell-k3s", "playbooks": []})
+        ),
+        [PathBuf::from("images.yaml"), PathBuf::from("deploy.yaml")]
+    );
 }
 
 #[derive(Clone, Deserialize)]

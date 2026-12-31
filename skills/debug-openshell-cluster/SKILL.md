@@ -2376,7 +2376,8 @@ private and check an advertised application after rollout.
 For source builds and Linux component tests, follow the router crate README;
 the router uses a separate Cargo workspace.
 The `features/service-router-envoy` E2E suite uses `--environment ubuntu-k3s
---feature envoy-shared --feature app-listener-tls --installer k3s` to test the
+--feature envoy-shared --feature app-listener-tls --feature config-push
+--feature service-router-envoy --installer k3s` to test the
 chart's proxy against real discovery and shared supervisors.
 Use `workspaces: [name]` for a single workspace or `all_workspaces: true`; the
 module accepts only HTTPS with a discovery client certificate. It rejects

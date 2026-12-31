@@ -25,19 +25,24 @@ let
   # release other than the baseline (`v1alpha1` or `v1`, after
   # guest-inputs.nix's agentSandboxReleases). `inputs` adds files for
   # build-dependent or install-ordered steps.
-  renderK3s =
-    {
-      name,
-      fixtures ? [ ],
-      values ? [ ],
-      tls ? false,
-      agentSandbox ? null,
-      testEnv ? { },
-      inputs ? { },
-    }:
+  k3sDeployment =
+    parts:
+    let
+      inherit (pkgs) lib;
+      settings = lib.mergeAttrsList parts;
+      fixtures = lib.concatMap (p: p.fixtures or [ ]) parts;
+      # Explicit [] suppresses the default selector (middleware tests).
+      values =
+        if settings ? values then
+          lib.concatMap (p: p.values or [ ]) parts
+        else
+          [ "${ansible}/playbooks/files/k3s-values-sandbox-node-selector.yaml" ];
+      agentSandbox = settings.agentSandbox or null;
+      inputs = lib.mergeAttrsList (map (p: p.inputs or { }) parts);
+      testEnv = lib.mergeAttrsList (map (p: p.testEnv or { }) parts);
+    in
     assert agentSandbox == null || guestInputs.agentSandboxReleases ? ${agentSandbox};
     {
-      inherit name;
       playbooks = map (fixture: "${ansible}/playbooks/k3s-${fixture}.yaml") fixtures ++ [
         "${ansible}/playbooks/openshell-k3s.yaml"
         "${ansible}/playbooks/installer-env.yaml"
@@ -46,41 +51,24 @@ let
         k3sInputs
         // inputs
         // builtins.listToAttrs (
-          pkgs.lib.imap0 (index: file: {
-            name = "openshell_k3s_values_${pkgs.lib.fixedWidthNumber 2 index}";
+          lib.imap0 (index: file: {
+            name = "openshell_k3s_values_${lib.fixedWidthNumber 2 index}";
             value = file;
           }) values
         );
       vars =
-        pkgs.lib.optionalAttrs tls { openshell_k3s_tls = "true"; }
-        // pkgs.lib.optionalAttrs (agentSandbox != null) {
+        lib.optionalAttrs (settings.tls or false) { openshell_k3s_tls = "true"; }
+        // lib.optionalAttrs (agentSandbox != null) {
           openshell_k3s_agent_sandbox = agentSandbox;
         }
-        // pkgs.lib.mapAttrs' (name: pkgs.lib.nameValuePair "openshell_test_env_${name}") testEnv;
+        // lib.mapAttrs' (name: lib.nameValuePair "openshell_test_env_${name}") testEnv;
     };
-  sandboxNodeSelectorValues = "${ansible}/playbooks/files/k3s-values-sandbox-node-selector.yaml";
-
-  # Preserve selection order, including deliberate overrides. An explicit
-  # empty values list suppresses the default selector (middleware tests).
-  k3sInstaller =
-    parts:
-    let
-      inherit (pkgs) lib;
-      settings = lib.mergeAttrsList parts;
-    in
-    renderK3s {
-      name = "k3s";
-      fixtures = lib.concatMap (p: p.fixtures or [ ]) parts;
-      values =
-        if settings ? values then
-          lib.concatMap (p: p.values or [ ]) parts
-        else
-          [ sandboxNodeSelectorValues ];
-      tls = settings.tls or false;
-      agentSandbox = settings.agentSandbox or null;
-      inputs = lib.mergeAttrsList (map (p: p.inputs or { }) parts);
-      testEnv = lib.mergeAttrsList (map (p: p.testEnv or { }) parts);
-    };
+  # Only this installer opts into the feature-composed hook. Downstream
+  # installers can use the same display name without inheriting it.
+  k3s = k3sDeployment [ ] // {
+    name = "k3s";
+    deployment = "openshell-k3s";
+  };
 
   # `binaries`: installs the CLI, gateway and sandbox binaries and runs the
   # gateway on the environment's Docker or Podman engine. The gateway must
@@ -105,9 +93,9 @@ let
 
 in
 {
-  inherit k3sInstaller;
+  deploymentHooks = parts: { ${k3s.deployment} = k3sDeployment parts; };
   installers = [
-    (k3sInstaller [ ])
+    k3s
     {
       name = "none";
       playbooks = [ ];

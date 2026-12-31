@@ -336,7 +336,8 @@ and discovery withholds endpoints whose port differs from the current gateway.
 Exercise three sandboxes with distinct service responses through the proxy;
 withdraw one service and verify the other sandboxes remain reachable. The
 `features/service-router-envoy` suite pairs `envoy-shared` or `envoy` with
-`app-listener-tls`. Both deploy the pinned Envoy Gateway fixture with an
+`app-listener-tls`, then selects `config-push` and `service-router-envoy`
+in that order. Both rows deploy the pinned Envoy Gateway fixture with an
 internal ClusterIP data plane. The suite checks direct-router traffic and the
 chart-created Gateway/TLSRoute path using the same routing and withdrawal
 assertions. A local run needs the fixture's `eg` GatewayClass, chart-owned
@@ -628,7 +629,7 @@ offline tmachine environment rather than reusing a developer cluster:
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-autoscaling \
-  --environment ubuntu-k3s --feature autoscaling --feature postgres --installer k3s
+  --environment ubuntu-k3s --feature autoscaling --feature postgres --feature config-push --installer k3s
 ```
 
 The environment provisions KEDA and Prometheus; the test creates real sandboxes

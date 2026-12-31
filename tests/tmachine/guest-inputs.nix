@@ -80,7 +80,7 @@ let
   };
 
   # Agent Sandbox releases a k3s installer can pick instead of the v0.5.0
-  # baseline (k3sInstaller's `agentSandbox`), staged as
+  # baseline (`k3s.deployment.agentSandbox`), staged as
   # agent-sandbox-<name>.yaml with their controller images.
   agentSandboxReleases = {
     # The last release that serves only v1alpha1, for the driver's fallback.

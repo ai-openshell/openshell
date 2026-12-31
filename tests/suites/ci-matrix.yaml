@@ -103,8 +103,8 @@ rows:
   - { suite: drivers/kubernetes/app-listener,         environment: ubuntu-k3s,   features: [app-listener-tls, app-listener, config-push], installer: k3s }
   - { suite: drivers/kubernetes/app-listener,         environment: ubuntu-k3s,   features: [app-listener-tls, app-listener, listener-pool, config-push], installer: k3s }
   - { suite: features/child-sandboxes,                environment: ubuntu-k3s,   features: [gateway-ocsf, child-sandboxes], installer: k3s }
-  - { suite: features/service-router-envoy,           environment: ubuntu-k3s,   features: [envoy-shared, app-listener-tls], installer: k3s }
-  - { suite: features/service-router-envoy,           environment: ubuntu-k3s,   features: [envoy, app-listener-tls],   installer: k3s }
+  - { suite: features/service-router-envoy,           environment: ubuntu-k3s,   features: [envoy-shared, app-listener-tls, config-push, service-router-envoy], installer: k3s }
+  - { suite: features/service-router-envoy,           environment: ubuntu-k3s,   features: [envoy, app-listener-tls, config-push, service-router-envoy], installer: k3s }
   - { suite: drivers/kubernetes/credential-drivers,   environment: ubuntu-k3s,   features: [secrets],                   installer: k3s }
   - { suite: drivers/kubernetes/credential-drivers,   environment: ubuntu-k3s,   features: [openbao, vault],            installer: k3s }
   - { suite: conformance,                             environment: ubuntu-k3s,   features: [external-driver],           installer: k3s, kubernetes_driver: true }
@@ -148,7 +148,7 @@ rows:
   - { suite: destructive/kubernetes-additional-ca,    environment: ubuntu-k3s,   features: [additional-ca, shared-supervisor], installer: k3s }
   - { suite: drivers/kubernetes/additional-ca,        environment: ubuntu-k3s,   features: [additional-ca, shared-supervisor], installer: k3s }
   - { suite: features/additional-ca,                  environment: ubuntu-k3s,   features: [additional-ca, shared-supervisor], installer: k3s }
-  - { suite: destructive/kubernetes-autoscaling,      environment: ubuntu-k3s,   features: [autoscaling, postgres],     installer: k3s }
+  - { suite: destructive/kubernetes-autoscaling,      environment: ubuntu-k3s,   features: [autoscaling, postgres, config-push], installer: k3s }
   - { suite: conformance,                             environment: ubuntu-k3s,   features: [ipv6, postgres, ha],        installer: k3s }
   - { suite: features/policy-dns-ipv6,                environment: ubuntu-k3s,   features: [ipv6, postgres, ha],        installer: k3s }
   - { suite: features/mcp-conformance,                environment: ubuntu-k3s,   features: [mcp-conformance],           installer: k3s }

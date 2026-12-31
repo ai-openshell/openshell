@@ -7,7 +7,7 @@ supervisors, PostgreSQL, mTLS and push configuration delivery.
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-autoscaling \
-  --environment ubuntu-k3s --feature autoscaling --feature postgres --installer k3s
+  --environment ubuntu-k3s --feature autoscaling --feature postgres --feature config-push --installer k3s
 ```
 
 The dedicated environment uses the same Kubernetes runtime as `ubuntu-k3s`.

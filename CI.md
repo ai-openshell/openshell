@@ -841,5 +841,5 @@ After building the local artifacts with `nix run .#build-artifacts`, run the sui
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite features/service-router-envoy --environment ubuntu-k3s --feature envoy-shared --feature app-listener-tls \
-  --installer k3s
+  --feature config-push --feature service-router-envoy --installer k3s
 ```

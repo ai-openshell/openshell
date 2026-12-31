@@ -70,7 +70,6 @@ in
         values = [
           (tmachineLib.chartValues "keda")
           (tmachineLib.chartValues "keda-e2e")
-          (tmachineLib.fixtureValues "config-push")
         ];
       };
       airgapImages = kedaImages;

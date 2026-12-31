@@ -11,7 +11,7 @@
   assemble,
   mkInputsDisk,
   applyFeature,
-  k3sInstaller,
+  deploymentHooks,
   tmachine,
   testRunnerUnwrapped,
 }:
@@ -165,7 +165,7 @@ rec {
       setup =
         lib.optionalAttrs (hooks != [ ]) { install = mergeHooks hooks; }
         // lib.optionalAttrs (imageHooks != [ ]) { images = mergeHooks imageHooks; }
-        // lib.optionalAttrs (deployments != [ ]) { k3s = k3sInstaller deployments; };
+        // lib.optionalAttrs (deployments != [ ]) { deployments = deploymentHooks deployments; };
     in
     assert lib.assertMsg (repeated == [ ]) "environment ${name} repeats features: ${toString repeated}";
     builtins.deepSeq [ helmOwners setup ] (

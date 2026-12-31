@@ -72,7 +72,7 @@ let
       testRunnerUnwrapped
       ;
     inherit (layers) mkInputsDisk applyFeature;
-    inherit (installerLib) k3sInstaller;
+    inherit (installerLib) deploymentHooks;
   };
   inherit (library) ansible mkTmachine;
 

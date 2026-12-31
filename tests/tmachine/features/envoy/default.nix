@@ -41,15 +41,8 @@ in
   k3s = {
     deployment = {
       tls = true;
-      fixtures = [ "service-router-pki" ];
-      inputs.openshell_service_router_envoy_image = "images/openshell-service-router-envoy-tmachine.tar";
       values = map tmachineLib.fixtureValues (
-        [ "app-listener" ]
-        ++ pkgs.lib.optional shared "app-listener-shared"
-        ++ [
-          "config-push"
-          "service-router-envoy"
-        ]
+        [ "app-listener" ] ++ pkgs.lib.optional shared "app-listener-shared"
       );
     };
     airgapImages = envoyGatewayImages;

@@ -335,7 +335,10 @@ Distro packages belong in the distro's package-manager layer (`packages.nix`): a
 
 ## Add an installer
 
-Follow `binaries` or `k3sInstaller` in [installers.nix](installers.nix).
+Follow `binaries` or `k3s` in [installers.nix](installers.nix).
+An installer uses its own playbooks unless it explicitly binds to a feature
+deployment with `deployment`. A custom installer named `k3s` keeps its own
+hook even when the environment includes Helm settings.
 For k3s, list Helm values in application order and exported variables. Keep
 playbooks for build artifacts and steps that depend on install order. Put
 pre-install fixtures and their pinned inputs in [features/](features/). Check that
