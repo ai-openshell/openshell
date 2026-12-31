@@ -48,6 +48,10 @@ regardless of how it was provisioned.
 | The test itself changes shared settings or disrupts a service | [Destructive](tests/suites/destructive/README.md) |
 | A real tool doing a realistic task, such as a build with `make` | [Workloads feature package](tests/suites/features/workloads/README.md) |
 
+When adding a [CI matrix](tests/suites/ci-matrix.yaml) row, see
+[How to read a matrix row](tests/tmachine/README.md#how-to-read-a-matrix-row)
+to choose the environment, features and installer for your suite.
+
 ### Sharing a gateway
 
 Conformance, driver and most feature tests share a gateway. Use `cx.name` for

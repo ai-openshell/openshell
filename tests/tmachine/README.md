@@ -4,6 +4,31 @@
 
 Run tmachine only in a trusted checkout: the working checkout supplies feature definitions and Ansible playbooks that run on your host with your permissions.
 
+## How to read a matrix row
+
+This [CI matrix](../suites/ci-matrix.yaml) row runs conformance against a highly available gateway:
+
+```yaml
+- suite: conformance
+  environment: ubuntu-k3s
+  features: [ipv6, postgres, ha]
+  installer: k3s
+```
+
+| Concept | What it selects | In this row |
+|---|---|---|
+| Base | Starting OS and runtime | Ubuntu 24.04 with K3s |
+| Environment | A base with optional default features | `ubuntu-k3s` uses the base directly |
+| Feature | A capability or setting that affects boot, installation, or both | `ipv6` configures networking, `postgres` supplies the database, and `ha` configures the gateway replicas and TLS |
+| Installer | How to install OpenShell | `k3s` deploys the Helm chart |
+| Suite | Which tests to run | `conformance` checks behavior shared across drivers |
+
+tmachine applies environment defaults first, then caller features in order. It
+rejects duplicate feature names and never selects fixtures implicitly. This row
+lists `postgres` because the gateway replicas share a database. Adding `ha` to
+`[ipv6, postgres]` changes the deployment while reusing the same boot media.
+See [Compose a k3s deployment](#compose-a-k3s-deployment) for override rules.
+
 ## How it works
 
 A test VM uses a read-only distro disk and up to two writable qcow2 overlays:
@@ -280,11 +305,9 @@ Implementation fields go beside `name` for universal features or inside the sele
 
 ### Compose a k3s deployment
 
-Use `--environment ubuntu-k3s --feature ipv6 --feature postgres --feature ha --installer k3s` for
-`features: [ipv6, postgres, ha]`. `postgres` supplies the database.
-[HA](features/ha.nix) configures TLS and Helm values. Selecting `ha` alone
-leaves the boot disk unchanged. If a preset supplies PostgreSQL, append only
-`ha` or another consumer of that fixture.
+To select the [example row](#how-to-read-a-matrix-row) from the runner, use
+`--environment ubuntu-k3s --feature ipv6 --feature postgres --feature ha --installer k3s`.
+If a preset already supplies PostgreSQL, omit `--feature postgres`.
 
 Set `k3s.deployment` on a feature to configure OpenShell after the guest is
 ready. These settings stay out of boot media. Only the `k3s` installer uses them.
