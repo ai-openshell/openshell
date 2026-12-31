@@ -9,7 +9,7 @@ The agent-root entry point is `.agents/agents/gator/run.sh`.
 - `gh` is authenticated on the host and has access to `ai-openshell/openshell`.
 - For `--harness codex`, `codex login` has created `auth.json` under `$CODEX_HOME`, or `$HOME/.codex` when `CODEX_HOME` is unset.
 - For `--harness codex`, local Codex auth must include an access token, refresh token, and account ID.
-- A Docker, Podman, or Kubernetes gateway is available. Local builds require
+- A Docker, Podman, VM, or Kubernetes gateway is available. Local builds require
   Docker or Podman; a prebuilt image does not require a local container engine.
 
 ## Usage
@@ -29,6 +29,25 @@ Without `--image`, the launcher builds and tags an image for each invocation,
 but task-only or supervision-setting changes reuse identical tooling build
 inputs. Docker and Podman builds use the gateway's engine; an explicit
 `CONTAINER_ENGINE` must match it.
+
+## VM image delivery
+
+A VM gateway resolves the built image from the Docker or Podman engine on the
+gateway host. The driver reads Docker when it responds and Podman otherwise, so
+the launcher builds into that engine. It refuses a `CONTAINER_ENGINE` that
+names the other one, because the driver would not find the image.
+
+As with the Docker and Podman drivers, the launcher cannot ask the gateway which
+engine endpoint it reads, so it assumes both use the same one. If the gateway
+host cannot share a local engine with the launcher, or either side redirects its
+endpoint (for example `DOCKER_HOST`, `CONTAINER_HOST`, or a non-default
+context), the sandbox fails after provider setup because the driver never sees
+the image. Use `--image` with a digest-pinned registry reference, or
+`--publish-image`. Neither needs a local engine to match. The VM guest must
+provide `/dev/stdin`. VM drivers that predate
+[ai-openshell/desktop#48](https://github.com/ai-openshell/desktop/pull/48) omit
+it, so the in-sandbox supervisor falls back to `/proc/self/fd/0` as a
+temporary workaround.
 
 ## Kubernetes image delivery
 

@@ -14,7 +14,7 @@ prepare_agent_image_transport() {
       puts drivers.first
     ')" || fail "gateway '$GATEWAY' did not report exactly one compute driver"
     case "$GATEWAY_DRIVER" in
-        docker|podman|kubernetes) ;;
+        docker|podman|kubernetes|vm) ;;
         *) fail "unsupported agent compute driver: $GATEWAY_DRIVER" ;;
     esac
 
@@ -46,19 +46,40 @@ prepare_agent_image_transport() {
         local registry="${PUBLISH_IMAGE%%/*}"
         [[ "$registry" == localhost || "$registry" == *.* || "$registry" == *:* ]] || fail "--publish-image requires an explicit registry hostname (use docker.io for Docker Hub)"
         IMAGE_MODE=registry
-        if [[ "$GATEWAY_DRIVER" == kubernetes ]]; then
+        if [[ "$GATEWAY_DRIVER" == kubernetes || "$GATEWAY_DRIVER" == vm ]]; then
             # Registry builds may use either local engine, independently of the
-            # engine used to host the remote Kubernetes cluster.
+            # engine hosting the cluster or the engine the VM driver reads.
             source "$ROOT_DIR/tasks/scripts/container-engine.sh"
         else
             set_agent_build_engine "$GATEWAY_DRIVER"
         fi
     elif [[ "$GATEWAY_DRIVER" == kubernetes ]]; then
         fail "Kubernetes needs --image REGISTRY/REPOSITORY@sha256:DIGEST, --k3d-cluster NAME, or --publish-image REGISTRY/REPOSITORY:TAG"
+    elif [[ "$GATEWAY_DRIVER" == vm ]]; then
+        IMAGE_MODE=engine
+        # Build where the VM driver looks first: Docker when it responds,
+        # otherwise Podman. Like the Docker and Podman drivers, the launcher
+        # cannot see which endpoint the gateway itself reads.
+        local vm_engine
+        vm_engine="$(vm_image_engine)" || fail "a VM gateway needs a running Docker or Podman engine to build locally; use --image REGISTRY/REPOSITORY@sha256:DIGEST or --publish-image REGISTRY/REPOSITORY:TAG"
+        set_agent_build_engine "$vm_engine"
     else
         IMAGE_MODE=engine
         set_agent_build_engine "$GATEWAY_DRIVER"
     fi
+}
+
+# Print the engine whose image store the VM driver searches for local images,
+# in the driver's order: Docker if it responds, then Podman.
+vm_image_engine() {
+    local engine
+    for engine in docker podman; do
+        if command -v "$engine" >/dev/null 2>&1 && "$engine" info >/dev/null 2>&1; then
+            printf '%s' "$engine"
+            return 0
+        fi
+    done
+    return 1
 }
 
 set_agent_build_engine() {
