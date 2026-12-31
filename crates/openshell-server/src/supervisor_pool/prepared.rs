@@ -32,6 +32,18 @@ struct ClaimLink {
     decision: LaunchDecision,
 }
 
+fn owns_preparation(owner: &OwnerPayload, preparation: &AssignmentPayload) -> bool {
+    let bootstrap_epoch = preparation.prepared_epoch;
+    owner.phase == OwnerPhase::Granted
+        && owner.sandbox_id.is_empty()
+        && owner.generation == preparation.generation
+        && owner.auth_epoch == bootstrap_epoch
+        && owner.workspace.as_deref()
+            == preparation
+                .workspace_scoped
+                .then_some(preparation.workspace.as_str())
+}
+
 impl SupervisorPool {
     pub(super) async fn warm_claim_for_launch(
         &self,
@@ -153,7 +165,7 @@ impl SupervisorPool {
                     .map_err(|e| e.to_string())?;
                 if let Some(record) = record
                     && record.payload.workspace == workspace
-                    && record.payload.dedicated == self.dedicated
+                    && self.matches_topology(&record.payload)
                 {
                     if record.payload.phase == RecordPhase::Retired {
                         return Ok(WarmClaimReservation::Unavailable);
@@ -231,6 +243,7 @@ impl SupervisorPool {
                 || payload.dedicated != self.dedicated
                 || !(payload.phase == RecordPhase::Retired
                     || (payload.phase == RecordPhase::Published
+                        && self.matches_topology(payload)
                         && !payload.claim_handle.is_empty()))
             {
                 continue;
@@ -355,6 +368,7 @@ impl SupervisorPool {
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or("warm claim disappeared")?;
+            // A topology change fences activation, but the old claim still needs cleanup.
             if record.payload.workspace != workspace || record.payload.dedicated != self.dedicated {
                 return Err("warm claim cancellation scope mismatch".into());
             }
@@ -431,7 +445,7 @@ impl SupervisorPool {
             return Ok(None);
         };
         let payload = &record.payload;
-        if payload.workspace != workspace || payload.dedicated != self.dedicated {
+        if payload.workspace != workspace || !self.matches_topology(payload) {
             return Err("runtime belongs to another workspace or supervisor topology".into());
         }
         if payload.phase != RecordPhase::Published {
@@ -458,7 +472,7 @@ impl SupervisorPool {
             .map_err(|e| e.to_string())?
             .ok_or("warm claim has no preparation")?;
         if record.payload.workspace != workspace
-            || record.payload.dedicated != self.dedicated
+            || !self.matches_topology(&record.payload)
             || record.payload.phase != RecordPhase::Published
             || record.payload.claim_handle.is_empty()
         {
@@ -585,7 +599,7 @@ impl SupervisorPool {
             .map_err(|e| e.to_string())?
             .ok_or("warm claim has no preparation")?;
         if record.payload.workspace != workspace
-            || record.payload.dedicated != self.dedicated
+            || !self.matches_topology(&record.payload)
             || record.payload.phase != RecordPhase::Published
         {
             return Err("warm preparation is unavailable".into());
@@ -891,7 +905,7 @@ impl SupervisorPool {
         let mut runtimes = Vec::new();
         for record in records.iter().filter(|record| {
             record.payload.prepared
-                && record.payload.dedicated == self.dedicated
+                && self.matches_topology(&record.payload)
                 && record.payload.workspace == workspace
                 && record.payload.phase == RecordPhase::Published
         }) {
@@ -909,12 +923,7 @@ impl SupervisorPool {
                 .map_err(|e| e.to_string())?;
             let owner = owners
                 .get(&payload.route)
-                .filter(|owner| {
-                    owner.payload.phase == OwnerPhase::Granted
-                        && owner.payload.sandbox_id.is_empty()
-                        && owner.payload.generation == payload.generation
-                        && owner.payload.auth_epoch == payload.prepared_epoch
-                })
+                .filter(|owner| owns_preparation(&owner.payload, payload))
                 .map(|owner| PreparedRuntimeOwner {
                     member_id: owner.payload.member_id.clone(),
                     process_id: owner.payload.process_id.clone(),
@@ -1096,6 +1105,7 @@ impl SupervisorPool {
                     pool_id: Some(retirement.pool_id.clone()),
                     claim_operation_id: None,
                     member_id: None,
+                    workspace_scoped: self.controller.members_bound_to_workspaces(),
                 };
                 match self
                     .store
@@ -1182,8 +1192,7 @@ impl SupervisorPool {
             .await
             .map_err(|e| e.to_string())?
             .ok_or("the runtime has no durable preparation")?;
-        if record.payload.dedicated != self.dedicated
-            || record.payload.phase != RecordPhase::Published
+        if !self.matches_topology(&record.payload) || record.payload.phase != RecordPhase::Published
         {
             return Err("the runtime preparation has not been admitted".into());
         }
@@ -1259,11 +1268,7 @@ impl SupervisorPool {
                 return Err("the prepared runtime has no reserved supervisor".into());
             };
             let members = self.live_members().await.map_err(|e| e.to_string())?;
-            if owner.payload.phase != OwnerPhase::Granted
-                || !owner.payload.sandbox_id.is_empty()
-                || owner.payload.generation != assignment.generation
-                || owner.payload.auth_epoch != launch_epoch
-                || record.payload.prepared_epoch != launch_epoch
+            if !owns_preparation(&owner.payload, &record.payload)
                 || !owner_alive(&owner.payload, &members)
             {
                 return Err(

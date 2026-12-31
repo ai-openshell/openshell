@@ -2026,6 +2026,81 @@ async fn abandoned_claim_cleanup_preserves_a_newer_launch() {
 }
 
 #[tokio::test]
+async fn pending_warm_claim_cannot_cross_workspace_supervisor_topologies() {
+    for workspace_scoped in [false, true] {
+        let fixture = Fixture::new().await;
+        // Both processes are still live during a rolling gateway upgrade.
+        fixture.member("m1", "p1", false).await;
+        fixture
+            .workspace_member(Some("default"), "default/m2", "p2", false)
+            .await;
+        fixture
+            .sandbox("sandbox-a", "generation-1", SandboxPhase::Provisioning)
+            .await;
+        let pool = fixture.replica("gateway-a");
+        let restarted = fixture.replica("gateway-restarted");
+        if workspace_scoped {
+            pool.controller.bind_members_to_workspaces();
+        } else {
+            restarted.controller.bind_members_to_workspaces();
+        }
+        let prepared = preparation(&fixture, "rt-prepared-0123456789").await;
+        pool.prepare_runtime(prepared.clone()).await.unwrap();
+        let route = &prepared.registration.route;
+        let intent = claim_intent(&prepared, "sandbox-a");
+        pool.record_warm_claim("default", intent.clone())
+            .await
+            .unwrap();
+        assert!(inventory(&pool, &prepared).await.owner.unwrap().available);
+        let original = fixture.identity("sandbox-a").await;
+        assert!(
+            restarted
+                .activate_runtime(activation(&prepared, "sandbox-a"))
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.identity("sandbox-a").await, original);
+        assert!(restarted.prepare_runtime(prepared.clone()).await.is_err());
+        assert!(
+            restarted
+                .runtime_assignment("default", route)
+                .await
+                .is_err()
+        );
+        assert!(
+            restarted
+                .warm_claim_for_launch(claim_lookup(&intent))
+                .await
+                .is_err()
+        );
+        assert!(
+            restarted
+                .reserve_warm_claim("default", intent)
+                .await
+                .is_err()
+        );
+        assert!(
+            restarted
+                .prepared_runtimes("default", vec![route.clone()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let scope = ("default".to_string(), "test-pool".to_string());
+        let claims = restarted
+            .pending_warm_claims(vec![scope.clone()], Some(route.clone()))
+            .await
+            .unwrap()
+            .remove(&scope)
+            .unwrap()
+            .unwrap();
+        assert!(claims.pending.is_empty());
+        assert!(restarted.cancel_warm_claim("default", route).await.unwrap());
+        assert!(pool.warm_claim("default", route).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn warm_claim_journal_survives_restart_activation_and_collects_on_retirement() {
     let (fixture, pool, prepared) = setup().await;
     let route = &prepared.registration.route;

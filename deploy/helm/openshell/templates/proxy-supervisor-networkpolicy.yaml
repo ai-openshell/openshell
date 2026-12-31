@@ -1,5 +1,6 @@
 {{/* SPDX-License-Identifier: Apache-2.0 */}}
-{{- if and (include "openshell.proxyEnabled" .) .Values.networkPolicy.enabled .Values.proxy.networkPolicy.enabled }}
+{{/* Workspace pools need an ingress rule in each driver-managed namespace. */}}
+{{- if and (include "openshell.proxyEnabled" .) .Values.networkPolicy.enabled .Values.proxy.networkPolicy.enabled (not (include "openshell.supervisorWorkspaceTopology" .)) }}
 {{- $app := include "openshell.appListenerConfig" . | fromYaml }}
 {{- $appPort := get $app "port" | default 8443 }}
 apiVersion: networking.k8s.io/v1

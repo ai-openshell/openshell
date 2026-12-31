@@ -41,6 +41,9 @@ impl openshell_core::proto::supervisor_host::v1::supervisor_host_server::Supervi
             expires_at: i64::MAX,
             node: None,
             pod_uid: None,
+            workspace: None,
+            pod_name: None,
+            pod_ip: None,
         };
         let (_, stream) = self
             .0

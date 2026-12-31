@@ -78,17 +78,17 @@ app.kubernetes.io/component: proxy
 {{- end -}}
 
 {{- define "openshell.proxySupervisorSelectorLabels" -}}
-{{- if include "openshell.supervisorEnabled" . -}}
+{{- if include "openshell.supervisorChartWorkloadEnabled" . -}}
 {{- include "openshell.supervisorSelectorLabels" . -}}
 {{- else -}}
 {{- $kubernetes := include "openshell.effectiveKubernetesConfig" . | fromYaml -}}
-openshell.ai/component: supervisor
+openshell.ai/component: {{ ternary "workspace-supervisor" "supervisor" (eq (get $kubernetes "supervisor_topology") "workspace") }}
 openshell.ai/gateway-id: {{ get $kubernetes "gateway_id" | quote }}
 {{- end -}}
 {{- end -}}
 
 {{- define "openshell.proxySupervisorNamespaces" -}}
-{{- if include "openshell.supervisorEnabled" . -}}
+{{- if include "openshell.supervisorChartWorkloadEnabled" . -}}
 matchLabels:
   kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
 {{- else -}}

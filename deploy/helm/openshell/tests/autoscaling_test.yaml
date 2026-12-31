@@ -78,6 +78,23 @@ tests:
             value: 1
             periodSeconds: 120
 
+  - it: autoscales the gateway and leaves workspace pools under driver control
+    template: templates/autoscaling.yaml
+    values:
+      - ../ci/values-autoscaling.yaml
+      - ../ci/values-supervisor-workspace.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: HorizontalPodAutoscaler
+      - equal:
+          path: spec.scaleTargetRef
+          value:
+            apiVersion: apps/v1
+            kind: Deployment
+            name: openshell
+
   - it: omits spec.replicas from the Deployment when autoscaling is enabled
     template: templates/deployment.yaml
     values:

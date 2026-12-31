@@ -34,11 +34,21 @@ pub fn application_ip_allowed(ip: std::net::IpAddr) -> bool {
         }
 }
 
+pub(super) fn listener_matches_runtime(host: &str, runtime: &str) -> bool {
+    let Ok(address) = runtime.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    address.port() != 0
+        && application_ip_allowed(address.ip())
+        && host.parse::<std::net::IpAddr>() == Ok(address.ip())
+}
+
 pub async fn register(
     state: &ServerState,
     hello: &HostHello,
+    workspace: Option<&str>,
 ) -> Result<Option<AppListenerEndpoint>, Status> {
-    if let Some(endpoint) = cached(state, hello).await? {
+    if let Some(endpoint) = cached(state, hello, workspace).await? {
         return Ok(Some(endpoint));
     }
     if !listener_confirmed(state, hello) {
@@ -71,6 +81,7 @@ pub async fn register(
 pub async fn cached(
     state: &ServerState,
     hello: &HostHello,
+    workspace: Option<&str>,
 ) -> Result<Option<AppListenerEndpoint>, Status> {
     if !state.config.supervisor_app_listener.enabled {
         return Ok(None);
@@ -79,6 +90,16 @@ pub async fn cached(
         .member
         .as_ref()
         .ok_or_else(|| Status::failed_precondition("pool member missing"))?;
+    // The controller has checked this ID and runtime IP against the Pod.
+    // Use the authenticated workspace for both new and resumed registrations.
+    if let Some(workspace) = workspace
+        && !member
+            .member_id
+            .split_once('/')
+            .is_some_and(|(scope, pod)| scope == workspace && !pod.is_empty() && !pod.contains('/'))
+    {
+        return Err(Status::failed_precondition("supervisor workspace mismatch"));
+    }
     let cached = state
         .store
         .get(MEMBER_OBJECT_TYPE, &member_object_id(&member.member_id))
@@ -88,6 +109,9 @@ pub async fn cached(
         let cached: MemberPayload = serde_json::from_slice(&record.payload)
             .map_err(|_| Status::internal("invalid supervisor member record"))?;
         if (&cached.member_id, &cached.process_id) == (&member.member_id, &hello.instance_id) {
+            if cached.workspace.as_deref() != workspace {
+                return Err(Status::failed_precondition("supervisor workspace changed"));
+            }
             if cached.runtime_address != member.runtime_address {
                 return Err(Status::failed_precondition(
                     "supervisor process changed runtime address",
@@ -97,7 +121,7 @@ pub async fn cached(
                 && endpoint.port != 0
                 && (hello.app_listener_port == 0 || hello.app_listener_port == endpoint.port)
                 && endpoint.port == u32::from(state.config.supervisor_app_listener.port)
-                && endpoint.host.parse().is_ok_and(application_ip_allowed)
+                && listener_matches_runtime(&endpoint.host, &member.runtime_address)
             {
                 return Ok(Some(endpoint));
             }
@@ -110,7 +134,7 @@ pub async fn endpoint(
     store: &Store,
     sandbox: &openshell_core::proto::Sandbox,
 ) -> Result<Option<ApplicationAttachment>, Status> {
-    use openshell_core::ObjectId as _;
+    use openshell_core::{ObjectId as _, ObjectWorkspace as _};
     let identity = sandbox
         .metadata
         .as_ref()
@@ -146,7 +170,14 @@ pub async fn endpoint(
     };
     let member: MemberPayload = serde_json::from_slice(&member.payload)
         .map_err(|_| Status::internal("invalid supervisor member record"))?;
-    if member.process_id != owner.process_id {
+    if member.member_id != owner.member_id
+        || member.process_id != owner.process_id
+        || member.workspace != owner.workspace
+        || owner
+            .workspace
+            .as_deref()
+            .is_some_and(|workspace| workspace != sandbox.object_workspace())
+    {
         return Ok(None);
     }
     Ok(member.app_endpoint.map(|endpoint| ApplicationAttachment {

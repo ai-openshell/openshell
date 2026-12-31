@@ -46,7 +46,7 @@ pub use controller::{
     HostCredentialVerifier, HostIdentity, InstanceOwner, MemberReport, MemberView,
     ObservedInstance, POOL_HEARTBEAT_INTERVAL, POOL_RECOVERY_TIMEOUT_RANGE,
     POOL_RECOVERY_TIMEOUT_SECS, PoolView, SUPERVISOR_IDENTITY_TOKEN_AUDIENCE, SupervisorCredential,
-    SupervisorHostController, VerifiedHostIdentity,
+    SupervisorHostController, VerifiedHostIdentity, WorkspaceCredentialMinter,
 };
 pub use coordinator::{
     ActivationRequest, InstancePlacement, InstanceSupervision, LaunchError, PendingWarmClaim,
@@ -54,6 +54,7 @@ pub use coordinator::{
     PreparationRetirement, PreparationRevision, PreparedRuntime, PreparedRuntimeOwner,
     RecoverableInstance, RecoveryBaseline, RecoveryOutcome, SharedSupervision, WarmClaimIntent,
     WarmClaimInventories, WarmClaimInventory, WarmClaimLookup, WarmClaimReservation,
+    is_workspace_member_refusal, workspace_member_refusal,
 };
 pub use credential::deliver_credentials;
 /// Recovery deadlines, in seconds, a supervisor may offer a sandbox runtime.

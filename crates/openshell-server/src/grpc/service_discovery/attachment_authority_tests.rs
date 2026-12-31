@@ -48,7 +48,7 @@ async fn host_registration_uses_advertised_ip_and_configured_listener_port() {
         accept(&state, &owner, &report).await.unwrap_err().code(),
         tonic::Code::FailedPrecondition
     );
-    let endpoint = crate::supervisor_pool::app_registration::register(&state, &hello())
+    let endpoint = crate::supervisor_pool::app_registration::register(&state, &hello(), None)
         .await
         .unwrap()
         .unwrap();
@@ -81,7 +81,7 @@ async fn host_registration_requires_a_usable_runtime_address() {
         let mut greeting = hello();
         greeting.member.as_mut().unwrap().runtime_address = address.into();
         assert_eq!(
-            crate::supervisor_pool::app_registration::register(&state, &greeting)
+            crate::supervisor_pool::app_registration::register(&state, &greeting, None)
                 .await
                 .unwrap_err()
                 .code(),
@@ -92,7 +92,7 @@ async fn host_registration_requires_a_usable_runtime_address() {
     for (address, ip) in [("[fd00::7]:5500", "fd00::7"), ("10.0.0.8:5500", "10.0.0.8")] {
         let mut greeting = hello();
         greeting.member.as_mut().unwrap().runtime_address = address.into();
-        let endpoint = crate::supervisor_pool::app_registration::register(&state, &greeting)
+        let endpoint = crate::supervisor_pool::app_registration::register(&state, &greeting, None)
             .await
             .unwrap()
             .unwrap();
@@ -152,7 +152,7 @@ async fn same_host_process_reconnect_preserves_address_and_replacement_registers
     accept(&state, &owner, &report).await.unwrap();
     let mut greeting = hello();
     greeting.connection_epoch = 2;
-    crate::supervisor_pool::app_registration::register(&state, &greeting)
+    crate::supervisor_pool::app_registration::register(&state, &greeting, None)
         .await
         .unwrap();
     let owners = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL);
@@ -181,20 +181,20 @@ async fn same_host_process_reconnect_preserves_address_and_replacement_registers
     );
     greeting.member.as_mut().unwrap().runtime_address = "10.0.9.10:5500".into();
     assert_eq!(
-        crate::supervisor_pool::app_registration::register(&state, &greeting)
+        crate::supervisor_pool::app_registration::register(&state, &greeting, None)
             .await
             .unwrap_err()
             .code(),
         tonic::Code::FailedPrecondition
     );
     greeting.instance_id = "replacement-process".into();
-    let replacement = crate::supervisor_pool::app_registration::register(&state, &greeting)
+    let replacement = crate::supervisor_pool::app_registration::register(&state, &greeting, None)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(replacement.host, "10.0.9.10");
     // Deriving a replacement endpoint does not overwrite the old process's record.
-    let original = crate::supervisor_pool::app_registration::cached(&state, &hello())
+    let original = crate::supervisor_pool::app_registration::cached(&state, &hello(), None)
         .await
         .unwrap()
         .unwrap();
@@ -276,7 +276,7 @@ async fn a_disabled_app_listener_does_not_register_host_endpoints() {
         .supervisor_app_listener
         .enabled = false;
     assert!(
-        crate::supervisor_pool::app_registration::register(&state, &hello())
+        crate::supervisor_pool::app_registration::register(&state, &hello(), None)
             .await
             .unwrap()
             .is_none()

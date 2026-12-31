@@ -117,13 +117,13 @@ fullname to `openshell` so that this issuer name is predictable. For an existing
 installation that already uses cert-manager PKI, use its actual issuer name and
 fullname.
 
-The wildcard Secret is mounted on supervisors, so create it in the namespace
-where they run. Dedicated supervisors run in `server.sandboxNamespace`, which
-defaults to the release namespace. If you set a different sandbox namespace,
-create the `openshell-apps` Certificate there. In managed or operator workspace
-mode, the driver copies the Secret from the sandbox namespace into each
-workspace namespace. Shared supervisors run in the release namespace. The router
-client Secret always belongs in the release namespace.
+For dedicated supervisors, provision the wildcard TLS Secret in each namespace
+where supervisor Pods run. For workspace pools, create the `openshell-apps`
+Certificate in `server.sandboxNamespace`, which defaults to the release namespace.
+The driver copies the Secret into each managed workspace namespace when it
+reconciles the pool. For gateway and node pools, create the Certificate in the
+release namespace. The router client Secret always belongs in the release
+namespace.
 
 The router receives a separate
 client certificate and the public gateway CA. Discovery certificates follow the
@@ -212,16 +212,19 @@ gatewayConfig:
     supervisor_topology: gateway
 ```
 
-Use `supervisor_topology: node` for a shared supervisor on each node. The
-discovery credentials, service URLs, and Gateway API configuration are the same
-for all three choices.
+Use `supervisor_topology: node` for a shared supervisor on each node. For a
+pool in each workspace, set `supervisor_topology: workspace` and
+`workspace_mode: managed` together. All topologies use the same discovery
+credentials, service URLs, and Gateway API configuration.
 
-The chart allows proxy access to shared supervisors in the release namespace and
-to dedicated listeners in the configured sandbox namespace. If dedicated
-supervisors run in managed or operator workspace namespaces, add ingress
-policies there allowing proxy Pods from the OpenShell release namespace to
-reach the app-listener port. The examples on this page use the default shared
-workspace namespace, independently of the supervisor topology.
+The chart allows proxy access to gateway and node pools in the release
+namespace and to dedicated listeners in the configured sandbox namespace.
+For workspace pools, the proxy egress policy selects this gateway's
+`openshell.ai/component=workspace-supervisor` Pods in managed namespaces.
+Add an ingress policy in each workspace namespace that allows proxy Pods
+from the OpenShell release namespace to reach the app-listener port.
+Dedicated supervisors in managed or operator namespaces need the same
+ingress rule.
 
 ### Install and verify the Gateway
 

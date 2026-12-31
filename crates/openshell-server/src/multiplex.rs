@@ -4520,6 +4520,9 @@ mod tests {
                     expires_at: i64::MAX,
                     node: None,
                     pod_uid: None,
+                    workspace: None,
+                    pod_name: None,
+                    pod_ip: None,
                 },
             });
             let supervisor_chain = || {

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# CI overlay: supervise new sandbox generations with one shared supervisor
+# pool per managed workspace namespace.
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    workspace_mode: managed
+    supervisor_topology: workspace
+
+supervisor:
+  replicas: 2
+  recoveryTimeoutSeconds: 60
