@@ -2247,12 +2247,20 @@ enum SandboxTemplateCommands {
         image: Option<String>,
 
         /// CPU limit for sandboxes created from this template (for example: 500m, 1, 2.5).
-        #[arg(long)]
+        #[arg(long, visible_alias = "cpu-limit")]
         cpu: Option<String>,
 
-        /// Memory limit for sandboxes created from this template (for example: 512Mi, 4Gi, 8G).
+        /// CPU reserved for scheduling, at most the CPU limit. Defaults to the CPU limit.
         #[arg(long)]
+        cpu_request: Option<String>,
+
+        /// Memory limit for sandboxes created from this template (for example: 512Mi, 4Gi, 8G).
+        #[arg(long, visible_alias = "memory-limit")]
         memory: Option<String>,
+
+        /// Memory reserved for scheduling, at most the memory limit. Defaults to the memory limit.
+        #[arg(long)]
+        memory_request: Option<String>,
 
         /// Request GPU resources for sandboxes created from this template.
         ///
@@ -3028,7 +3036,7 @@ fn main() -> Result<()> {
 #[cfg(not(target_os = "windows"))]
 #[tokio::main]
 async fn main() -> Result<()> {
-    run_async().await
+    Box::pin(run_async()).await
 }
 
 #[cfg(target_os = "windows")]
@@ -4252,7 +4260,9 @@ async fn run_async() -> Result<()> {
                                 name,
                                 image,
                                 cpu,
+                                cpu_request,
                                 memory,
+                                memory_request,
                                 gpu,
                                 driver_config_json,
                                 ready_within,
@@ -4273,8 +4283,12 @@ async fn run_async() -> Result<()> {
                                     endpoint,
                                     &name,
                                     image.as_deref(),
-                                    cpu.as_deref(),
-                                    memory.as_deref(),
+                                    run::TemplateQuantities {
+                                        cpu: cpu.as_deref(),
+                                        cpu_request: cpu_request.as_deref(),
+                                        memory: memory.as_deref(),
+                                        memory_request: memory_request.as_deref(),
+                                    },
                                     gpu_requirements,
                                     driver_config_json.as_deref(),
                                     ready_within.as_deref(),
@@ -7618,9 +7632,13 @@ mod tests {
             "gpu-kata",
             "--image",
             "registry.example.com/agent:latest",
-            "--cpu",
+            "--cpu-request",
+            "500m",
+            "--cpu-limit",
             "2",
-            "--memory",
+            "--memory-request",
+            "1Gi",
+            "--memory-limit",
             "4Gi",
             "--gpu",
             "1",
@@ -7649,7 +7667,9 @@ mod tests {
                         name,
                         image,
                         cpu,
+                        cpu_request,
                         memory,
+                        memory_request,
                         gpu,
                         driver_config_json,
                         ready_within,
@@ -7665,7 +7685,9 @@ mod tests {
                 assert_eq!(name, "gpu-kata");
                 assert_eq!(image.as_deref(), Some("registry.example.com/agent:latest"));
                 assert_eq!(cpu.as_deref(), Some("2"));
+                assert_eq!(cpu_request.as_deref(), Some("500m"));
                 assert_eq!(memory.as_deref(), Some("4Gi"));
+                assert_eq!(memory_request.as_deref(), Some("1Gi"));
                 assert_eq!(gpu, Some(GpuCliRequest::Count(1)));
                 assert_eq!(driver_config_json.as_deref(), Some(json));
                 assert_eq!(ready_within.as_deref(), Some("5m"));

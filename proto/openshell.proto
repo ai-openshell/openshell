@@ -1377,14 +1377,18 @@ message SandboxWorkloadConfig {
 }
 
 message SandboxResources {
-  // Portable CPU quantity, for example "500m" or "2".
+  // Portable CPU limit, for example "500m" or "2".
   string cpu = 1;
-  // Portable memory quantity, for example "512Mi" or "2Gi".
+  // Portable memory limit, for example "512Mi" or "2Gi".
   string memory = 2;
   // GPU requirements for the sandbox workload. Presence indicates a GPU
   // request. When count is omitted, the request uses the selected driver's
   // default GPU assignment behavior.
   GpuResourceRequirements gpu = 3;
+  // CPU reserved for scheduling, at most `cpu`. Empty reserves `cpu`.
+  string cpu_request = 4;
+  // Memory reserved for scheduling, at most `memory`. Empty reserves `memory`.
+  string memory_request = 5;
 }
 
 message SandboxServiceLevel {

@@ -4576,13 +4576,21 @@ fn sandbox_detail_to_json(
     Ok(value)
 }
 
+/// CPU and memory flags for a sandbox template.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TemplateQuantities<'a> {
+    pub cpu: Option<&'a str>,
+    pub cpu_request: Option<&'a str>,
+    pub memory: Option<&'a str>,
+    pub memory_request: Option<&'a str>,
+}
+
 #[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
 pub async fn sandbox_template_create(
     server: &str,
     name: &str,
     image: Option<&str>,
-    cpu: Option<&str>,
-    memory: Option<&str>,
+    quantities: TemplateQuantities<'_>,
     gpu_requirements: Option<GpuResourceRequirements>,
     driver_config_json: Option<&str>,
     ready_within: Option<&str>,
@@ -4595,21 +4603,26 @@ pub async fn sandbox_template_create(
     tls: &TlsOptions,
     suppress_credential_warnings: bool,
 ) -> Result<()> {
-    let resources = if cpu.is_some() || memory.is_some() || gpu_requirements.is_some() {
-        Some(SandboxResources {
-            cpu: cpu
-                .map(validate_cpu_quantity)
-                .transpose()?
-                .unwrap_or_default(),
-            memory: memory
-                .map(validate_memory_quantity)
-                .transpose()?
-                .unwrap_or_default(),
-            gpu: gpu_requirements,
-        })
-    } else {
-        None
+    let cpu = |value: Option<&str>| -> Result<String> {
+        Ok(value
+            .map(validate_cpu_quantity)
+            .transpose()?
+            .unwrap_or_default())
     };
+    let memory = |value: Option<&str>| -> Result<String> {
+        Ok(value
+            .map(validate_memory_quantity)
+            .transpose()?
+            .unwrap_or_default())
+    };
+    let resources = SandboxResources {
+        cpu: cpu(quantities.cpu)?,
+        memory: memory(quantities.memory)?,
+        gpu: gpu_requirements,
+        cpu_request: cpu(quantities.cpu_request)?,
+        memory_request: memory(quantities.memory_request)?,
+    };
+    let resources = (resources != SandboxResources::default()).then_some(resources);
     let driver_config = driver_config_json
         .map(parse_driver_config_json)
         .transpose()?;
@@ -4881,12 +4894,15 @@ fn sandbox_template_to_json(template: &SandboxWorkloadTemplate) -> serde_json::V
             }
             if let Some(resources) = &workload.resources {
                 let mut resources_json = serde_json::Map::new();
-                if !resources.cpu.is_empty() {
-                    resources_json.insert("cpu".to_string(), serde_json::json!(resources.cpu));
-                }
-                if !resources.memory.is_empty() {
-                    resources_json
-                        .insert("memory".to_string(), serde_json::json!(resources.memory));
+                for (name, quantity) in [
+                    ("cpu", &resources.cpu),
+                    ("cpu_request", &resources.cpu_request),
+                    ("memory", &resources.memory),
+                    ("memory_request", &resources.memory_request),
+                ] {
+                    if !quantity.is_empty() {
+                        resources_json.insert(name.to_string(), serde_json::json!(quantity));
+                    }
                 }
                 if let Some(gpu) = &resources.gpu {
                     let value = gpu
@@ -4985,11 +5001,21 @@ fn print_sandbox_template_detail(template: &SandboxWorkloadTemplate) {
                 "CPU:".dimmed(),
                 non_empty_or(&resources.cpu, "<default>")
             );
+            if !resources.cpu_request.is_empty() {
+                println!("  {} {}", "CPU request:".dimmed(), resources.cpu_request);
+            }
             println!(
                 "  {} {}",
                 "Memory:".dimmed(),
                 non_empty_or(&resources.memory, "<default>")
             );
+            if !resources.memory_request.is_empty() {
+                println!(
+                    "  {} {}",
+                    "Memory request:".dimmed(),
+                    resources.memory_request
+                );
+            }
             println!(
                 "  {} {}",
                 "GPU:".dimmed(),
@@ -10970,6 +10996,43 @@ mod tests {
         let json = super::sandbox_template_to_json(&template);
 
         assert_eq!(json["resources"]["gpu"], 2);
+    }
+
+    #[test]
+    fn sandbox_template_to_json_includes_requests_only_when_set() {
+        let template = |resources| SandboxWorkloadTemplate {
+            spec: Some(SandboxWorkloadTemplateSpec {
+                workload: Some(SandboxWorkloadConfig {
+                    resources: Some(resources),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let json = super::sandbox_template_to_json(&template(SandboxResources {
+            cpu: "1".to_string(),
+            cpu_request: "250m".to_string(),
+            memory: "512Mi".to_string(),
+            memory_request: "256Mi".to_string(),
+            ..Default::default()
+        }));
+        assert_eq!(
+            json["resources"],
+            serde_json::json!({
+                "cpu": "1",
+                "cpu_request": "250m",
+                "memory": "512Mi",
+                "memory_request": "256Mi",
+            })
+        );
+
+        let json = super::sandbox_template_to_json(&template(SandboxResources {
+            cpu: "1".to_string(),
+            ..Default::default()
+        }));
+        assert_eq!(json["resources"], serde_json::json!({ "cpu": "1" }));
     }
 
     #[test]

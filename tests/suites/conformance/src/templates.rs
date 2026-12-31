@@ -62,6 +62,7 @@ async fn sandbox_from_template_uses_its_workload(cx: &mut Context) -> testkit::R
         resources: Some(SandboxResources {
             cpu: "500m".to_string(),
             memory: "512Mi".to_string(),
+            cpu_request: "250m".to_string(),
             ..SandboxResources::default()
         }),
         ..SandboxWorkloadConfig::default()
@@ -87,10 +88,12 @@ async fn sandbox_from_template_uses_its_workload(cx: &mut Context) -> testkit::R
     testkit::ensure!(
         stored_workload.environment == workload.environment
             && resources.cpu == sent.cpu
+            && resources.cpu_request == sent.cpu_request
             && resources.memory == sent.memory,
-        "template get returned workload {stored_workload:?}; expected environment {:?}, cpu {:?}, memory {:?}",
+        "template get returned workload {stored_workload:?}; expected environment {:?}, cpu {:?}, cpu request {:?}, memory {:?}",
         workload.environment,
         sent.cpu,
+        sent.cpu_request,
         sent.memory
     );
 

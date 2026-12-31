@@ -2103,35 +2103,96 @@ fn template_gpu_requirements(resources: &SandboxResources) -> Option<ResourceReq
 }
 
 fn template_resource_struct(resources: &SandboxResources) -> Option<Struct> {
-    let mut limits = std::collections::BTreeMap::new();
-    if !resources.cpu.is_empty() {
-        limits.insert(
-            "cpu".to_string(),
-            Value {
-                kind: Some(Kind::StringValue(resources.cpu.clone())),
-            },
-        );
+    let section = |cpu: &str, memory: &str| {
+        let fields: std::collections::BTreeMap<_, _> = [("cpu", cpu), ("memory", memory)]
+            .into_iter()
+            .filter(|(_, quantity)| !quantity.is_empty())
+            .map(|(name, quantity)| {
+                (
+                    name.to_string(),
+                    Value {
+                        kind: Some(Kind::StringValue(quantity.to_string())),
+                    },
+                )
+            })
+            .collect();
+        (!fields.is_empty()).then_some(Value {
+            kind: Some(Kind::StructValue(Struct { fields })),
+        })
+    };
+    let fields: std::collections::BTreeMap<_, _> = [
+        ("limits", section(&resources.cpu, &resources.memory)),
+        (
+            "requests",
+            section(&resources.cpu_request, &resources.memory_request),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name.to_string(), value?)))
+    .collect();
+    (!fields.is_empty()).then_some(Struct { fields })
+}
+
+/// Reject a request above its limit when both use common quantity forms;
+/// Kubernetes rejects other combinations when it admits the Pod.
+fn validate_template_resource_requests(resources: &SandboxResources) -> Result<(), Status> {
+    let check = |name: &str, request: &str, limit: &str, parse: fn(&str) -> Option<u128>| match (
+        parse(request),
+        parse(limit),
+    ) {
+        (Some(requested), Some(limited)) if requested > limited => Err(Status::invalid_argument(
+            format!("template {name} request {request} exceeds its limit {limit}"),
+        )),
+        _ => Ok(()),
+    };
+    check(
+        "cpu",
+        &resources.cpu_request,
+        &resources.cpu,
+        cpu_millicores,
+    )?;
+    check(
+        "memory",
+        &resources.memory_request,
+        &resources.memory,
+        memory_bytes,
+    )
+}
+
+fn cpu_millicores(value: &str) -> Option<u128> {
+    if let Some(millicores) = value.strip_suffix('m') {
+        return millicores.parse().ok();
     }
-    if !resources.memory.is_empty() {
-        limits.insert(
-            "memory".to_string(),
-            Value {
-                kind: Some(Kind::StringValue(resources.memory.clone())),
-            },
-        );
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    if limits.is_empty() {
-        None
-    } else {
-        let mut fields = std::collections::BTreeMap::new();
-        fields.insert(
-            "limits".to_string(),
-            Value {
-                kind: Some(Kind::StructValue(Struct { fields: limits })),
-            },
-        );
-        Some(Struct { fields })
-    }
+    let fraction = format!("{fraction:0<3}").parse::<u128>().ok()?;
+    Some(whole.parse::<u128>().ok()? * 1000 + fraction)
+}
+
+fn memory_bytes(value: &str) -> Option<u128> {
+    let split = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    let (digits, suffix) = value.split_at(split);
+    let multiplier: u128 = match suffix {
+        "" => 1,
+        "Ki" => 1 << 10,
+        "Mi" => 1 << 20,
+        "Gi" => 1 << 30,
+        "Ti" => 1 << 40,
+        "Pi" => 1 << 50,
+        "Ei" => 1 << 60,
+        "k" | "K" => 1_000,
+        "M" => 1_000_000,
+        "G" => 1_000_000_000,
+        "T" => 1_000_000_000_000,
+        "P" => 1_000_000_000_000_000,
+        "E" => 1_000_000_000_000_000_000,
+        _ => return None,
+    };
+    digits.parse::<u128>().ok()?.checked_mul(multiplier)
 }
 
 fn owner_requested<T>(request: &Request<T>) -> bool {
@@ -2653,6 +2714,14 @@ fn validate_sandbox_workload_template(template: &SandboxWorkloadTemplate) -> Res
     let name = template.object_name().to_string();
     validate_dns1123_label(&name, "template.metadata.name")?;
     validate_sandbox_workload_template_service_level(template)?;
+    if let Some(resources) = template
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.workload.as_ref())
+        .and_then(|workload| workload.resources.as_ref())
+    {
+        validate_template_resource_requests(resources)?;
+    }
     let spec = sandbox_spec_from_user_workload_template(template)?;
     validate_sandbox_spec(&name, &spec)?;
     Ok(())
@@ -6876,6 +6945,8 @@ mod tests {
                         cpu: "2".to_string(),
                         memory: "4Gi".to_string(),
                         gpu: Some(GpuResourceRequirements { count: Some(1) }),
+                        cpu_request: "500m".to_string(),
+                        memory_request: String::new(),
                     }),
                 }),
                 driver_config: None,
@@ -6889,6 +6960,37 @@ mod tests {
             Some(Kind::StringValue(value)) => Some(value.as_str()),
             _ => None,
         }
+    }
+
+    #[test]
+    fn template_resource_requests_must_not_exceed_limits() {
+        let validate = |cpu_request: &str, memory_request: &str| {
+            validate_template_resource_requests(&SandboxResources {
+                cpu: "1".to_string(),
+                memory: "1Gi".to_string(),
+                cpu_request: cpu_request.to_string(),
+                memory_request: memory_request.to_string(),
+                gpu: None,
+            })
+        };
+        assert!(validate("", "").is_ok());
+        assert!(validate("250m", "512Mi").is_ok());
+        assert!(validate("1000m", "1024Mi").is_ok());
+        assert!(validate("0.5", "1000M").is_ok());
+        // Kubernetes validates quantity forms this check does not parse.
+        assert!(validate("1e3", "1e12").is_ok());
+
+        let err = validate("1.5", "").unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            err.message(),
+            "template cpu request 1.5 exceeds its limit 1"
+        );
+        let err = validate("", "2G").unwrap_err();
+        assert_eq!(
+            err.message(),
+            "template memory request 2G exceeds its limit 1Gi"
+        );
     }
 
     #[tokio::test]
@@ -13309,21 +13411,30 @@ mod tests {
 
         let template = spec.template.expect("resolved inline template");
         assert_eq!(template.image, "registry.example.com/agent:latest");
-        let limits = template
-            .resources
-            .as_ref()
-            .and_then(|resources| resources.fields.get("limits"))
-            .and_then(|limits| limits.kind.as_ref())
-            .and_then(|kind| match kind {
-                Kind::StructValue(value) => Some(&value.fields),
-                _ => None,
-            })
-            .expect("resource limits");
+        let section = |name: &str| {
+            template
+                .resources
+                .as_ref()
+                .and_then(|resources| resources.fields.get(name))
+                .and_then(|section| section.kind.as_ref())
+                .and_then(|kind| match kind {
+                    Kind::StructValue(value) => Some(value.fields.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("resource {name}"))
+        };
+        let limits = section("limits");
         assert_eq!(limits.get("cpu").and_then(proto_string_value), Some("2"));
         assert_eq!(
             limits.get("memory").and_then(proto_string_value),
             Some("4Gi")
         );
+        let requests = section("requests");
+        assert_eq!(
+            requests.get("cpu").and_then(proto_string_value),
+            Some("500m")
+        );
+        assert!(!requests.contains_key("memory"));
         assert_eq!(
             spec.resource_requirements
                 .and_then(|requirements| requirements.gpu)
