@@ -200,7 +200,7 @@ and middleware.
 |---|---|---|---|
 | `credential_binding.provider` | string | None | Binds the static credentials of an attached provider whose profile defines no endpoints. Valid only in a sandbox policy. |
 | `request_body_credential_rewrite` | bool | `false` | Replaces ordinary static credential placeholders in REST bodies, including those with declared HTTP placement. |
-| `websocket_credential_rewrite` | bool | `false` | Replaces ordinary static credential placeholders in client WebSocket text messages, including those with declared HTTP placement. Requires `protocol: websocket`. |
+| `websocket_credential_rewrite` | bool | `false` | Replaces ordinary static credential placeholders in client WebSocket text messages, including those with declared HTTP placement. When `false`, credential processing treats placeholder text as literal text: the message is forwarded upstream unchanged and nothing in it is resolved. WebSocket message policy and middleware still apply. Requires `protocol: websocket`. |
 | `allow_uninspected_credentials` | bool | `false` | Allows a provider-credentialed endpoint to omit request inspection, use `protocol: tcp`, or use `tls: skip`. |
 | `allow_plaintext_credentials` | bool | `false` | Allows OpenShell to send provider credentials to the upstream over plaintext HTTP. Anyone on the network path to the upstream can read them. Valid on an endpoint without `protocol` and on an inspected HTTP endpoint. Not valid with `tls: skip` or a non-HTTP `protocol`. Refer to [Dynamic Token Grants](/how-it-works/providers/profiles#dynamic-token-grants). |
 | `credential_signing` | string | None | AWS request signing: `sigv4`, `sigv4:body`, or `sigv4:no_body`. |
