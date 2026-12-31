@@ -33,8 +33,10 @@ workspace namespace modes via `workspace_mode`:
 
 - **Shared** (default): All sandboxes render into a single static namespace.
   New sandbox resources use deterministic hashed names.
-- **Managed**: The driver auto-creates/deletes a K8s namespace per workspace
-  and creates a ServiceAccount in each. It reuses owned namespaces and uses
+- **Managed**: The driver creates and deletes a namespace per workspace by
+  default. With `managed_namespace_provisioning = "external"`, an administrator
+  provisions the namespace and its RoleBinding. The driver still creates the
+  sandbox ServiceAccount and applies the SSH policy. It reuses owned namespaces and uses
   deterministic hashed names when it creates namespaces. On OpenShift, it
   leaves SCC annotations to the namespace allocator and
   waits for the namespace's own MCS, UID-range, and supplemental-group

@@ -30,7 +30,10 @@ Keep `sandboxServiceAccount.name` aligned with the gateway chart's
 `openshell-sandbox`. If the gateway enables
 `server.drivers.kubernetes.allowDriverConfig`, also set
 `gateway.allowDriverConfig=true` in every workspace release so caller-selected
-PVCs can be admitted.
+PVCs can be admitted. When the gateway sets
+`supervisor.network.additionalCaConfigMapName`, set `gateway.additionalCa=true`
+for destination CA bundles. Upgrade each workspace release before upgrading
+the operator-mode gateway, which relies on the workspace Role for writes.
 
 Warm pooling requires no additional workspace Secret-read permissions.
 Preparation and claim recovery use gateway persistence.

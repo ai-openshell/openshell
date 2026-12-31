@@ -1067,6 +1067,15 @@ Validate chart values that Helm would otherwise accept silently.
 {{- if not (has $workspaceMode (list "shared" "managed" "operator")) -}}
 {{- fail "gatewayConfig.openshell.drivers.kubernetes.workspace_mode must be one of: shared, managed, operator." -}}
 {{- end -}}
+{{- if hasKey $kubernetesConfig "managed_namespace_provisioning" -}}
+{{- $provisioning := get $kubernetesConfig "managed_namespace_provisioning" -}}
+{{- if not (has $provisioning (list "automatic" "external")) -}}
+{{- fail "managed_namespace_provisioning must be automatic or external" -}}
+{{- end -}}
+{{- if and (eq $provisioning "external") (ne $workspaceMode "managed") -}}
+{{- fail "external namespace provisioning requires managed workspace mode" -}}
+{{- end -}}
+{{- end -}}
 {{- if kindIs "invalid" .Values.server.tls.clientCaSecretName -}}
 {{- fail "server.tls.clientCaSecretName cannot be null; omit the key to use the chart default (openshell-server-client-ca), or set to \"\" to disable client certificate verification for HTTPS-only mode" -}}
 {{- end -}}

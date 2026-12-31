@@ -5,8 +5,7 @@
 //! same name, but only while an operator has labelled it
 //! `openshell.ai/e2e-operator-workspace=true`. The gateway discovers those
 //! namespaces through the label and never creates or deletes them, and it
-//! may touch Secrets in them only through the RBAC the
-//! `openshell-workspace` chart installs.
+//! may write in them only through the `openshell-workspace` RoleBinding.
 
 use std::time::Duration;
 
@@ -115,21 +114,17 @@ fn expect_not_admitted(error: &Error) -> testkit::Result {
     Ok(())
 }
 
-/// Without the workspace chart, the gateway's ServiceAccount has no access
-/// to Secrets in a namespace, including the client TLS Secret.
+/// The discovery label alone cannot grant workspace writes or let the
+/// gateway enroll itself. Ask the API server independently of the driver.
 #[testkit::test]
-async fn gateway_has_no_secret_access_without_workspace_chart(cx: &mut Context) -> testkit::Result {
+async fn discovery_does_not_grant_workspace_writes(cx: &mut Context) -> testkit::Result {
     cx.expect_compute_driver("kubernetes").await?;
     let cluster = Cluster::from_env().await?;
     let namespace = cx.name("rbac");
-    for verb in ["get", "list", "create", "patch", "delete"] {
-        testkit::ensure!(
-            !cluster
-                .gateway_can(verb, "secrets", None, &namespace)
-                .await?,
-            "the gateway must not {verb} Secrets in namespace {namespace} without the workspace chart"
-        );
-    }
+    cluster
+        .create_namespace(cx, &namespace, &[(OPERATOR_LABEL, "true")])
+        .await?;
+    cluster.expect_workspace_unbound(&namespace).await?;
     testkit::ensure!(
         !cluster
             .gateway_can("patch", "secrets", Some("openshell-client-tls"), &namespace)
@@ -151,6 +146,9 @@ async fn sandbox_runs_in_labelled_namespace(cx: &mut Context) -> testkit::Result
     let workspace = cx.workspace("op").await?;
 
     let sandbox = create_when_admitted(&workspace, "sb").await?;
+    sandbox.wait_ready().await?;
+    sandbox.stop().await?;
+    sandbox.start().await?;
     sandbox.wait_ready().await?;
     sandbox
         .exec(["echo", "operator-ok"])

@@ -978,6 +978,10 @@ async fn warm_runtime_resources_on_kubernetes() {
         .expect("shared supervisor overlay required");
     let supervision = SharedSupervision::new();
     let placement = Arc::new(ApiTestPlacement::default());
+    // This standalone API fixture has no gateway lease loop to elect a leader.
+    supervision
+        .reconciler_leadership()
+        .set(openshell_supervisor_control::warm_pool::Leadership::Sole);
     supervision
         .controller()
         .install_placement(placement.clone());

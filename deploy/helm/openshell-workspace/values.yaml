@@ -7,6 +7,9 @@ nameOverride: ""
 fullnameOverride: ""
 
 gateway:
+  # -- Grant ConfigMap get and create in this workspace for immutable destination CA bundles.
+  # Enable in operator mode when the gateway sets supervisor.network.additionalCaConfigMapName.
+  additionalCa: false
   # -- Grant PVC metadata reads required when the gateway enables caller driver config.
   # Keep this aligned with server.drivers.kubernetes.allowDriverConfig in the gateway chart.
   allowDriverConfig: false

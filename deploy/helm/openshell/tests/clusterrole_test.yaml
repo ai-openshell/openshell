@@ -224,24 +224,101 @@ tests:
             resources: ["secrets"]
             verbs: ["create", "delete"]
 
-  - it: grants operator sandbox-runtime companion permissions
+  - it: limits operator mode to authentication and discovery even with driver config enabled
     set:
       gatewayConfig:
         openshell.drivers.kubernetes:
           workspace_mode: operator
+          operator_namespace_file: /etc/openshell/namespaces.json
+          allow_driver_config: true
     asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: rules
+          value: &discovery
+            - apiGroups: ["node.k8s.io"]
+              resources: ["runtimeclasses"]
+              verbs: ["get"]
+            - apiGroups: ["scheduling.k8s.io"]
+              resources: ["priorityclasses"]
+              verbs: ["get"]
+            - apiGroups: ["authentication.k8s.io"]
+              resources: ["tokenreviews"]
+              verbs: ["create"]
+            - apiGroups: [""]
+              resources: ["nodes"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: [""]
+              resources: ["namespaces"]
+              verbs: ["get"]
+            - apiGroups: ["agents.x-k8s.io"]
+              resources: ["sandboxes"]
+              verbs: ["list", "watch"]
+
+  - it: separates externally provisioned workspace writes from cluster discovery
+    set:
+      rbac.clusterScoped.clusterRoleName: platform-reader
+      supervisor.network.additionalCaConfigMapName: private-ca
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          workspace_mode: managed
+          managed_namespace_provisioning: external
+          allow_driver_config: true
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: rules
+          value: *discovery
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: platform-reader-workspace
+        documentIndex: 1
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["create", "delete"]
+        documentIndex: 1
       - contains:
           path: rules
           content:
             apiGroups: [""]
             resources: ["pods"]
             verbs: ["create", "delete", "get", "list", "patch", "watch"]
+        documentIndex: 1
       - contains:
           path: rules
           content:
             apiGroups: [""]
-            resources: ["services"]
-            verbs: ["create", "get"]
+            resources: ["configmaps"]
+            verbs: ["get", "create"]
+        documentIndex: 1
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["persistentvolumeclaims"]
+            verbs: ["get"]
+        documentIndex: 1
+      - notExists:
+          path: rules[*].apiGroups[?(@ == "rbac.authorization.k8s.io")]
+        documentIndex: 1
+
+  - it: omits both managed roles for externally supplied cluster RBAC
+    set:
+      rbac.clusterScoped.create: false
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          workspace_mode: managed
+          managed_namespace_provisioning: external
+    asserts:
+      - hasDocuments:
+          count: 0
+
   - it: omits the ClusterRole when cluster-scoped RBAC is disabled
     set:
       rbac.clusterScoped.create: false

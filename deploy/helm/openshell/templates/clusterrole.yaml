@@ -4,6 +4,7 @@
 
 {{ $kubernetesConfig := include "openshell.effectiveKubernetesConfig" . | fromYaml -}}
 {{- $workspaceMode := get $kubernetesConfig "workspace_mode" | default "shared" }}
+{{- $external := eq (get $kubernetesConfig "managed_namespace_provisioning") "external" }}
 {{- $supervisorNetwork := .Values.supervisor.network | default dict }}
 {{- $allowDriverConfig := get $kubernetesConfig "allow_driver_config" | default false -}}
 {{- $managedSshIngressEnabled := .Values.networkPolicy.enabled -}}
@@ -25,11 +26,6 @@ rules:
   - apiGroups: ["scheduling.k8s.io"]
     resources: ["priorityclasses"]
     verbs: ["get"]
-  {{- if and (ne $workspaceMode "shared") $allowDriverConfig }}
-  - apiGroups: [""]
-    resources: ["persistentvolumeclaims"]
-    verbs: ["get"]
-  {{- end }}
   # Validate projected ServiceAccount tokens during sandbox bootstrap and
   # internal gateway peer authentication.
   - apiGroups:
@@ -47,8 +43,7 @@ rules:
       - list
       - watch
   # Read namespace annotations for OpenShift SCC UID/GID range resolution.
-  # Operator label discovery needs list and watch. Managed mode looks up
-  # namespaces by name and needs create and delete for namespace lifecycle.
+  # Only automatic managed provisioning owns Namespace lifecycle.
   - apiGroups:
       - ""
     resources:
@@ -59,12 +54,35 @@ rules:
       - list
       - watch
       {{- end }}
-      {{- if eq $workspaceMode "managed" }}
+      {{- if and (eq $workspaceMode "managed") (not $external) }}
       - create
       - delete
       {{- end }}
-  {{- if ne $workspaceMode "shared" }}
-  # Cluster-wide sandbox CRD access for managed/operator workspace modes.
+  {{- if or (eq $workspaceMode "operator") $external }}
+  # Multi-namespace lookup and recovery watch the Sandbox collection.
+  # Operator-mode writes come from the openshell-workspace Role.
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["list", "watch"]
+  {{- end }}
+{{- if eq $workspaceMode "managed" }}
+{{- if $external }}
+---
+# Only an administrator's per-namespace RoleBinding grants these permissions.
+# The gateway ClusterRoleBinding always targets the discovery role above.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "openshell.clusterRoleName" . }}-workspace
+  labels:
+    {{- include "openshell.labels" . | nindent 4 }}
+rules:
+{{- end }}
+  {{- if $allowDriverConfig }}
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get"]
+  {{- end }}
   - apiGroups:
       - agents.x-k8s.io
     resources:
@@ -97,16 +115,8 @@ rules:
       - list
       - patch
       - watch
-  {{- end }}
-  {{- if and (ne $workspaceMode "shared") (get $supervisorNetwork "additionalCaConfigMapName") }}
-  # The Kubernetes driver creates and verifies immutable, content-addressed
-  # destination-CA ConfigMaps. Kubernetes RBAC supports exact resourceNames
-  # only, not the digest-bearing name prefix, and CREATE cannot be restricted
-  # by resourceNames. This ClusterRole is bound cluster-wide in managed and
-  # operator modes, so keep the required capability to get/create only: the
-  # driver never lists, watches, patches, updates, or deletes these objects.
-  # Use a dedicated gateway service account and namespace-scoped bindings when
-  # this read boundary matters.
+  {{- if get $supervisorNetwork "additionalCaConfigMapName" }}
+  # Immutable, content-addressed destination-CA generations.
   - apiGroups:
       - ""
     resources:
@@ -115,17 +125,13 @@ rules:
       - get
       - create
   {{- end }}
-  {{- if ne $workspaceMode "shared" }}
   - apiGroups: [""]
     resources: ["services"]
     verbs: ["create", "get"]
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["create", "get"]
-  {{- end }}
-  {{- if eq $workspaceMode "managed" }}
-  # Operator-mode namespaces receive Secret permissions from the
-  # openshell-workspace chart Role instead.
+  # Generation-scoped bootstrap and image-pull Secrets.
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create", "delete"]
@@ -149,5 +155,5 @@ rules:
     verbs:
       - patch
   {{- end }}
-  {{- end }}
+{{- end }}
 {{- end }}

@@ -13,6 +13,36 @@ release:
   namespace: my-namespace
 
 tests:
+  - it: renders the same managed namespace provisioning choice as RBAC
+    template: templates/gateway-config.yaml
+    values:
+      - ../ci/values-workspace-managed-external.yaml
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '(?m)^managed_namespace_provisioning = "external"$'
+
+  - it: rejects a misspelled provisioning mode before granting automatic permissions
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          workspace_mode: managed
+          managed_namespace_provisioning: extrenal
+    asserts:
+      - failedTemplate:
+          errorMessage: managed_namespace_provisioning must be automatic or external
+
+  - it: requires managed mode for external namespace provisioning
+    template: templates/statefulset.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          managed_namespace_provisioning: external
+    asserts:
+      - failedTemplate:
+          errorMessage: external namespace provisioning requires managed workspace mode
+
   - it: omits the membership settling key by default for pinned older gateway images
     template: templates/gateway-config.yaml
     set:

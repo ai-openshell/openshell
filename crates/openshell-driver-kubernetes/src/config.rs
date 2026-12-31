@@ -305,7 +305,7 @@ pub enum WorkspaceMode {
     /// New sandbox resources use deterministic hashed names.
     #[default]
     Shared,
-    /// The driver manages a namespace per workspace and hashes new names.
+    /// Use one owned namespace per workspace, provisioned automatically or externally.
     Managed,
     /// Sandboxes render into pre-existing K8s namespaces. The driver has no
     /// namespace create/delete permissions. Platform teams manage namespaces
@@ -336,6 +336,16 @@ impl FromStr for WorkspaceMode {
             )),
         }
     }
+}
+
+/// Who creates and deletes the Namespace object in managed workspace mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ManagedNamespaceProvisioning {
+    #[default]
+    Automatic,
+    /// An administrator provisions and binds each namespace independently.
+    External,
 }
 
 fn deserialize_provider_spiffe_workload_api_socket_path<'de, D>(
@@ -599,9 +609,12 @@ pub struct KubernetesComputeConfig {
     /// Operator-owned external attachment approval policy.
     pub resource_admission: openshell_core::resource_admission::ResourceAdmissionConfig,
     /// How workspaces map to Kubernetes namespaces. `"shared"` (default)
-    /// renders all sandboxes into `namespace`; `"managed"` creates per-workspace
-    /// namespaces on demand; `"operator"` uses pre-provisioned namespaces.
+    /// renders all sandboxes into `namespace`. Managed mode uses one owned
+    /// namespace per workspace. Operator mode uses an allowlist.
     pub workspace_mode: WorkspaceMode,
+    /// External provisioning preserves managed naming and ownership checks
+    /// while leaving the Namespace and its RBAC to a cluster administrator.
+    pub managed_namespace_provisioning: ManagedNamespaceProvisioning,
     /// Stable Kubernetes ownership and naming identity from
     /// `gateway_jwt.gateway_id`.
     pub gateway_id: String,
@@ -831,6 +844,7 @@ impl Default for KubernetesComputeConfig {
             supervisor_topology: None,
             shared_supervisor: None,
             workspace_mode: WorkspaceMode::default(),
+            managed_namespace_provisioning: ManagedNamespaceProvisioning::default(),
             allow_driver_config: false,
             allow_driver_config_image_pull_secrets: false,
             resource_admission:
@@ -1489,6 +1503,11 @@ impl KubernetesComputeConfig {
 
     /// Validate workspace-mode-specific configuration at startup.
     pub fn validate_workspace_mode(&self) -> Result<(), String> {
+        if self.managed_namespace_provisioning == ManagedNamespaceProvisioning::External
+            && self.workspace_mode != WorkspaceMode::Managed
+        {
+            return Err("external namespace provisioning requires managed workspace mode".into());
+        }
         match self.workspace_mode {
             WorkspaceMode::Shared => Ok(()),
             WorkspaceMode::Managed => {
@@ -2826,6 +2845,21 @@ mod tests {
         let json = serde_json::json!({ "workspace_mode": "managed" });
         let cfg: KubernetesComputeConfig = serde_json::from_value(json).unwrap();
         assert_eq!(cfg.workspace_mode, WorkspaceMode::Managed);
+        assert_eq!(
+            cfg.managed_namespace_provisioning,
+            ManagedNamespaceProvisioning::Automatic
+        );
+    }
+
+    #[test]
+    fn external_provisioning_requires_managed_workspaces() {
+        let mut cfg: KubernetesComputeConfig = serde_json::from_value(serde_json::json!({
+            "managed_namespace_provisioning": "external"
+        }))
+        .unwrap();
+        assert!(cfg.validate_workspace_mode().is_err());
+        cfg.workspace_mode = WorkspaceMode::Managed;
+        cfg.validate_workspace_mode().unwrap();
     }
 
     #[test]

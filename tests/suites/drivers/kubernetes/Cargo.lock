@@ -5441,6 +5441,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "workspace-managed-external"
+version = "0.0.0"
+dependencies = [
+ "kube-support",
+ "openshell-testkit",
+]
+
+[[package]]
 name = "workspace-operator"
 version = "0.0.0"
 dependencies = [

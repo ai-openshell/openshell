@@ -57,6 +57,7 @@ installers:
   k3s-session-migration:      {}
   k3s-workspace-empty-dir:    {}
   k3s-workspace-managed:      {}
+  k3s-workspace-managed-external: {}
   k3s-workspace-operator:     {}
 
 suites:
@@ -85,6 +86,7 @@ suites:
   drivers/kubernetes/trace-export:    { family: drivers/kubernetes, package: trace-export }
   drivers/kubernetes/workspace-empty-dir: { family: drivers/kubernetes, package: workspace-empty-dir }
   drivers/kubernetes/workspace-managed: { family: drivers/kubernetes, package: workspace-managed }
+  drivers/kubernetes/workspace-managed-external: { family: drivers/kubernetes, package: workspace-managed-external }
   drivers/kubernetes/workspace-operator: { family: drivers/kubernetes, package: workspace-operator }
   features/additional-ca:             { family: features, package: additional-ca }
   features/child-sandboxes:           { family: features, package: child-sandboxes, test_timeout: 300 }
@@ -174,6 +176,7 @@ rows:
   - { suite: features/gateway-mtls,              environment: ubuntu-k3s,                                  installer: k3s-tls }
   - { suite: drivers/kubernetes/workspace-empty-dir, environment: ubuntu-k3s,                              installer: k3s-workspace-empty-dir }
   - { suite: drivers/kubernetes/workspace-managed, environment: ubuntu-k3s-regcred,                        installer: k3s-workspace-managed }
+  - { suite: drivers/kubernetes/workspace-managed-external, environment: ubuntu-k3s,                       installer: k3s-workspace-managed-external }
   - { suite: drivers/kubernetes/workspace-operator, environment: ubuntu-k3s,                               installer: k3s-workspace-operator }
   - { suite: drivers/kubernetes/additional-ca,   environment: ubuntu-k3s-additional-ca,                    installer: k3s }
   - { suite: features/additional-ca,             environment: ubuntu-k3s-additional-ca,                    installer: k3s }

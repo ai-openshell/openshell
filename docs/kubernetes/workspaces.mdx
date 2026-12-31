@@ -16,7 +16,7 @@ see [Workspaces](/how-it-works/workspaces) to create workspaces and assign membe
 | Mode | Namespace mapping | Namespace owner |
 |---|---|---|
 | `shared` (default) | All workspaces use one sandbox namespace. | The platform operator. |
-| `managed` | The driver reuses the workspace’s existing managed namespace or creates one with a deterministic hashed name. | The OpenShell Kubernetes driver. |
+| `managed` | The driver looks up an owned namespace by its hashed or legacy name. | The driver by default, or a cluster administrator with external provisioning. |
 | `operator` | Each workspace maps to a pre-provisioned namespace on an operator allowlist. | The platform operator. |
 
 [RFC 0011](https://github.com/ai-openshell/openshell/tree/main/rfc/0011-multi-player-design#kubernetes-compute-driver-workspace-mapping)
@@ -31,8 +31,7 @@ before creating workspaces or sandboxes under the new naming rules.
 
 ## Configure Managed Workspaces
 
-Use managed mode when the gateway should create and delete a Kubernetes
-namespace for each OpenShell workspace. Start with a working
+Use managed mode for a dedicated namespace per workspace. Start with a working
 [Kubernetes installation](/kubernetes/setup): the Agent Sandbox controller and
 CRDs must be installed, and the cluster CNI must enforce ingress and egress
 `NetworkPolicy` in every sandbox namespace.
@@ -56,9 +55,10 @@ helm upgrade --install openshell \
 ```
 
 Keep the chart-managed cluster RBAC enabled, or have a cluster administrator
-apply the rendered `ClusterRole` and `ClusterRoleBinding` before installing as
-a namespace administrator. Managed mode needs cluster-scoped permissions to
-get, create, and delete namespaces and to manage sandbox resources in them. See
+apply the rendered cluster RBAC before installing as a namespace administrator.
+Automatic provisioning grants namespace creation and deletion and sandbox
+writes, including Secret creation and deletion, across the cluster. To limit
+writes, use [external provisioning](#limit-writes-to-enrolled-namespaces). See
 [Installing without cluster-admin](/kubernetes/setup#installing-without-cluster-admin)
 for the separate RBAC procedure. The driver creates the sandbox
 `ServiceAccount` in each managed namespace; do not install the
@@ -82,12 +82,79 @@ create a second namespace for a workspace that already has a hashed namespace.
 If you might roll back, defer provisioning new managed namespaces until the
 upgrade is final.
 
+## Limit Writes to Enrolled Namespaces
+
+In `operator` mode, install the [workspace chart](/kubernetes/setup#split-gateway-and-workspace-releases)
+in each approved namespace. The discovery label or file controls workspace
+selection. The workspace RoleBinding grants Kubernetes write access.
+
+To keep managed naming, image-pull Secret staging and SSH policy reconciliation
+while your platform manages namespaces, use the following gateway values.
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    workspace_mode: managed
+    managed_namespace_provisioning: external
+```
+
+The gateway chart creates a second ClusterRole named after the discovery
+ClusterRole with `-workspace` appended. Bind it with a RoleBinding in
+each approved namespace. A ClusterRoleBinding would grant access everywhere.
+See [gateway RBAC](/kubernetes/setup#rbac) for the full permission list,
+including gateway and credential storage exceptions.
+
+For example, for a release and gateway ID of `openshell` in the `openshell`
+namespace, a cluster administrator can provision `team-a` using the supported
+readable name `openshell-<gateway-id>-<workspace>`.
+
+```shell
+ns=openshell-openshell-team-a
+kubectl create namespace "$ns"
+kubectl label namespace "$ns" openshell.ai/managed-by=openshell \
+  openshell.ai/gateway-id=openshell openshell.ai/sandbox-workspace=team-a
+kubectl create rolebinding openshell-gateway -n "$ns" \
+  --clusterrole=openshell-node-reader-openshell-workspace \
+  --serviceaccount=openshell:openshell
+```
+
+If the readable name exceeds 63 characters, use the hashed name reported by
+the first sandbox creation attempt. Missing ownership labels or a missing
+RoleBinding prevent provisioning. Never create both names for one workspace.
+Reserve each namespace for OpenShell, keep privileged ServiceAccounts and
+unrelated Secrets out of it, and restrict who can change its labels and RBAC.
+
+Verify the gateway can write only where expected. For the example above,
+these checks should return `yes`, `no`, and `no`.
+
+```shell
+sa=system:serviceaccount:openshell:openshell
+kubectl auth can-i create secrets -n "$ns" --as="$sa"
+kubectl auth can-i create secrets -n payments --as="$sa"
+kubectl auth can-i patch pods -n payments --as="$sa"
+```
+
+### Upgrade and revoke access
+
+1. Pause provisioning and workspace deletion. In operator mode, upgrade
+   each workspace chart first, including [optional permissions](/kubernetes/setup#split-gateway-and-workspace-releases).
+   In managed mode, find existing namespaces by their ownership labels and
+   create the RoleBinding above in each one. It can reference the new
+   ClusterRole before Helm creates it. Preserve existing namespace names and UIDs.
+2. Upgrade the gateway chart and driver together. For separately managed
+   RBAC, apply [both ClusterRoles and the discovery binding](/kubernetes/setup#installing-without-cluster-admin).
+   Remove obsolete grants and repeat the authorization checks. Rolling back
+   to the old RBAC or automatic provisioning restores cluster-wide writes.
+3. Before reassigning a namespace, drain its sandboxes and remove its workspace
+   RoleBinding. Removing a discovery or ownership label alone leaves the
+   Kubernetes grant in place. A replacement namespace needs a new binding.
+
 ## Create and Verify a Workspace
 
 A Platform Admin creates the OpenShell workspace. Creating the workspace record
-alone does not create its Kubernetes namespace. The driver creates the namespace
-and sandbox `ServiceAccount` when an operation first needs them, such as
-provisioning a sandbox:
+alone does not create its Kubernetes namespace. The driver creates the sandbox
+`ServiceAccount` on first use. With automatic provisioning it also creates the
+namespace.
 
 ```shell
 openshell workspace create --name team-ml
@@ -136,14 +203,15 @@ workspace resources:
 openshell workspace delete team-ml
 ```
 
-The gateway asks the Kubernetes driver to delete the managed namespace during
-workspace deletion. Do not delete the namespace directly while the OpenShell
+Automatic provisioning deletes the managed namespace with the workspace.
+With external provisioning, the administrator removes the binding and
+namespace after workspace deletion. Do not delete the namespace while the OpenShell
 workspace still exists. See [Delete a Workspace](/how-it-works/workspaces#delete-a-workspace)
 for the full list of resources that must be removed first.
 
 ## Use Operator-Managed Namespaces
 
-If your platform provisions workspace namespaces, use `operator` mode instead.
+Use `operator` mode to map a workspace to a namespace of the same name.
 Configure either `operator_namespace_label` or `operator_namespace_file` in
 `gatewayConfig.openshell.drivers.kubernetes`, then install the
 `openshell-workspace` chart in each allowlisted namespace. The gateway does not

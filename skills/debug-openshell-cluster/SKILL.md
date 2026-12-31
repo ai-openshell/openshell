@@ -785,9 +785,11 @@ material carrying the bundle; upgrade them before configuring it.
 
 Kubernetes RBAC cannot restrict `create` by `resourceNames` or restrict `get`
 by a name prefix. When this feature is enabled, the chart grants the gateway
-service account ConfigMap `get`/`create` in the shared sandbox namespace. In
-managed/operator modes, the existing ClusterRoleBinding makes those permissions
-cluster-wide. It does not grant ConfigMap `list`, `watch`, `patch`, `update`, or
+service account ConfigMap `get`/`create` in the shared sandbox namespace or in
+each externally provisioned managed namespace with a workspace binding.
+In operator mode check `gateway.additionalCa=true` on each workspace chart.
+Only automatic managed provisioning grants this access cluster-wide.
+The chart does not grant ConfigMap `list`, `watch`, `patch`, `update`, or
 `delete`. Prefer a dedicated gateway service account and namespace-scoped
 bindings when the read boundary matters. Check the objects and authorization:
 
@@ -1438,14 +1440,23 @@ performed cleanup; the local mutation gate does not coordinate separate processe
 Find the Sandbox resource by its workspace and sandbox labels. New shared-mode
 Sandbox resources and managed namespaces use hashed names. Managed namespaces
 also carry the workspace label. The driver checks the hashed and legacy names
-with named namespace reads and verifies the ownership labels. Managed namespace
-lifecycle needs namespace get, create, and delete permissions. Operator label
-discovery also needs namespace list and watch permissions.
+with named namespace reads and verifies the ownership labels. Automatic
+managed provisioning also needs namespace create and delete. Operator label
+discovery needs namespace list and watch.
+
+For `managed_namespace_provisioning = "external"`, check the namespace owner
+labels and the administrator-created RoleBinding to the `-workspace` ClusterRole.
+In operator mode check the `openshell-workspace` release. In both cases,
+verify the gateway can create Pods and Secrets in the enrolled namespace and
+cannot do so in an unrelated namespace. Labels alone grant no access.
 
 ```bash
 kubectl get sandbox -A -l 'openshell.ai/sandbox-workspace=<workspace>,openshell.ai/sandbox-name=<sandbox-name>'
 helm -n openshell get values openshell | grep -A3 sandboxServiceAccount
 kubectl -n <sandbox-namespace> get serviceaccount openshell-sandbox
+kubectl -n <sandbox-namespace> get rolebindings
+kubectl auth can-i create pods -n <sandbox-namespace> --as=system:serviceaccount:openshell:openshell
+kubectl auth can-i create secrets -n <unrelated-namespace> --as=system:serviceaccount:openshell:openshell
 kubectl -n openshell get configmap openshell-config -o jsonpath='{.data.gateway\.toml}'
 kubectl -n <sandbox-namespace> get sandbox <sandbox-resource-name> -o jsonpath='{.spec.template.spec.serviceAccountName}{"\n"}'
 ```

@@ -182,9 +182,9 @@ impl Cluster {
     }
 
     /// Whether the gateway's ServiceAccount may `verb` `resource`, a plural
-    /// resource name such as `secrets`, in `namespace`, as `kubectl auth
-    /// can-i --as` answers it. With `name`, the question is about that one
-    /// object.
+    /// resource name such as `secrets` or `sandboxes.agents.x-k8s.io`, as
+    /// `kubectl auth can-i --as` answers it. Pass an empty namespace for
+    /// cluster resources. With `name`, the question is about that one object.
     pub async fn gateway_can(
         &self,
         verb: &str,
@@ -200,6 +200,7 @@ impl Cluster {
             None => resource.to_string(),
         };
         let user = self.gateway_service_account();
+        let (resource, group) = resource.split_once('.').unwrap_or((resource, ""));
         let review = SubjectAccessReview {
             spec: SubjectAccessReviewSpec {
                 user: Some(user.clone()),
@@ -209,7 +210,8 @@ impl Cluster {
                     "system:authenticated".to_string(),
                 ]),
                 resource_attributes: Some(ResourceAttributes {
-                    namespace: Some(namespace.to_string()),
+                    namespace: (!namespace.is_empty()).then(|| namespace.to_string()),
+                    group: Some(group.to_string()),
                     verb: Some(verb.to_string()),
                     resource: Some(resource.to_string()),
                     name: name.map(str::to_string),
@@ -225,7 +227,69 @@ impl Cluster {
             .kube_context(format!(
                 "review whether {user} can {verb} {target} in {namespace}"
             ))?;
-        Ok(review.status.is_some_and(|status| status.allowed))
+        let status = review.status.ok_or_else(|| {
+            Error::msg(format!(
+                "missing authorization result for {user} to {verb} {target}"
+            ))
+        })?;
+        if let Some(error) = status.evaluation_error {
+            return Err(Error::msg(format!(
+                "could not evaluate {verb} {target}: {error}"
+            )));
+        }
+        Ok(status.allowed)
+    }
+
+    /// Verify the gateway cannot write in an unenrolled workspace or grant
+    /// itself access. This checks the real ServiceAccount even when workspace
+    /// labels would pass the driver's admission checks.
+    pub async fn expect_workspace_unbound(&self, namespace: &str) -> Result<()> {
+        for (scope, resource, verbs) in [
+            (namespace, "pods", &["create", "patch", "delete"][..]),
+            (
+                namespace,
+                "secrets",
+                &["get", "list", "create", "patch", "delete"],
+            ),
+            (
+                namespace,
+                "sandboxes.agents.x-k8s.io",
+                &["create", "patch", "update", "delete"],
+            ),
+            (namespace, "services", &["create"]),
+            (namespace, "networkpolicies.networking.k8s.io", &["create"]),
+            (namespace, "configmaps", &["create"]),
+            (namespace, "serviceaccounts", &["create"]),
+            (
+                namespace,
+                "roles.rbac.authorization.k8s.io",
+                &["create", "escalate", "bind"],
+            ),
+            (
+                namespace,
+                "rolebindings.rbac.authorization.k8s.io",
+                &["create", "patch", "update"],
+            ),
+            ("", "namespaces", &["create", "patch", "update", "delete"]),
+            (
+                "",
+                "clusterroles.rbac.authorization.k8s.io",
+                &["create", "escalate", "bind"],
+            ),
+            (
+                "",
+                "clusterrolebindings.rbac.authorization.k8s.io",
+                &["create", "patch", "update"],
+            ),
+        ] {
+            for verb in verbs {
+                testkit::ensure!(
+                    !self.gateway_can(verb, resource, None, scope).await?,
+                    "gateway can {verb} {resource} without a workspace binding in {namespace}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// The namespace `name`, if it exists.

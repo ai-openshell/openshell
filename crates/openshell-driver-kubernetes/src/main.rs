@@ -14,7 +14,8 @@ use openshell_core::sandbox_env::SupervisorOtlpArgs;
 use openshell_driver_kubernetes::{
     ComputeDriverService, DEFAULT_GATEWAY_ID, DEFAULT_SANDBOX_SERVICE_ACCOUNT_NAME,
     KubernetesComputeConfig, KubernetesComputeDriver, KubernetesImagePullPolicy,
-    KubernetesSandboxRuntimeConfig, ManagedSshIngressConfig, WorkspaceMode,
+    KubernetesSandboxRuntimeConfig, ManagedNamespaceProvisioning, ManagedSshIngressConfig,
+    WorkspaceMode,
 };
 
 #[derive(Parser, Debug)]
@@ -68,6 +69,15 @@ struct Args {
 
     #[arg(long, env = "OPENSHELL_WORKSPACE_MODE", default_value = "shared")]
     workspace_mode: WorkspaceMode,
+
+    /// Who creates and deletes namespaces in managed workspace mode.
+    #[arg(
+        long,
+        env = "OPENSHELL_MANAGED_NAMESPACE_PROVISIONING",
+        value_enum,
+        default_value = "automatic"
+    )]
+    managed_namespace_provisioning: ManagedNamespaceProvisioning,
 
     #[arg(
         long,
@@ -291,6 +301,7 @@ async fn main() -> Result<()> {
             allow_driver_config_image_pull_secrets: args.allow_driver_config_image_pull_secrets,
             resource_admission: args.admission_config_json.resource_admission.clone(),
             workspace_mode: args.workspace_mode,
+            managed_namespace_provisioning: args.managed_namespace_provisioning,
             gateway_id: args.gateway_id,
             namespace: args.sandbox_namespace,
             operator_namespace_label: args.operator_namespace_label,

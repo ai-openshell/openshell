@@ -283,6 +283,11 @@ in
     testEnv.OPENSHELL_TEST_KUBE_IMAGE_PULL_SECRET = "e2e-regcred";
   })
   (k3sInstaller {
+    name = "k3s-workspace-managed-external";
+    values = [ (chartValues "values-workspace-managed-external.yaml") ];
+    tls = true;
+  })
+  (k3sInstaller {
     name = "k3s-workspace-empty-dir";
     values = [ (chartValues "values-workspace-empty-dir.yaml") ];
   })

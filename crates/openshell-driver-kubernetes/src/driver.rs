@@ -6,9 +6,9 @@
 use crate::config::{
     DEFAULT_SANDBOX_SERVICE_ACCOUNT_NAME, DEFAULT_SANDBOX_UID, DEFAULT_WORKSPACE_STORAGE_SIZE,
     HASHED_MANAGED_NAMESPACE_PREFIX, KubernetesComputeConfig, KubernetesControlConnection,
-    OperatorNamespaceAllowlist, SupervisorTopology, WorkspaceMode, WorkspaceVolume,
-    is_dns_1123_label, managed_namespace, managed_namespace_prefix, parse_quantity_bytes,
-    validate_managed_namespace_name,
+    ManagedNamespaceProvisioning, OperatorNamespaceAllowlist, SupervisorTopology, WorkspaceMode,
+    WorkspaceVolume, is_dns_1123_label, managed_namespace, managed_namespace_prefix,
+    parse_quantity_bytes, validate_managed_namespace_name,
 };
 use crate::isolation::{
     BOUNDARY_PAIR_LABEL, BOUNDARY_ROLE_LABEL, KubernetesControlPath,
@@ -1932,9 +1932,8 @@ impl KubernetesComputeDriver {
 
     /// Ensure the K8s namespace for a workspace exists (managed mode only).
     ///
-    /// Idempotent: returns the namespace name whether it was just created or
-    /// already existed. Also creates the sandbox `ServiceAccount` in the
-    /// namespace.
+    /// External provisioning requires an existing, owned namespace. In both
+    /// modes the driver maintains the sandbox `ServiceAccount` and SSH policy.
     ///
     pub async fn ensure_namespace(&self, workspace: &str) -> Result<String, KubernetesDriverError> {
         let ns_api: Api<Namespace> = Api::all(self.client.clone());
@@ -1964,6 +1963,14 @@ impl KubernetesComputeDriver {
 
         let initial_namespace = match self.find_managed_namespace(workspace).await? {
             Some(namespace) => namespace,
+            None if self.config.managed_namespace_provisioning
+                == ManagedNamespaceProvisioning::External =>
+            {
+                return Err(KubernetesDriverError::Precondition(format!(
+                    "workspace {workspace} requires an administrator to provision namespace {} with this gateway's ownership labels and RoleBinding",
+                    managed_namespace(&self.config.gateway_id, workspace)
+                )));
+            }
             None => self.create_managed_namespace(&ns_api, workspace).await?,
         };
         let ns_name = initial_namespace.metadata.name.clone().ok_or_else(|| {
@@ -2239,10 +2246,13 @@ impl KubernetesComputeDriver {
         }))
     }
 
-    /// Delete the managed namespace and all its contents (managed mode only).
+    /// Delete an automatically provisioned namespace and all its contents.
     /// Called via the `DeleteWorkspace` RPC after workspace deletion.
     /// Kubernetes cascades namespace deletion to all resources within it.
     pub async fn delete_namespace(&self, workspace: &str) -> Result<(), KubernetesDriverError> {
+        if self.config.managed_namespace_provisioning == ManagedNamespaceProvisioning::External {
+            return Ok(());
+        }
         let Some(ns) = self.find_managed_namespace(workspace).await? else {
             return Ok(());
         };
@@ -18076,6 +18086,34 @@ mod tests {
             }),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn external_provisioning_never_creates_or_deletes_namespaces() {
+        let mut config = managed_config(&[]);
+        config.managed_namespace_provisioning = ManagedNamespaceProvisioning::External;
+        let (driver, steps, bodies) = scripted_driver(
+            config,
+            std::iter::once((
+                http::Method::GET,
+                "/api/v1/namespaces/openshell",
+                kube_test_response(
+                    http::StatusCode::OK,
+                    serde_json::json!({
+                        "metadata": {"name": "openshell"}
+                    }),
+                ),
+            ))
+            .chain(managed_namespace_reads(None, None))
+            .collect(),
+        );
+
+        let error = driver.ensure_namespace("team-a").await.unwrap_err();
+        assert!(matches!(error, KubernetesDriverError::Precondition(message)
+            if message.contains(TEAM_A_HASHED_NAMESPACE)));
+        driver.delete_namespace("team-a").await.unwrap();
+        assert!(steps.lock().unwrap().is_empty());
+        assert!(bodies.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

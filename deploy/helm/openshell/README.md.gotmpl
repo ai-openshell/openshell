@@ -36,17 +36,24 @@ pkiInitJob:
 
 ## Cluster-scoped vs namespaced objects
 
-Most objects in this chart are namespaced and land in the release namespace.
-Only two are cluster-scoped:
+The default installation creates two cluster-scoped objects.
 
 | Object | Default name |
 | --- | --- |
 | `ClusterRole` | `<fullname>-node-reader-<release namespace>` |
 | `ClusterRoleBinding` | `<fullname>-node-reader-<release namespace>` |
 
-By default the release creates both, so an install by a cluster-admin is
-unchanged. On clusters where cluster-scoped RBAC is owned by a different team,
-split the install in two.
+In operator mode the gateway needs the workspace chart's RoleBinding for
+writes in each namespace. Upgrade those releases before the gateway.
+
+Managed mode creates and deletes namespaces automatically by default. This
+requires cluster-wide workspace writes. To limit writes, set
+`managed_namespace_provisioning: external` in the `openshell.drivers.kubernetes`
+table of `gatewayConfig`. The chart adds a second ClusterRole with the suffix
+`-workspace`. A cluster administrator provisions each namespace and binds
+this role there with a RoleBinding. See the [enrollment and upgrade steps](../../../docs/kubernetes/workspaces.mdx#limit-writes-to-enrolled-namespaces).
+
+If a separate team owns cluster-scoped RBAC, split the install in two.
 
 A cluster-admin applies the cluster-scoped objects once per gateway
 ServiceAccount, rendered from the same values the release uses:
@@ -133,6 +140,7 @@ kubectl annotate clusterrolebinding "openshell-node-reader-<namespace>" \
   helm.sh/resource-policy=keep --overwrite
 ```
 
+For external managed provisioning, also annotate the `-workspace` ClusterRole.
 The objects then survive the upgrade that sets the flag, and the cluster-admin
 owns them from that point on. Fresh installs need no such step.
 
@@ -479,9 +487,11 @@ when their ownership labels, generation annotation, immutability, and exact
 Kubernetes cannot restrict `create` by `resourceNames`, and `resourceNames`
 cannot express the digest-bearing name prefix needed for `get`. Enabling this
 feature therefore gives the gateway/driver service account namespace-wide
-ConfigMap `get` and `create` permissions in shared mode. In managed/operator
-modes, the chart's ClusterRoleBinding makes those permissions cluster-wide for
-the bound service account. The chart does not grant ConfigMap `list`, `watch`,
+ConfigMap `get` and `create` permissions in shared mode. External managed
+provisioning scopes these permissions to enrolled namespaces. In operator mode,
+set `gateway.additionalCa=true` in each workspace release. Automatic managed
+provisioning grants these permissions cluster-wide.
+The chart does not grant ConfigMap `list`, `watch`,
 `patch`, `update`, or `delete`. Use a dedicated gateway service account and
 namespace-scoped bindings when this boundary matters. If you render the TOML
 setting outside this Helm value, grant `get` and `create` in every target

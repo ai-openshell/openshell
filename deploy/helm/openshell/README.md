@@ -36,17 +36,24 @@ pkiInitJob:
 
 ## Cluster-scoped vs namespaced objects
 
-Most objects in this chart are namespaced and land in the release namespace.
-Only two are cluster-scoped:
+The default installation creates two cluster-scoped objects.
 
 | Object | Default name |
 | --- | --- |
 | `ClusterRole` | `<fullname>-node-reader-<release namespace>` |
 | `ClusterRoleBinding` | `<fullname>-node-reader-<release namespace>` |
 
-By default the release creates both, so an install by a cluster-admin is
-unchanged. On clusters where cluster-scoped RBAC is owned by a different team,
-split the install in two.
+In operator mode the gateway needs the workspace chart's RoleBinding for
+writes in each namespace. Upgrade those releases before the gateway.
+
+Managed mode creates and deletes namespaces automatically by default. This
+requires cluster-wide workspace writes. To limit writes, set
+`managed_namespace_provisioning: external` in the `openshell.drivers.kubernetes`
+table of `gatewayConfig`. The chart adds a second ClusterRole with the suffix
+`-workspace`. A cluster administrator provisions each namespace and binds
+this role there with a RoleBinding. See the [enrollment and upgrade steps](../../../docs/kubernetes/workspaces.mdx#limit-writes-to-enrolled-namespaces).
+
+If a separate team owns cluster-scoped RBAC, split the install in two.
 
 A cluster-admin applies the cluster-scoped objects once per gateway
 ServiceAccount, rendered from the same values the release uses:
@@ -133,6 +140,7 @@ kubectl annotate clusterrolebinding "openshell-node-reader-<namespace>" \
   helm.sh/resource-policy=keep --overwrite
 ```
 
+For external managed provisioning, also annotate the `-workspace` ClusterRole.
 The objects then survive the upgrade that sets the flag, and the cluster-admin
 owns them from that point on. Fresh installs need no such step.
 
@@ -478,9 +486,11 @@ when their ownership labels, generation annotation, immutability, and exact
 Kubernetes cannot restrict `create` by `resourceNames`, and `resourceNames`
 cannot express the digest-bearing name prefix needed for `get`. Enabling this
 feature therefore gives the gateway/driver service account namespace-wide
-ConfigMap `get` and `create` permissions in shared mode. In managed/operator
-modes, the chart's ClusterRoleBinding makes those permissions cluster-wide for
-the bound service account. The chart does not grant ConfigMap `list`, `watch`,
+ConfigMap `get` and `create` permissions in shared mode. External managed
+provisioning scopes these permissions to enrolled namespaces. In operator mode,
+set `gateway.additionalCa=true` in each workspace release. Automatic managed
+provisioning grants these permissions cluster-wide.
+The chart does not grant ConfigMap `list`, `watch`,
 `patch`, `update`, or `delete`. Use a dedicated gateway service account and
 namespace-scoped bindings when this boundary matters. If you render the TOML
 setting outside this Helm value, grant `get` and `create` in every target
@@ -985,7 +995,7 @@ for peer identity policies, multi-node registrations, and authorization.
 | proxy.tolerations | list | `[]` |  |
 | proxy.topologySpreadConstraints | list | `[]` |  |
 | rbac.clusterScoped.clusterRoleBindingName | string | `""` | Name for the ClusterRoleBinding. Empty uses the `<fullname>-node-reader-<release namespace>` default. |
-| rbac.clusterScoped.clusterRoleName | string | `""` | Name for the ClusterRole. Empty uses the `<fullname>-node-reader-<release namespace>` default. |
+| rbac.clusterScoped.clusterRoleName | string | `""` | Name for the ClusterRole. Empty uses the `<fullname>-node-reader-<release namespace>` default. External managed provisioning appends `-workspace` to this name for the unbound workspace ClusterRole. |
 | rbac.clusterScoped.create | bool | `true` | Create the cluster-scoped ClusterRole and ClusterRoleBinding. Disable for a namespace-admin install where a cluster-admin applies them separately; the gateway ServiceAccount name and namespace are unchanged, so a pre-created ClusterRoleBinding still matches. |
 | rbac.create | bool | `true` | Create the RBAC objects that grant the gateway ServiceAccount access. Disable to supply the namespaced sandbox and peer Role/RoleBinding and the cluster-scoped ClusterRole/ClusterRoleBinding out of band. The certgen hook and credential driver RBAC keep their own flags. |
 | replicaCount | int | `1` | Number of OpenShell gateway replicas. Values greater than 1 require server.externalDbSecret because the default SQLite backend is per pod. |
@@ -1035,7 +1045,7 @@ for peer identity policies, multi-node registrations, and authorization.
 | server.drivers.kubernetes.operatorNamespaceLabel | string | `""` | K8s label selector for namespace discovery in operator mode. The driver watches namespaces matching this label. |
 | server.drivers.kubernetes.resourceAdmission.enabled | bool | `true` | Require operator approval labels on external sandbox attachments (GPU attachments exempt). |
 | server.drivers.kubernetes.resourceAdmission.requiredLabels | string | `nil` | Replacement label map; null uses the built-in admission labels. Empty map is invalid when enabled. |
-| server.drivers.kubernetes.workspaceMode | string | `"shared"` | How workspaces map to Kubernetes namespaces. "shared" (default): all sandboxes in a single namespace. "managed": auto-creates per-workspace namespaces. "operator": uses pre-provisioned namespaces. |
+| server.drivers.kubernetes.workspaceMode | string | `"shared"` | How workspaces map to Kubernetes namespaces. "shared" (default): all sandboxes in a single namespace. "managed": creates namespaces automatically with cluster-wide writes by default. To scope writes, set `managed_namespace_provisioning: external` under the `openshell.drivers.kubernetes` table in `gatewayConfig` and bind each namespace. "operator": uses pre-provisioned namespaces. |
 | server.enableLoopbackServiceHttp | bool | `true` | Enable plaintext HTTP routing for loopback sandbox service URLs on TLS-enabled gateways. |
 | server.enableUserNamespaces | bool | `false` | Enable Kubernetes user namespace isolation (hostUsers: false) for sandbox pods. Requires Kubernetes 1.33+ with user namespace support available (beta through 1.35, GA in 1.36+), plus a supporting container runtime and Linux 5.12+. When enabled, container UID 0 maps to an unprivileged host UID and capabilities become namespaced. |
 | server.enableWebsocketTunnel | bool | `false` | Enable the WebSocket tunnel used by CLI/SDK clients behind an authenticated edge proxy. Leave disabled for direct gateway installs. |

@@ -10,6 +10,14 @@ metadata:
   labels:
     {{- include "openshell-workspace.labels" . | nindent 4 }}
 rules:
+  {{- if and (hasKey .Values.gateway "additionalCa") (not (kindIs "bool" .Values.gateway.additionalCa)) }}
+  {{- fail "gateway.additionalCa must be a boolean" }}
+  {{- end }}
+  {{- if .Values.gateway.additionalCa }}
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "create"]
+  {{- end }}
   {{- if .Values.gateway.allowDriverConfig }}
   # Metadata-only admission of caller-selected PVCs requires get permission.
   - apiGroups: [""]

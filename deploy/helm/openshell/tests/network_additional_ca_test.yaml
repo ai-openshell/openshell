@@ -193,25 +193,14 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: grants only cluster-wide ConfigMap get and create in operator mode
+  - it: leaves destination CA permissions to each operator workspace Role
     template: templates/clusterrole.yaml
     set:
       supervisor.network.additionalCaConfigMapName: private-destination-ca
       server.drivers.kubernetes.workspaceMode: operator
     asserts:
-      - contains:
-          path: rules
-          content:
-            apiGroups: [""]
-            resources: ["configmaps"]
-            verbs: ["get", "create"]
-      - notContains:
-          path: rules
-          content:
-            apiGroups: [""]
-            resources: ["configmaps"]
-            resourceNames: ["openshell-additional-ca-openshell"]
-          any: true
+      - notExists:
+          path: rules[*].resources[?(@ == "configmaps")]
 
   - it: omits a shared Role in operator workspace mode
     template: templates/role.yaml

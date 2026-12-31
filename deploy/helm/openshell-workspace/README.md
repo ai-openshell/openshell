@@ -30,7 +30,10 @@ Keep `sandboxServiceAccount.name` aligned with the gateway chart's
 `openshell-sandbox`. If the gateway enables
 `server.drivers.kubernetes.allowDriverConfig`, also set
 `gateway.allowDriverConfig=true` in every workspace release so caller-selected
-PVCs can be admitted.
+PVCs can be admitted. When the gateway sets
+`supervisor.network.additionalCaConfigMapName`, set `gateway.additionalCa=true`
+for destination CA bundles. Upgrade each workspace release before upgrading
+the operator-mode gateway, which relies on the workspace Role for writes.
 
 Warm pooling requires no additional workspace Secret-read permissions.
 Preparation and claim recovery use gateway persistence.
@@ -40,6 +43,7 @@ Preparation and claim recovery use gateway persistence.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | fullnameOverride | string | `""` | Override the full generated resource name. |
+| gateway.additionalCa | bool | `false` | Grant ConfigMap get and create in this workspace for immutable destination CA bundles. Enable in operator mode when the gateway sets supervisor.network.additionalCaConfigMapName. |
 | gateway.allowDriverConfig | bool | `false` | Grant PVC metadata reads required when the gateway enables caller driver config. Keep this aligned with server.drivers.kubernetes.allowDriverConfig in the gateway chart. |
 | gateway.allowDriverConfigImagePullSecrets | bool | `false` | Grant the gateway `get` on all Secrets in this namespace (full Secret data; Kubernetes RBAC cannot restrict it to metadata) so it can admit caller-selected image-pull Secrets. Keep this aligned with gatewayConfig."openshell.drivers.kubernetes".allow_driver_config_image_pull_secrets in the gateway chart, and prefer a sandbox namespace separate from the gateway's own TLS/database Secrets to limit blast radius. |
 | gateway.networkPolicy.podSelector | object | `{"app.kubernetes.io/instance":"openshell","app.kubernetes.io/name":"openshell"}` | Labels selecting gateway pods allowed to reach sandbox SSH. |

@@ -143,6 +143,12 @@ Omit the field to disable it. The `k3s-shared-supervisor` installer
 package: sandbox instances on the one supervisor keep their own credentials,
 policy and routes.
 
+Use `k3s-workspace-managed-external` with the
+`drivers/kubernetes/workspace-managed-external` suite to test administrator
+enrollment and revocation. The `k3s-workspace-managed` installer exercises
+automatic namespace provisioning. The `k3s-workspace-operator` installer
+exercises discovery and the separate workspace chart.
+
 The `k3s-additional-ca-shared` installer runs additional destination CA
 coverage against the same one-member pool. Run the
 `drivers/kubernetes/additional-ca` and `features/additional-ca` suites with

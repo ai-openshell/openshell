@@ -9,6 +9,20 @@ release:
   namespace: my-namespace
 
 tests:
+  - it: binds only discovery cluster-wide for externally provisioned managed namespaces
+    set:
+      rbac.clusterScoped.clusterRoleName: platform-reader
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          workspace_mode: managed
+          managed_namespace_provisioning: external
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: roleRef.name
+          value: platform-reader
+
   - it: includes the release namespace in the ClusterRoleBinding name
     asserts:
       - equal:

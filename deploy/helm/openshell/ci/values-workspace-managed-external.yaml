@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# The administrator enrolls each workspace with a RoleBinding.
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    workspace_mode: managed
+    managed_namespace_provisioning: external

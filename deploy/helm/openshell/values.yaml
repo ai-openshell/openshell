@@ -289,6 +289,7 @@ rbac:
     # so a pre-created ClusterRoleBinding still matches.
     create: true
     # -- Name for the ClusterRole. Empty uses the `<fullname>-node-reader-<release namespace>` default.
+    # External managed provisioning appends `-workspace` to this name for the unbound workspace ClusterRole.
     clusterRoleName: ""
     # -- Name for the ClusterRoleBinding. Empty uses the `<fullname>-node-reader-<release namespace>` default.
     clusterRoleBindingName: ""
@@ -649,7 +650,9 @@ server:
         requiredLabels: null
       # -- How workspaces map to Kubernetes namespaces.
       # "shared" (default): all sandboxes in a single namespace.
-      # "managed": auto-creates per-workspace namespaces.
+      # "managed": creates namespaces automatically with cluster-wide writes by default.
+      # To scope writes, set `managed_namespace_provisioning: external` under the
+      # `openshell.drivers.kubernetes` table in `gatewayConfig` and bind each namespace.
       # "operator": uses pre-provisioned namespaces.
       workspaceMode: "shared"
       # -- K8s label selector for namespace discovery in operator mode.

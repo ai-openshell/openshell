@@ -64,12 +64,28 @@ tests:
             apiGroups: [""]
             resources: ["secrets"]
             verbs: ["get"]
-      - notContains:
+      - notExists:
+          path: rules[*].resources[?(@ == "configmaps")]
+
+  - it: grants immutable destination CA creation and verification only on request
+    template: templates/role.yaml
+    set:
+      gateway.additionalCa: true
+    asserts:
+      - contains:
           path: rules
           content:
             apiGroups: [""]
             resources: ["configmaps"]
-            verbs: ["get"]
+            verbs: ["get", "create"]
+
+  - it: rejects a quoted false instead of granting ConfigMap access
+    template: templates/role.yaml
+    set:
+      gateway.additionalCa: "false"
+    asserts:
+      - failedTemplate:
+          errorMessage: gateway.additionalCa must be a boolean
 
   - it: grants PVC admission reads only when caller driver config is enabled
     template: templates/role.yaml
