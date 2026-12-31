@@ -116,6 +116,7 @@ struct QualificationReport {
 #[allow(unsafe_code)]
 fn qualify_runtime() -> Result<(openshell_sandbox::RuntimeQualification, QualificationReport)> {
     use miette::Context as _;
+    use openshell_sandbox::linux::proc_status::{ambient_capabilities, status_hex};
 
     let uid = nix::unistd::geteuid().as_raw();
     let gid = nix::unistd::getegid().as_raw();
@@ -127,8 +128,12 @@ fn qualify_runtime() -> Result<(openshell_sandbox::RuntimeQualification, Qualifi
     let status = std::fs::read_to_string("/proc/self/status")
         .into_diagnostic()
         .wrap_err("read /proc/self/status")?;
-    for field in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
-        let value = proc_status_hex(&status, field)?;
+    let sets = ["CapInh", "CapPrm", "CapEff", "CapBnd"]
+        .map(|field| (field, status_hex(&status, field)))
+        .into_iter()
+        .chain([("CapAmb", ambient_capabilities(&status))]);
+    for (field, value) in sets {
+        let value = value.map_err(|error| miette::miette!(error))?;
         if value != 0 {
             return Err(miette::miette!(
                 "capability-free sandbox probe found {field}=0x{value:x}"
@@ -1489,17 +1494,6 @@ fn run_capability_probe() -> Result<()> {
     Err(miette::miette!(
         "capability-free sandbox probe is supported only on Linux"
     ))
-}
-
-#[cfg(target_os = "linux")]
-fn proc_status_hex(status: &str, field: &str) -> Result<u64> {
-    let value = status
-        .lines()
-        .find_map(|line| line.strip_prefix(&format!("{field}:")))
-        .map(str::trim)
-        .ok_or_else(|| miette::miette!("/proc/self/status is missing {field}"))?;
-    u64::from_str_radix(value, 16)
-        .map_err(|error| miette::miette!("invalid {field} value {value:?}: {error}"))
 }
 
 /// Copy the running executable to `dest`, creating parent directories as
