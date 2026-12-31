@@ -30,9 +30,6 @@ let
   layers = import ./layers.nix {
     inherit pkgs guestInputs;
   };
-  autoscaling = import ./runtimes/k3s-autoscaling.nix {
-    inherit pkgs guestInputs layers;
-  };
   packages = import ./packages.nix {
     inherit
       pkgs
@@ -57,16 +54,17 @@ let
     inherit (packages) mkPackageLayer;
     # A pinned container image: { name, tag, digest, hash.{aarch64,x86_64} }.
     inherit (guestInputs) image;
+    inherit (library) workload;
     # Core's Ansible tree, for install hooks: "${ansible}/playbooks/...".
     inherit ansible;
   };
   tmachine = pkgs.callPackage ./. { };
   testRunnerUnwrapped = pkgs.callPackage ../runner { };
   library = import ./lib.nix {
+    distroImages = images;
     inherit
       pkgs
       qemu
-      images
       assemble
       tmachine
       testRunnerUnwrapped
@@ -85,6 +83,7 @@ let
       ;
   };
 
+  python = tmachineLib.workload "e2e-python";
   bases = {
     # The stock distro and the boot layers only, with no runtime or other
     # packages: for testing that installing OpenShell's packages pulls in
@@ -100,6 +99,7 @@ let
     ubuntu-docker-rootful = {
       machine = "ubuntu";
       runtime = "docker";
+      images = [ python ];
       rootless = false;
       layers = [
         layers.boot.ubuntu
@@ -114,21 +114,12 @@ let
         layers.baseK3s
       ];
       runtime = "k3s";
-      images = layers.k3sImages;
-    };
-    ubuntu-k3s-autoscaling = {
-      machine = "ubuntu";
-      runtime = "k3s";
-      layers = [
-        layers.boot.ubuntu
-        layers.baseK3s
-        autoscaling.fixtures
-      ];
-      images = autoscaling.images;
+      images = layers.k3sImages ++ [ python ];
     };
     fedora-podman-rootful = {
       machine = "fedora";
       runtime = "podman";
+      images = [ python ];
       rootless = false;
       layers = [
         layers.boot.fedora
@@ -139,6 +130,7 @@ let
     fedora-podman-rootless = {
       machine = "fedora";
       runtime = "podman";
+      images = [ python ];
       rootless = true;
       layers = [
         layers.boot.fedora
@@ -166,14 +158,41 @@ let
   # composes its own environments from the container bases.
   environments =
     pkgs.lib.mapAttrsToList (name: base: mkEnvironment { inherit name base; }) bases
-    ++ pkgs.lib.mapAttrsToList (
-      name: feature:
-      mkEnvironment {
-        name = "ubuntu-k3s-${name}";
-        base = bases.ubuntu-k3s;
-        features = [ feature ];
-      }
-    ) features;
+    ++
+      pkgs.lib.mapAttrsToList
+        (
+          name: feature:
+          mkEnvironment {
+            name = "ubuntu-k3s-${name}";
+            base = bases.ubuntu-k3s;
+            features = [ feature ];
+          }
+        )
+        (
+          features
+          // {
+            ipv6-postgres = [
+              features.ipv6
+              features.postgres
+            ];
+            autoscaling = [
+              features.autoscaling
+              features.postgres
+            ];
+            envoy = [
+              features.envoy
+              features.app-listener-tls
+            ];
+            spire-additional-ca = [
+              features.spire
+              features.additional-ca
+            ];
+            spire-node-local = [
+              features.spire-node-local
+              features.postgres
+            ];
+          }
+        );
 
   testsuites = [
     {

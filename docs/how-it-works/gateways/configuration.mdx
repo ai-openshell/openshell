@@ -359,6 +359,10 @@ database_max_connections = 10
 # Connection ceiling for the Postgres mutation lock pool. Omit to use 4.
 database_lock_max_connections = 4
 
+# Re-read the Postgres sslrootcert file every 60 seconds and apply a changed
+# CA bundle to new connections. Omit to keep the bundle until a restart.
+# database_tls_reload_interval_seconds = 60
+
 # When omitted, the gateway auto-detects Kubernetes, then Podman, then Docker.
 # VM is never auto-detected and requires an explicit entry here.
 compute_driver        = "kubernetes"
@@ -731,20 +735,22 @@ services on two such gateways produce identical composite hostnames, so the
 shared ingress cannot select the correct gateway. Set the format to `hashed`
 with `[openshell.gateway].service_hostname_format`,
 `--service-hostname-format`, or `OPENSHELL_SERVICE_HOSTNAME_FORMAT`. The
-field defaults to `readable` (the composite hostname). Its precedence is
+field defaults to `readable`. Workspace, sandbox, and service names can each
+be up to 63 characters. In readable mode, the gateway uses the composite
+hostname when its label fits in 63 characters and a hash otherwise. Precedence is
 `--service-hostname-format` > `OPENSHELL_SERVICE_HOSTNAME_FORMAT` > TOML >
 default.
 
-In hashed mode the discriminator hashed into every service hostname is the
+The discriminator for hashed service hostnames is the
 gateway installation `name` — the operator- or platform-assigned value used
-for telemetry identity. It must match `[a-z0-9]([-a-z0-9]*[a-z0-9])?` and be
+for telemetry identity. In `hashed` mode it must match `[a-z0-9]([-a-z0-9]*[a-z0-9])?` and be
 at most 63 bytes, and it must be unique among all gateways sharing the
 service base domain; that uniqueness is an operational contract enforced by
 the deploying platform, since a single gateway cannot observe its siblings.
 `gateway_jwt.gateway_id` is unrelated: it carries the sandbox JWT issuer and
 Kubernetes ownership semantics and must not be reused here.
 
-With the format set, service URLs replace the readable composite label with a
+When hashing is used, service URLs replace the readable composite label with a
 deterministic 16-character hash of the installation name, workspace, sandbox,
 and service name: `https://<hash>.<base-domain>/` (for example,
 `https://enh47uqyj7bpyttz.apps.example.com/`, the label a gateway named
@@ -756,10 +762,12 @@ The gateway still accepts requests for legacy composite hostnames while
 hashed format is configured.
 
 Service Get/List URLs are computed from the current configuration. Idempotent
-mutation receipts retain the URLs originally returned.
-Changing the installation name, the hostname format, or both changes every
-hash URL issued before the change; previously issued URLs stop resolving
-until callers request a fresh URL.
+mutation receipts retain the URLs originally returned. On a PostgreSQL-backed
+gateway in readable mode, re-expose services whose URLs use a hash after
+changing the installation name. This registers their new hostnames.
+Renaming the installation changes its hashed URLs. Changing the hostname
+format can also change the canonical URLs. Use service Get or List to obtain
+the current URLs.
 
 ## Sandbox Updates
 
@@ -973,6 +981,16 @@ On Postgres, the gateway holds its mutation advisory locks on a separate lock po
 On Postgres, each replica opens both pools, so plan for `(database_max_connections + database_lock_max_connections) × replicaCount` connections, 14 per replica with the defaults, and keep that total below the server's own `max_connections` (and below any connection-pooler limit in front of it). Rollouts run extra pods; refer to [Size PostgreSQL Connections](/kubernetes/high-availability#size-postgresql-connections). Raising either ceiling past what the server admits moves the failure from a slow acquire to a refused connection.
 
 On SQLite, writers are serialized regardless of pool size, so a larger ceiling buys read concurrency only. A gateway that needs more write throughput wants an external Postgres database (`server.externalDbSecret`), not a larger SQLite pool.
+
+## Database CA Bundle Reload
+
+The gateway reads the Postgres CA bundle named by `sslrootcert` in the database URL when it opens its first connection, then reuses it for every later connection. When the server's CA changes, for example during a managed Postgres CA rotation, a running gateway keeps trusting the old bundle until it restarts.
+
+`[openshell.gateway] database_tls_reload_interval_seconds` makes the gateway re-read the file at that interval. When the contents change, new connections verify the server against the new bundle. Open connections keep their TLS session until the pool replaces them. A read error keeps the current bundle and logs a warning. The equivalent flag and environment variable are `--db-tls-reload-interval-seconds` and `OPENSHELL_DB_TLS_RELOAD_INTERVAL_SECONDS`, and Helm deployments set the key under `gatewayConfig.openshell.gateway`.
+
+The reload is off by default. It requires an `sslrootcert` file path in the database URL, and it is not supported with `azure-workload-identity` authentication. The gateway rejects either case at startup, and rejects `0`.
+
+To rotate a CA without restarts, mount a bundle that holds the old and the new CA, wait for the next reload, switch the server to the new CA, then mount a bundle that holds only the new CA.
 
 ## Supervisor Session Transfers
 
@@ -1772,7 +1790,7 @@ client_ca_path = "/etc/openshell-tls/client-ca/ca.crt"
 [openshell.drivers.kubernetes]
 # Workspace isolation mode. "shared" renders all sandboxes into a single
 # namespace. "managed" auto-creates a K8s namespace per workspace
-# (openshell-{gateway_id}-{workspace}). "operator" maps each workspace to a
+# (readable or hashed). "operator" maps each workspace to a
 # pre-provisioned namespace discovered via label selector or drop-in file.
 workspace_mode                 = "shared"
 # Gateway identity used in managed-mode namespace naming. Defaults to the
@@ -2963,8 +2981,8 @@ listener has no separate naming mode. Keeping the same installation name and
 public HTTPS domain/port preserves the URL when switching between gateway and
 app-listener ingress.
 
-With `[openshell.gateway].service_hostname_format = "hashed"`, application URLs
-and discovery use the same 16-character label as gateway-mediated URLs. The
+When a service hostname uses a hash, application URLs and discovery use the
+same 16-character label as gateway-mediated URLs. The
 label includes the gateway installation name, workspace, sandbox, and service;
 application and gateway origins may still have different domains and ports.
 Use a unique gateway `name` among installations sharing an application domain.
@@ -3027,12 +3045,23 @@ retry, while failed reads still return errors rather than partial snapshots. A
 are generated in memory; supervisor serving does not depend on those hints or
 control-plane availability.
 
-Each gateway caches at most 16 workspace indexes. Each index accounts for up to
+Each workspace index accounts for up to
 `auth.discovery.max_workspace_cache_bytes` (64 MiB by default) across payloads,
 labels, and indexes, including undeployed declarations and referenced supervisor
-authority. Overflow returns `RESOURCE_EXHAUSTED`; increase the budget for larger
-workspaces while allowing memory for concurrent refreshes. Unused workers stop
-after five seconds. Initial hydration continues if a caller times out. Retry
+authority. Overflow within a single workspace returns `RESOURCE_EXHAUSTED`;
+increase the budget for larger workspaces while allowing memory for concurrent
+refreshes. Rather than capping the cache at 16 workspace slots, the gateway
+bounds retained indexes across workspaces to a target budget of
+`16 * auth.discovery.max_workspace_cache_bytes` (1 GiB by default), including
+fixed per-slot overhead (4 KiB plus workspace key length) so empty workspace
+slots cannot accumulate unboundedly. Eviction prefers stopped unreferenced
+slots before active or sleeping workers. If every candidate slot is actively
+referenced, admission may temporarily overshoot the budget rather than failing
+with `"discovery cache busy"`, and eviction retries automatically after each
+refresh, when readers release or cancel their handles, and when idle workers
+stop. Unused
+workers stop after five seconds. Initial hydration continues if a caller times
+out. Retry
 `UNAVAILABLE` while the index becomes ready; a request waits for invalidations
 known when it started, without waiting for later writes to stop.
 Watches recheck
@@ -3174,3 +3203,7 @@ All three values must be positive. Size the watch budgets for the number of cons
 replicas multiplied by their workspace subscriptions, allowing for reconnects.
 Identities sharing a certificate share the per-principal budget. Unary snapshot
 requests and per-workspace tenant quotas retain separate admission budgets.
+
+## Supervisor log history
+
+Sandbox log/event history lives on the owning supervisor. Gateways proxy reads and do not cache that history. Supervisor processes accept `--log-dir` or `OPENSHELL_LOG_DIR` to select one absolute log directory (default `/var/log`) for rotated text/OCSF files and per-sandbox API journals in its `history/` subdirectory. Use `--log-settings` / `OPENSHELL_SUPERVISOR_LOG_SETTINGS` for JSON history quotas, retention, and mirror settings, and `--metrics-bind-address` for an optional Prometheus listener. These are supervisor startup settings, not gateway TOML fields. It applies to dedicated and shared supervisors. An operator-provided persistent mount is required to retain files across container/pod replacement. See [Logs](/observability/logs#supervisor-log-storage) for quotas, errors, and collection limits. Older supervisors can continue using the deprecated gateway ingestion fallback; upgrading to supervisor-owned logs retires that sandbox’s gateway history.

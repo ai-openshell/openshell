@@ -15,10 +15,10 @@ A test VM uses a read-only distro disk and up to two writable qcow2 overlays:
 ### 1. The pieces: Nix-built, mostly shared through Cachix
 
 - **Distro bases (`images.nix`).** A Nix build boots each pinned Ubuntu 24.04 or Fedora 44 cloud image once to provision the test user and first-boot script. After shutdown, `qemu-img convert` flattens the writable overlay into a standalone compressed qcow2. The original partitions, filesystem metadata and package database stay intact. Direct boots use the distro kernel and initrd with the root UUID and, on Fedora, the Btrfs root subvolume.
-- **Pinned inputs.** Everything is pinned by hash. `guest-inputs.nix` holds what core's boot and k3s layers use (`cargo-nextest`, k3s and its images, Helm, the Agent Sandbox, OpenBao and SPIRE fixtures); the Docker debs and Fedora RPMs are in `packages-lock.json`, generated from the requests in `packages.nix` (see [Change a distro package](#change-a-distro-package)), and each feature's images are in its own file.
+- **Pinned inputs.** Everything is pinned by hash. `guest-inputs.nix` holds what core's boot and k3s layers use (`cargo-nextest`, k3s and its images, Helm, Agent Sandbox); the Docker debs and Fedora RPMs are in `packages-lock.json`, generated from the requests in `packages.nix` (see [Change a distro package](#change-a-distro-package)), and each feature's images are in its own file.
 - **File layers (`layers.nix`, `boot.nix`, `runtimes/`, `features/`).** Small `.tar.zst` archives of files written by `scripts/build-layer.py`: one boot layer per distro, one per container runtime's configuration (Docker, k3s, rootful or rootless Podman), and one per feature (Keycloak, OTLP, ...). Every file layer adds a `tmpfiles.d` rule so Fedora relabels its files for SELinux at boot, and each runtime layer writes `/etc/ansible/facts.d/tmachine.fact` naming the container runtime and its socket for the installers.
 - **Package-manager layers (`mkPackageLayer` in `packages.nix`).** Pinned packages installed by the distro's own package manager, so their scripts run and the package database lists them: `ubuntuDocker` (Docker's debs) and `fedora` (`git-core`). A Nix build (`run-in-vm.nix`, shared with base extraction) boots the base and boot layers in QEMU; a oneshot unit (`scripts/package-layer.sh`) chroots into an overlay of the root, runs `dpkg -i` or `rpm -U` offline (with `policy-rc.d` on Ubuntu, so services don't start), and saves the overlay's upper directory, the files the install wrote, as the layer. Package databases don't stack, so an environment has at most one, directly after its boot layers. The build fails if the install deletes a file from below, which layers can't express. It reruns only when the base or the packages change.
-- **Inputs disks.** Large container images (k3s airgap images, Keycloak, OTLP) ship on a small read-only ext4 disk rather than in the root filesystem: each environment gets one built from its base's images and its layers' `images`. QEMU attaches it as `/dev/vdb`, and `tmachine-inputs.service` mounts it at `/mnt/tmachine-inputs` (bind-mounting `k3s-airgap-images/` where k3s imports images at startup). Inputs disks and the images on them aren't pushed to Cachix: each image is pinned by digest and pulled from its registry, and the disk is built from them in about 13 s, where storing it would add up to a gigabyte to the cache whenever any image changes.
+- **Inputs disks.** Large container images (k3s airgap images, Keycloak, OTLP) ship on a small read-only ext4 disk rather than in the root filesystem: each environment gets one built from its base's images and its layers' `images`. `tmachine-inputs.service` finds the disk by its `tmachine-inputs` virtio serial and mounts it at `/mnt/tmachine-inputs`. The k3s runtime requires a bind mount of `k3s-airgap-images/` where k3s imports images at startup. Inputs disks and the images on them aren't pushed to Cachix: each image is pinned by digest and pulled from its registry, and the disk is built from them in about 13 s, where storing it would add up to a gigabyte to the cache whenever any image changes.
 
 ### 2. One environment, one Nix derivation
 
@@ -46,7 +46,7 @@ Ansible `inputs` and `vars` must have distinct names; `ansible_port` is reserved
 
 ### 4. Readiness inside the guest
 
-After SSH comes up, tmachine runs `sudo systemctl start tmachine-ready.target` (bounded by `JobTimeoutSec=300`). The target is active only once every fixture the environment needs is usable; if it fails, tmachine prints the failed units and their journals.
+After SSH comes up, tmachine runs `sudo systemctl start tmachine-ready.target`. The guest allows five minutes by default and 30 minutes on k3s for startup, workload rollouts and fixture setup. The host waits up to 30 minutes and 30 seconds for this command. The target is active only once every fixture the environment needs is usable; if it fails, tmachine prints the failed units and their journals.
 
 | Fixture | How it reports ready |
 |---|---|
@@ -89,7 +89,7 @@ Nothing relies on byte-identical outputs: an environment records a digest of its
 | Path | Purpose |
 |---|---|
 | `images.nix` | One-time upstream Ubuntu 24.04 / Fedora 44 Cloud initialization into `{vmlinuz, initrd, root-args, rootfs.qcow2, dirs, identity}` |
-| `guest-inputs.nix` | Pinned guest artifacts for core's boot and k3s layers (`cargo-nextest`, `k3s`, `helm`, fixture charts and container images) |
+| `guest-inputs.nix` | Pinned guest artifacts for core's boot and k3s layers (`cargo-nextest`, `k3s`, `helm`, Agent Sandbox) |
 | `packages.nix` | `mkPackageLayer`, and the Docker and Fedora package-manager layers with the packages they request |
 | `packages-lock.json`, `lock-packages.nix` | The package-manager layers' pinned packages, and the `lock-tmachine-packages` app that generates them |
 | `run-in-vm.nix` | Runs a VM inside a Nix build and collects its output (base extraction, package-manager layers) |
@@ -157,7 +157,7 @@ The module wraps `lib.<system>.tmachine`, which you can also use directly:
 | `bases` | Core's base environments (`ubuntu`, `fedora`, `ubuntu-docker-rootful`, `ubuntu-k3s`, `fedora-podman-rootful`, `fedora-podman-rootless`) |
 | `features` | Core's features, by name |
 | `tmachineLib` | The helpers features use for their files and images (see "Adding a feature") |
-| `mkEnvironment { name, base, features ? [], install ? null }` | An environment: a base plus features, and an optional install hook |
+| `mkEnvironment { name, base, features ? [], images ? [], install ? null }` | An environment: a base, features, images and an optional install hook |
 | `mkTmachine { environments, installers, testsuites, envsAttr ? "tmachine-envs" }` | The config and the wrappers: `tmachine`, `testRunner` (without toolchains), `mkTestRunner`, and `environments`, the disks by name |
 | `installers`, `testsuites` | Core's installers (such as `binaries`, `none`, the k3s ones) and testsuites (`shell`, `boot`), by name |
 | `ansible` | Core's Ansible tree, for playbooks: `"${ansible}/playbooks/<playbook>.yaml"` |
@@ -173,6 +173,19 @@ Expose its environments as `legacyPackages.<system>.tmachine-envs` (or the `envs
 The wrapper keeps a temporary Nix GC root for the selected environment through installation and the session. If you supply `--environment-dir`, keep its files available yourself.
 
 Environment and feature install hooks may share an input or variable name only when they declare the same value.
+
+The Docker, Podman and K3s bases include `e2e-python`. Environments and
+features can add [sandbox workloads](../workload/README.md) through `images`:
+
+```nix
+images = [ (tmachineLib.workload "e2e-mcp-conformance") ];
+```
+
+The installer loads the host-built archives into Docker, the gateway user's
+Podman store, or K3s containerd and sets the test image overrides. Files with
+`path` and `src` still go on the inputs disk.
+An installer with playbooks receives the declared archives and overrides.
+The `none` installer runs fixture hooks without resolving workload archives.
 
 ## Add a base
 
@@ -215,11 +228,11 @@ Implementation fields go beside `name` for universal features or inside the sele
 | Field | What it adds |
 |---|---|
 | `files`, `dirs`, `symlinks`, `units`, `nativeBuildInputs`, `extraBuild` | A file layer on any runtime. Each file needs exactly one of `src` or `content` (use `content = "";` for an empty file). `extraBuild` generates files at build time. |
-| `images` | `[ { path; src; zstd ? false; } ]` on the environment's inputs disk. Use relative destinations without empty, `.` or `..` components. |
+| `images` | A list of `tmachineLib.workload "name"` entries and/or `{ path; src; zstd ? false; }` files for the inputs disk. Use relative destinations without empty, `.` or `..` components. |
 | `container` | `{ name; image; ready; ports; env; volumes; args; }`: a Podman Quadlet container (rootful or rootless) or a Docker unit running `docker run`. `image` comes from `tmachineLib.image` and goes on the inputs disk; `ready` is a host command that succeeds once it's usable, which `tmachine-ready.target` waits for |
 | `driverSettings` | Requires a feature name matching `^[a-z0-9][a-z0-9-]*$`. Gateway settings for the environment's compute driver, written under `[openshell.drivers.<docker\|podman>]` |
 | `namespace`, `manifests` | k3s only. `manifests` go in k3s's auto-apply directory, after a Namespace object for `namespace` if given; fill in values such as the image with `pkgs.replaceVars` (see Keycloak) |
-| `helmChart` | k3s only, instead of `manifests`: `{ src; values; }`, an upstream chart installed by k3s's Helm controller into `namespace` |
+| `helmChart` | k3s only, instead of `manifests`: `{ src; releaseName?; valuesFile?; values?; }`. The Helm controller installs the chart in `namespace`. `values` override `valuesFile`. |
 | `ready`, `setup` | k3s only. `ready` lists workloads (`deployment/x`) in `namespace` whose rollout `tmachine-ready.target` waits for; `setup` is a script run once per disk after them (`kubectl` works), which may write `env.d` files |
 | `airgapImages` | k3s only. Images from `tmachineLib.image` in the inputs disk's `k3s-airgap-images/`, which k3s imports |
 | `helmValues` | k3s only. Values for OpenShell's chart, including gateway settings as `gatewayConfig` (`"openshell.gateway.otlp".endpoint = ...`), in `helm-values.d/<name>.yaml`, which the k3s installer applies before its own values. Helm keeps only the last value at a path, so an environment fails to evaluate when two features set the same path |
@@ -230,13 +243,25 @@ Implementation fields go beside `name` for universal features or inside the sele
    - Use only `tmachineLib`, so the feature works from another repository as is. Run `git add` on new files so Nix flakes can see them.
 2. Core builds `ubuntu-k3s-<feature>` for each feature automatically. Reference the environment in `tests/suites/ci-matrix.yaml`.
 
-On `ubuntu-k3s`, `additional-ca`, `ipv6`, `keycloak`, `mcp-conformance`, `oidc` and `otlp` are features. PostgreSQL, OpenBao, SPIRE, the corporate proxy and the content guard are still set up with Ansible at install time (`ansible/playbooks/k3s-*.yaml` and the `k3s-*` installers). Installers stay for choices made at install time: TLS, HA, the Agent Sandbox release, things built from the commit under test.
+### k3s installer prerequisites
 
-`ubuntu-k3s-autoscaling` uses the same Kubernetes runtime as `ubuntu-k3s`.
-Pair it with `k3s-autoscaling` for the
-`destructive/kubernetes-autoscaling` suite. Its pinned offline inputs include
-the official KEDA and Prometheus charts and their images; the installer
-provisions the controllers, metric storage, and PostgreSQL before OpenShell.
+Use the environment selected in `tests/suites/ci-matrix.yaml`. Each environment waits for its fixtures before Ansible installs OpenShell.
+
+| Environment | Fixtures | Installers |
+|---|---|---|
+| `ubuntu-k3s-postgres` | PostgreSQL | `k3s-ha`, `k3s-shared-supervisor-ha`, `k3s-session-migration` |
+| `ubuntu-k3s-ipv6-postgres` | IPv6 and PostgreSQL | `k3s-ha` |
+| `ubuntu-k3s-regcred` | Image pull Secret | Managed workspaces and naming upgrades |
+| `ubuntu-k3s-app-listener-tls` | Wildcard TLS Secret and test CA | App listeners |
+| `ubuntu-k3s-envoy` | Listener TLS, Envoy Gateway and GatewayClass | Both `k3s-service-router-envoy` variants |
+| `ubuntu-k3s-corporate-proxy` | Node proxy, cluster DNS, credentials and CA | `k3s-corporate-proxy` |
+| `ubuntu-k3s-openbao` | OpenBao with persistent storage, static unseal and Kubernetes auth | `k3s-credentials-vault` |
+| `ubuntu-k3s-spire` | SPIRE server, agents, CSI driver and Broker Service | `k3s-spire`, `k3s-spire-dedicated` |
+| `ubuntu-k3s-spire-additional-ca` | SPIRE and the test CA for HTTPS token refresh at `host.openshell.internal` | `k3s-spire` for `features/provider-token-exchange` |
+| `ubuntu-k3s-spire-node-local` | SPIRE without the Broker Service, plus PostgreSQL | `k3s-spire-node-local` |
+| `ubuntu-k3s-autoscaling` | PostgreSQL, KEDA, Prometheus and scrape policy | `k3s-autoscaling` |
+
+Anyone with access to cached layers can read the disposable listener, proxy and OpenBao keys. OpenBao generates the root token in the guest on first boot. The service router image and its discovery credentials stay with the installer.
 
 ## Change a distro package
 
@@ -262,9 +287,9 @@ Distro packages belong in the distro's package-manager layer (`packages.nix`): s
 ## Add an installer
 
 Follow `binaries` or a `k3sInstaller` variant in [installers.nix](installers.nix).
-For k3s, list fixture playbooks, Helm values in application order and exported
-variables. Stage new charts, manifests and images in [runtimes/k3s.nix](runtimes/k3s.nix)
-with pinned sources in [guest-inputs.nix](guest-inputs.nix). Check that
+For k3s, list Helm values in application order and exported variables. Keep
+playbooks for build artifacts and steps that depend on install order. Put
+pre-install fixtures and their pinned inputs in [features/](features/). Check that
 [openshell-k3s.yaml](ansible/playbooks/openshell-k3s.yaml) registers `openshell`.
 Publish [service settings](../support/README.md#environment-contract) under
 `/etc/openshell-test/env.d/`, one literal `OPENSHELL_TEST_<NAME>=<value>` per line.

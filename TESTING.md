@@ -5,6 +5,9 @@
 E2E tests run against a real OpenShell gateway. You can run them against your
 own deployment or use the same environments as CI.
 
+To test your compute driver,
+follow the [conformance walkthrough](tests/suites/conformance/README.md#running-it).
+
 - [testkit](tests/testkit/README.md) wraps a normal Rust test with
   `#[testkit::test]`. It injects a `Context` connected to a gateway and provides
   helpers for common operations like creating sandboxes, running commands,
@@ -23,7 +26,8 @@ own deployment or use the same environments as CI.
   inside it with nextest, and collects the results.
 - The [CI matrix](tests/suites/ci-matrix.yaml) defines which suites run in which
   environments. Each row pairs a suite with an environment and an installer.
-  CI uses the same runner you can use locally.
+  CI runs conformance with both dedicated supervisors (`k3s`) and a shared
+  supervisor (`k3s-shared-supervisor`) using the same runner you can use locally.
 
 The contract between a test and its environment is a set of environment
 variables. Any environment that satisfies that contract can run the test,
@@ -40,6 +44,7 @@ regardless of how it was provisioned.
 | Docker, Podman or VM driver behavior | [Desktop driver suites](https://github.com/ai-openshell/desktop/tree/main/tests/suites/drivers) |
 | State survives a disruption the runner applies between `seed` and `verify` | [Continuity](tests/suites/continuity/README.md) |
 | The test itself changes shared settings or disrupts a service | [Destructive](tests/suites/destructive/README.md) |
+| A real tool doing a realistic task, such as a build with `make` | [Workloads feature package](tests/suites/features/workloads/README.md) |
 
 ### Sharing a gateway
 
@@ -116,6 +121,13 @@ mise run test:rust     # cargo test --workspace
 ```
 
 Rust validation checks tracked Cargo lockfiles; run `mise run rust:lockfiles:check` to check them directly. If one is stale, refresh it with Cargo using its adjacent manifest, review the diff, and commit the update.
+
+Boundary-server tests whose fixtures use the test process's workload identity
+print a skip reason when the UID, GID, or supplementary groups include zero.
+Run them as an unprivileged user to exercise those fixtures. The dedicated warm
+connection and listener lifetime tests always cover IPv4; their IPv6 cases print
+a skip reason when IPv6 loopback is unavailable. Other bind failures still fail.
+Use `cargo test -- --show-output` to see skip messages from passing tests.
 
 ### TCP ports in tests
 
@@ -195,6 +207,22 @@ Tests for the repository's Python scripts use the `*_test.py` suffix and live
 next to the script they test. `mise run test:python-scripts` runs the release,
 test-guest gateway config, and license header script tests; other script tests
 have their own `test:*` tasks in `tasks/test.toml`.
+
+## Logging tests
+
+Logging compatibility runs in `drivers/kubernetes/logging` with the `k3s` and
+`k3s-shared-supervisor` installers. The destructive
+`destructive/kubernetes-logging` suite checks history and cursor retention
+across gateway/supervisor restarts and mirror recovery after replacement.
+
+For an existing disposable Helm fixture, set `OPENSHELL_TEST_KUBECONFIG`,
+`OPENSHELL_TEST_KUBE_NAMESPACE`, `OPENSHELL_TEST_KUBE_RELEASE`, and
+`OPENSHELL_TEST_DISPOSABLE_GATEWAY=1`. Run
+`mise run e2e:kubernetes:logging-compatibility` or
+`mise run e2e:kubernetes:logging`. These tasks do not provision a fixture.
+Recovery requires shared supervisors and a gateway port-forward that reconnects
+after replacement. The helper locates containers across the selected k3d/kind
+nodes; other environments must supply `OPENSHELL_TEST_KILL_CONTAINER`.
 
 ## Testing exposed services
 

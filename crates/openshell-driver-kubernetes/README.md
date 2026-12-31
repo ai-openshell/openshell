@@ -32,10 +32,11 @@ custom resources. It runs in-process with the gateway server and supports three
 workspace namespace modes via `workspace_mode`:
 
 - **Shared** (default): All sandboxes render into a single static namespace.
-  Resource names use `{workspace}--{name}` for collision avoidance.
+  New sandbox resources use deterministic hashed names.
 - **Managed**: The driver auto-creates/deletes a K8s namespace per workspace
-  (`openshell-{gateway_id}-{workspace_name}`) and creates a ServiceAccount in
-  each. On OpenShift, it leaves SCC annotations to the namespace allocator and
+  and creates a ServiceAccount in each. It reuses owned namespaces and uses
+  deterministic hashed names when it creates namespaces. On OpenShift, it
+  leaves SCC annotations to the namespace allocator and
   waits for the namespace's own MCS, UID-range, and supplemental-group
   annotations before provisioning sandbox resources. An existing namespace with
   a UID range but no MCS must be recreated so OpenShift can allocate a complete
@@ -551,7 +552,11 @@ scheduled on the node it claims as its pool member ID.
   The Sandbox's `openshell.ai/sandbox-runtime-node` annotation records the
   pinned node. The bootstrap Secret exists before the gate is removed; until the
   launch places the route, the supervisor refuses the runtime's dials and the
-  workload does not start.
+  workload does not start. If the kubelet terminally fails or evicts the
+  workload Pod, the driver replaces the controller's generic `Pod failed`
+  message in the `Ready=False/PodFailed` condition with the Pod's reason and
+  message (for example `Evicted: ...`). The reason stays `PodFailed`, so
+  restart and main-process handling are unchanged.
 - **Recovery and takeover.** Recovery reads the node annotation and skips a
   node-topology generation that lacks one. Placement, takeover, and recovery
   of a pinned instance only consider its own member, so a lost node
@@ -707,7 +712,8 @@ In a high-availability gateway, only the lease holder reconciles, while any
 replica can serve a lifecycle RPC. A restart marks the CR `Preparing` before it
 creates the supervisor Pod, and reconciliation respects that claim until the
 bootstrap grace period expires, then reaps it: a stale restart is suspended and
-a stale create is deleted. While the claim holds, reconciliation still re-checks
+a stale create is deleted. A create that already released its workload is
+suspended instead, so its workspace survives a node or gateway outage. While the claim holds, reconciliation still re-checks
 resource admission and the namespace workload fence, but defers the generation
 fence and control-path drift checks. The workload
 Pod stays behind its scheduling gate until the request releases the bootstrap.

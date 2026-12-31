@@ -230,6 +230,7 @@
           check-protobuf-compatibility = checkProtobufCompatibility;
           build-artifacts-test-archives = artifacts.testArchives;
           build-artifacts-test-images = artifacts.testImages;
+          workload-images = artifacts.workloadImages;
           build-artifacts-helm = artifacts.helm;
           vm-runtime = vmRuntime;
           tmachine = testMachines.package;

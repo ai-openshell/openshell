@@ -8,11 +8,8 @@
   muslTarget,
 }:
 let
-  # Every installer loads the sandbox workload image tests run python3 in.
-  e2ePythonImage = "images/openshell-e2e-python-dev.tar";
   k3sInputs = {
     openshell_cli_binary = "binaries/${muslTarget}/openshell";
-    openshell_e2e_python_image = e2ePythonImage;
     openshell_gateway_image = "images/openshell-gateway-tmachine.tar";
     openshell_helm_chart = "helm/openshell-0.0.0.tgz";
     openshell_sandbox_image = "images/openshell-sandbox-tmachine.tar";
@@ -26,9 +23,8 @@ let
   # (helm-values.d), `tls` serves the gateway over mTLS, and `testEnv`
   # is published to tests. `agentSandbox` names a staged Agent Sandbox
   # release other than the baseline (`v1alpha1` or `v1`, after
-  # guest-inputs.nix's agentSandboxReleases). `inputs` adds files and `vars`
-  # literal values for the fixture playbooks. Each installer is one disk
-  # layer, so installers share playbooks, not work.
+  # guest-inputs.nix's agentSandboxReleases). `inputs` adds files for
+  # build-dependent or install-ordered steps.
   k3sInstaller =
     {
       name,
@@ -38,13 +34,13 @@ let
       agentSandbox ? null,
       testEnv ? { },
       inputs ? { },
-      vars ? { },
     }:
     assert agentSandbox == null || guestInputs.agentSandboxReleases ? ${agentSandbox};
     {
       inherit name;
       playbooks = map (fixture: "${ansible}/playbooks/k3s-${fixture}.yaml") fixtures ++ [
         "${ansible}/playbooks/openshell-k3s.yaml"
+        "${ansible}/playbooks/installer-env.yaml"
       ];
       inputs =
         k3sInputs
@@ -56,12 +52,11 @@ let
           }) values
         );
       vars =
-        vars
-        // pkgs.lib.optionalAttrs tls { openshell_k3s_tls = "true"; }
+        pkgs.lib.optionalAttrs tls { openshell_k3s_tls = "true"; }
         // pkgs.lib.optionalAttrs (agentSandbox != null) {
           openshell_k3s_agent_sandbox = agentSandbox;
         }
-        // pkgs.lib.mapAttrs' (name: pkgs.lib.nameValuePair "openshell_k3s_test_env_${name}") testEnv;
+        // pkgs.lib.mapAttrs' (name: pkgs.lib.nameValuePair "openshell_test_env_${name}") testEnv;
     };
   sandboxNodeSelectorValues = "${ansible}/playbooks/files/k3s-values-sandbox-node-selector.yaml";
   serviceRouterInstaller =
@@ -69,9 +64,7 @@ let
     k3sInstaller {
       inherit name;
       fixtures = [
-        "app-listener-tls"
         "service-router-pki"
-        "envoy-gateway"
       ];
       values = [
         "${ansible}/playbooks/files/k3s-values-app-listener.yaml"
@@ -83,15 +76,14 @@ let
       ];
       tls = true;
       inputs.openshell_service_router_envoy_image = "images/openshell-service-router-envoy-tmachine.tar";
-      testEnv.OPENSHELL_TEST_APP_LISTENER_CA = "/etc/openshell-test/app-listener-ca.crt";
     };
   chartValues = file: "${../../deploy/helm/openshell/ci}/${file}";
   # A k3s installer for the app-listener suites
-  # (tests/suites/drivers/kubernetes/app-listener*): the listener's TLS
-  # Secret, its settings, and `topology`'s supervisors, then `values`, which
+  # (tests/suites/drivers/kubernetes/app-listener*): the listener's settings
+  # and `topology`'s supervisors, then `values`, which
   # come last so they can override the listener settings. The domain and port
   # published to tests must match k3s-values-app-listener.yaml and the
-  # certificate k3s-app-listener-tls.yaml issues. Shared supervisors receive
+  # certificate the app-listener-tls feature issues. Shared supervisors receive
   # their token only over TLS.
   appListenerInstaller =
     {
@@ -101,7 +93,6 @@ let
     }:
     k3sInstaller {
       inherit name;
-      fixtures = [ "app-listener-tls" ];
       values = [
         "${ansible}/playbooks/files/k3s-values-app-listener.yaml"
       ]
@@ -111,7 +102,6 @@ let
       ++ values;
       tls = topology == "shared";
       testEnv = {
-        OPENSHELL_TEST_APP_LISTENER_CA = "/etc/openshell-test/app-listener-ca.crt";
         OPENSHELL_TEST_APP_LISTENER_DOMAIN = "services.example.com";
         OPENSHELL_TEST_APP_LISTENER_PORT = "9443";
         OPENSHELL_TEST_APP_LISTENER_TOPOLOGY = topology;
@@ -128,12 +118,12 @@ let
     playbooks = [
       "${ansible}/playbooks/openshell.yaml"
       "${ansible}/playbooks/gateway.yaml"
+      "${ansible}/playbooks/installer-env.yaml"
     ];
     inputs = {
       openshell_cli_binary = "binaries/${muslTarget}/openshell";
       openshell_sandbox_binary = "binaries/${muslTarget}/openshell-sandbox";
       openshell_gateway_binary = "binaries/${gnuTarget}/openshell-gateway";
-      openshell_e2e_python_image = e2ePythonImage;
       openshell_supervisor_image = "images/openshell-supervisor-tmachine.tar";
       openshell_sandbox_image = "images/openshell-sandbox-tmachine.tar";
     };
@@ -147,7 +137,6 @@ in
   })
   (k3sInstaller {
     name = "k3s-ha";
-    fixtures = [ "postgres" ];
     values = [
       "${ansible}/playbooks/files/k3s-values-ha.yaml"
       sandboxNodeSelectorValues
@@ -156,10 +145,6 @@ in
   })
   (k3sInstaller {
     name = "k3s-autoscaling";
-    fixtures = [
-      "postgres"
-      "autoscaling"
-    ];
     values = [
       (chartValues "values-keda.yaml")
       (chartValues "values-keda-e2e.yaml")
@@ -182,7 +167,6 @@ in
   # supervisor requires gateway TLS.
   (k3sInstaller {
     name = "k3s-shared-supervisor-ha";
-    fixtures = [ "postgres" ];
     values = [
       "${ansible}/playbooks/files/k3s-values-ha.yaml"
       (chartValues "values-supervisor-ha.yaml")
@@ -200,7 +184,6 @@ in
   # proxy on the node, for the corporate-proxy feature suite.
   (k3sInstaller {
     name = "k3s-corporate-proxy";
-    fixtures = [ "corporate-proxy" ];
     values = [ (chartValues "values-corporate-proxy.yaml") ];
   })
   # The default install served over mTLS, with no unauthenticated users:
@@ -250,33 +233,25 @@ in
   # node-local, through the agent on the gateway's node.
   (k3sInstaller {
     name = "k3s-spire";
-    fixtures = [ "spire" ];
     values = [ (chartValues "values-supervisor-spiffe.yaml") ];
     tls = true;
   })
   (k3sInstaller {
     name = "k3s-spire-dedicated";
-    fixtures = [ "spire" ];
     values = [ (chartValues "values-dedicated-spiffe.yaml") ];
     tls = true;
     testEnv.OPENSHELL_TEST_SPIRE_DEDICATED = "true";
   })
   (k3sInstaller {
     name = "k3s-spire-node-local";
-    fixtures = [
-      "postgres"
-      "spire"
-    ];
     values = [
       (chartValues "values-supervisor-spiffe-node-local.yaml")
       "${ansible}/playbooks/files/k3s-values-spire-node-local.yaml"
     ];
     tls = true;
-    vars.spire_node_local = "true";
   })
   (k3sInstaller {
     name = "k3s-session-migration";
-    fixtures = [ "postgres" ];
     values = [
       (chartValues "values-gateway-session-migration.yaml")
       "${ansible}/playbooks/files/k3s-values-session-migration.yaml"
@@ -285,8 +260,20 @@ in
     testEnv.OPENSHELL_TEST_BASE_IMAGE = "openshell/e2e-python:dev";
   })
   (k3sInstaller {
+    name = "k3s-naming-upgrade-shared";
+    values = [ "${ansible}/playbooks/files/k3s-values-naming-upgrade.yaml" ];
+    testEnv.OPENSHELL_TEST_KUBE_NAMING_UPGRADE_MODE = "shared";
+  })
+  (k3sInstaller {
+    name = "k3s-naming-upgrade-managed";
+    values = [
+      "${ansible}/playbooks/files/k3s-values-naming-upgrade.yaml"
+      (chartValues "values-workspace-managed.yaml")
+    ];
+    testEnv.OPENSHELL_TEST_KUBE_NAMING_UPGRADE_MODE = "managed";
+  })
+  (k3sInstaller {
     name = "k3s-workspace-managed";
-    fixtures = [ "regcred" ];
     values = [
       (chartValues "values-workspace-managed.yaml")
       (chartValues "values-credential-driver-kubernetes-secrets.yaml")
@@ -309,9 +296,7 @@ in
   # directory on the node, where the child-sandboxes suite reads them.
   (k3sInstaller {
     name = "k3s-child-sandboxes";
-    fixtures = [ "gateway-ocsf" ];
     values = [ (chartValues "values-child-sandboxes.yaml") ];
-    testEnv.OPENSHELL_TEST_GATEWAY_OCSF_DIR = "/var/lib/openshell-test/ocsf";
   })
   (k3sInstaller {
     name = "k3s-credentials-secrets";
@@ -320,7 +305,6 @@ in
   })
   (k3sInstaller {
     name = "k3s-credentials-vault";
-    fixtures = [ "openbao" ];
     values = [ (chartValues "values-credential-driver-vault.yaml") ];
     testEnv.OPENSHELL_TEST_CREDENTIAL_DRIVER = "vault";
   })

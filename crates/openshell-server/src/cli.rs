@@ -21,7 +21,10 @@ use crate::certgen;
 use crate::compute::driver_config::GuestTlsPaths;
 use crate::config_file::{self, ConfigFile, GatewayFileSection};
 use crate::defaults::{self, LocalTlsPaths};
-use crate::{ComputeDriverRegistry, ServerStartupConfig, run_server, tracing_bus::TracingLogBus};
+use crate::{
+    ComputeDriverRegistry, ServerStartupConfig, record_forwarder::SandboxRecordForwarder,
+    run_server,
+};
 
 /// `OpenShell` gateway process - gRPC and HTTP server with protocol multiplexing.
 ///
@@ -217,6 +220,21 @@ struct RunArgs {
     )]
     db_lock_max_connections: Option<u32>,
 
+    /// Re-read the Postgres `sslrootcert` file every this many seconds and
+    /// apply a changed CA bundle to new connections.
+    ///
+    /// sqlx builds its TLS connector, including the root certificates, once
+    /// and reuses it for every later connection, so without this a CA bundle
+    /// change takes effect only after a restart. Open connections keep their
+    /// TLS session. When unset, the reload is off. Requires an `sslrootcert`
+    /// file path in the database URL and default database authentication.
+    #[arg(
+        long,
+        env = "OPENSHELL_DB_TLS_RELOAD_INTERVAL_SECONDS",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    db_tls_reload_interval_seconds: Option<u64>,
+
     /// Compute driver configured for this gateway.
     ///
     /// Accepts one registered driver name. When unset, the gateway runs
@@ -358,7 +376,7 @@ struct RunArgs {
     enable_gateway_service_auth: bool,
 
     /// Hostname format for exposed sandbox services: `readable` (default)
-    /// keeps `<workspace>--<sandbox>[--<service>]` hostnames; `hashed` mints
+    /// uses readable labels up to 63 characters and hashes longer labels. `hashed` always mints
     /// opaque one-label hostnames discriminated by the gateway installation
     /// name.
     #[arg(long, env = "OPENSHELL_SERVICE_HOSTNAME_FORMAT")]
@@ -757,7 +775,8 @@ fn assemble_server_config(
         .with_database_url(db_url)
         .with_database_auth(args.db_auth.unwrap_or_default())
         .with_database_max_connections(args.db_max_connections)
-        .with_database_lock_max_connections(args.db_lock_max_connections);
+        .with_database_lock_max_connections(args.db_lock_max_connections)
+        .with_database_tls_reload_interval_seconds(args.db_tls_reload_interval_seconds);
     if let Some(driver) = &args.compute_driver {
         config = config.with_compute_driver(driver);
     }
@@ -1031,7 +1050,7 @@ async fn run_from_args(
         tracing::debug!("gateway OCSF identity already initialized, keeping existing");
     }
 
-    let tracing_log_bus = TracingLogBus::new();
+    let record_forwarder = SandboxRecordForwarder::new();
     let ocsf_log = prepared
         .config_file
         .as_ref()
@@ -1065,7 +1084,7 @@ async fn run_from_args(
             filter_directives: &EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new(&prepared.config.log_level))
                 .to_string(),
-            tracing_log_bus: &tracing_log_bus,
+            record_forwarder: &record_forwarder,
             ocsf_log: ocsf_log.as_ref(),
             otlp: otlp_export.as_ref(),
             driver: compute_driver_tracing,
@@ -1222,7 +1241,7 @@ async fn run_from_args(
 
     let result = Box::pin(run_server(
         prepared,
-        tracing_log_bus,
+        record_forwarder,
         compute_drivers,
         metrics_recorder,
     ))
@@ -2103,6 +2122,12 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
         && arg_defaulted(matches, "db_lock_max_connections")
     {
         args.db_lock_max_connections = Some(max_connections);
+    }
+    if let Some(seconds) = file.database_tls_reload_interval_seconds
+        && args.db_tls_reload_interval_seconds.is_none()
+        && arg_defaulted(matches, "db_tls_reload_interval_seconds")
+    {
+        args.db_tls_reload_interval_seconds = Some(seconds);
     }
 }
 
@@ -5589,6 +5614,29 @@ database_lock_max_connections = 8
     }
 
     #[test]
+    fn file_db_tls_reload_interval_populates_args_when_cli_omits() {
+        Environment::new()
+            .remove("OPENSHELL_DB_TLS_RELOAD_INTERVAL_SECONDS")
+            .run(|| {
+                let (mut args, matches) =
+                    parse_with_args(&["openshell-gateway", "--db-url", "sqlite::memory:"]);
+                assert_eq!(
+                    args.db_tls_reload_interval_seconds, None,
+                    "the reload is off by default"
+                );
+                let file = config_file_from_toml(
+                    r"
+[openshell.gateway]
+database_tls_reload_interval_seconds = 60
+",
+                );
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+
+                assert_eq!(args.db_tls_reload_interval_seconds, Some(60));
+            });
+    }
+
+    #[test]
     fn db_lock_max_connections_rejects_a_zero_or_unparseable_ceiling() {
         Environment::new()
             .remove("OPENSHELL_DB_LOCK_MAX_CONNECTIONS")
@@ -5978,8 +6026,8 @@ enable_loopback_service_http = false
                     .expect("server config is prepared");
                 assert!(!prepared.config.service_routing.enabled);
                 assert_eq!(
-                    prepared.config.service_routing_discriminator(),
-                    Some("gateway-west")
+                    prepared.config.service_hostname().gateway_name,
+                    "gateway-west"
                 );
 
                 let invalid_path = state.path().join("invalid-gateway-name.toml");

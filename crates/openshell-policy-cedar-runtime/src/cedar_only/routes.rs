@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use miette::Result;
-use openshell_core::endpoint_path::path_specificity;
+use openshell_core::endpoint_path::{RouteMiss, path_specificity};
 use openshell_core::policy_identity::deterministic_policy_hash;
 use openshell_core::proto::{NetworkPolicyRule, SandboxPolicy as ProtoSandboxPolicy};
 use openshell_ocsf::{ConfigStateChangeBuilder, SeverityId, StateId, StatusId, ocsf_emit};
@@ -21,7 +21,7 @@ use openshell_policy_cedar::{
 use super::CEDAR_POLICY_NAME;
 use crate::policy_types::{
     DnsRecord, EndpointConfig, EndpointProtocol, EnforcementSetting, GraphqlPersistedQuery,
-    MatchedEndpoint, TlsSetting,
+    MatchedEndpoint, NetworkInput, TlsSetting,
 };
 
 /// The active Cedar policy and the provider settings delivered with it.
@@ -37,6 +37,7 @@ pub(super) struct LoadedPolicy {
     /// selected under, as the YAML engine's endpoint data does.
     pub(super) policy_hash: String,
     providers: Vec<ProviderEndpoint>,
+    plaintext_binaries: HashMap<String, Vec<AliasTarget>>,
     settings: Vec<EndpointSetting>,
     /// The provider rules compiled to Cedar, used only to select token-grant
     /// owners. `None` when no provider endpoint carries an owner.
@@ -46,8 +47,8 @@ pub(super) struct LoadedPolicy {
     /// The binary glob patterns the Cedar policy and the provider rules
     /// test, compiled with the YAML matcher.
     pub(super) binary_globs: BinaryGlobs,
-    /// The entrypoint process whose root filesystem `binary_aliases` and
-    /// `token_grants` were resolved in; 0 before it is known.
+    /// The process whose root filesystem was used to resolve binary paths.
+    /// Zero before the entrypoint is known.
     pub(super) entrypoint_pid: u32,
     /// Test-only: makes the next binary resolution fail, standing in for a
     /// provider rule set that compiles for one entrypoint process but not
@@ -126,9 +127,9 @@ impl LoadedPolicy {
             );
         }
         let mut providers = Vec::new();
-        for rule in policy.provider_credential_rules.values() {
+        for (name, rule) in &policy.provider_credential_rules {
             for endpoint in &rule.endpoints {
-                providers.push(ProviderEndpoint::from_proto(endpoint));
+                providers.push(ProviderEndpoint::from_proto(name, endpoint));
             }
         }
         let token_grants = crate::cedar_provider_rules::compile(
@@ -144,6 +145,10 @@ impl LoadedPolicy {
             cedar,
             policy_hash: deterministic_policy_hash(policy),
             providers,
+            plaintext_binaries: plaintext_binaries(
+                &policy.provider_credential_rules,
+                entrypoint_pid,
+            ),
             settings: policy
                 .endpoint_settings
                 .iter()
@@ -160,9 +165,8 @@ impl LoadedPolicy {
     /// `entrypoint_pid`.
     ///
     /// `rules` are the provider rules the policy was loaded with. The copy
-    /// shares the Cedar engine; only `binary_aliases`, `binary_globs`,
-    /// `token_grants`, and `entrypoint_pid` differ. Does no locking, so a caller can resolve the
-    /// active policy's copy outside the engine lock and swap it in later.
+    /// shares the Cedar engine and rebuilds the binary-dependent settings.
+    /// Callers can resolve the copy outside the engine lock and swap it in later.
     ///
     /// # Errors
     ///
@@ -185,6 +189,7 @@ impl LoadedPolicy {
             cedar: Arc::clone(&self.cedar),
             policy_hash: self.policy_hash.clone(),
             providers: self.providers.clone(),
+            plaintext_binaries: plaintext_binaries(rules, entrypoint_pid),
             settings: self.settings.clone(),
             binary_aliases: BinaryAliases::resolve(self.cedar.binary_alias_paths(), entrypoint_pid),
             binary_globs: BinaryGlobs::compile(&self.cedar, token_grants.as_ref()),
@@ -201,6 +206,7 @@ impl LoadedPolicy {
         self.entrypoint_pid != other.entrypoint_pid
             || self.binary_aliases != other.binary_aliases
             || self.binary_globs != other.binary_globs
+            || self.plaintext_binaries != other.plaintext_binaries
     }
 
     /// Builds the endpoint configs for an allowed connection to `host:port`.
@@ -224,6 +230,26 @@ impl LoadedPolicy {
     pub(super) fn endpoint_configs(&self, host: &str, port: u16) -> Vec<EndpointConfig> {
         let plan = self.route_plan(host, port);
         plan.routes.iter().map(|route| plan.build(route)).collect()
+    }
+
+    pub(super) fn credential_guards(&self, input: &NetworkInput) -> Vec<EndpointConfig> {
+        let plan = self.route_plan(&input.host, input.port);
+        plan.routes
+            .iter()
+            .map(|route| {
+                let mut config = plan.build(route);
+                // Binary scope restricts only the plaintext exception. All providers
+                // still participate in the CONNECT and inspection checks.
+                config.allow_plaintext_credentials = route
+                    .provider
+                    .and_then(|provider| provider.plaintext_rule.as_ref())
+                    .and_then(|name| self.plaintext_binaries.get(name))
+                    .is_some_and(|targets| {
+                        targets.iter().any(|target| target.matches_input(input))
+                    });
+                config
+            })
+            .collect()
     }
 
     /// Plans the endpoint configs for `host:port`, in the order
@@ -313,18 +339,26 @@ impl LoadedPolicy {
     /// Selected as the relay selects it: among the configs it inspects with,
     /// the one whose path matches with the highest specificity, the last
     /// such config on a tie.
-    pub(super) fn route_request(&self, host: &str, port: u16, path: &str) -> RequestRoute {
+    pub(super) fn route_request(
+        &self,
+        host: &str,
+        port: u16,
+        path: &str,
+        is_websocket: bool,
+    ) -> RequestRoute {
         let plan = self.route_plan(host, port);
-        match plan.select(path) {
-            Some(route) => RequestRoute::Routed {
+        match plan.select(path, is_websocket) {
+            Ok(route) => RequestRoute::Routed {
                 endpoint_path: route
                     .inspection
                     .as_ref()
                     .map(|(endpoint_path, _)| endpoint_path.clone())
                     .unwrap_or_default(),
             },
-            None if plan.routes.iter().any(Route::is_inspected) => RequestRoute::Unmatched,
-            None => RequestRoute::Uninspected,
+            Err(miss) if plan.routes.iter().any(Route::is_inspected) => {
+                RequestRoute::Unmatched(miss)
+            }
+            Err(_) => RequestRoute::Uninspected,
         }
     }
 
@@ -334,9 +368,12 @@ impl LoadedPolicy {
         host: &str,
         port: u16,
         path: &str,
+        is_websocket: bool,
     ) -> Option<EndpointConfig> {
         let plan = self.route_plan(host, port);
-        plan.select(path).map(|route| plan.build(route))
+        plan.select(path, is_websocket)
+            .ok()
+            .map(|route| plan.build(route))
     }
 
     /// Returns the `allowed_ips` of each provider endpoint matching
@@ -363,14 +400,10 @@ pub(super) enum RequestRoute {
     Uninspected,
     /// Cedar inspects the connection, but no inspected path matches the
     /// request, so the relay denies it before evaluation.
-    Unmatched,
+    Unmatched(RouteMiss),
     /// The request is inspected as the Cedar path `endpoint_path` declares.
     Routed { endpoint_path: String },
 }
-
-/// The deny reason for a request no inspected path matches, the same reason
-/// the relay reports.
-pub(super) const UNMATCHED_PATH: &str = "no L7 endpoint path matched request";
 
 /// The endpoint configs of one allowed connection, before they are built.
 struct RoutePlan<'a> {
@@ -407,12 +440,19 @@ impl Route<'_> {
 impl RoutePlan<'_> {
     /// Selects the route for a request to `path` as the relay selects a
     /// config: the most specific matching path, the last one on a tie.
-    fn select(&self, path: &str) -> Option<&Route<'_>> {
-        self.routes
-            .iter()
-            .filter(|route| route.is_inspected())
-            .filter(|route| crate::l7::endpoint_path_matches(&route.path, path))
-            .max_by_key(|route| path_specificity(&route.path))
+    fn select(&self, path: &str, is_websocket: bool) -> Result<&Route<'_>, RouteMiss> {
+        openshell_core::endpoint_path::select_http_route(
+            self.routes.iter().filter(|route| route.is_inspected()),
+            path,
+            is_websocket,
+            |route| &route.path,
+            |route| {
+                route
+                    .inspection
+                    .as_ref()
+                    .is_some_and(|(_, endpoint)| endpoint.protocol.is_websocket())
+            },
+        )
     }
 
     /// Builds the endpoint config for `route`.
@@ -616,6 +656,20 @@ impl PartialEq for AliasTarget {
 }
 
 impl AliasTarget {
+    fn matches_input(&self, input: &NetworkInput) -> bool {
+        let matches = |path: &std::path::Path| match self {
+            Self::Exact(exact) => path.to_str() == Some(exact.as_str()),
+            Self::Glob(_, glob) => glob.is_match(path),
+            Self::InvalidGlob(_) => false,
+        };
+        input.binary_path.is_absolute()
+            && (matches(&input.binary_path)
+                || input
+                    .ancestors
+                    .iter()
+                    .any(|path| path.is_absolute() && matches(path)))
+    }
+
     pub(super) fn new(target: String) -> Self {
         if !target.contains('*') {
             return Self::Exact(target);
@@ -759,6 +813,7 @@ struct ProviderEndpoint {
     /// The endpoint's credential settings, as the L7 config parser reads
     /// them (see [`provider_config`]).
     config: EndpointConfig,
+    plaintext_rule: Option<String>,
 }
 
 /// A provider endpoint's parsed `allowed_ips`, or why an entry is invalid.
@@ -778,9 +833,39 @@ fn parse_provider_allowed_ips(entries: &[String]) -> ProviderRanges {
         .collect()
 }
 
+fn plaintext_binaries(
+    rules: &HashMap<String, NetworkPolicyRule>,
+    entrypoint_pid: u32,
+) -> HashMap<String, Vec<AliasTarget>> {
+    let mut scopes = HashMap::new();
+    for (name, rule) in rules {
+        if !rule
+            .endpoints
+            .iter()
+            .any(|ep| ep.allow_plaintext_credentials)
+        {
+            continue;
+        }
+        let mut targets = Vec::new();
+        for binary in &rule.binaries {
+            targets.push(AliasTarget::new(binary.path.clone()));
+            if let Some(resolved) =
+                crate::binary_resolution::resolve_policy_binary(&binary.path, entrypoint_pid)
+            {
+                targets.push(AliasTarget::new(resolved));
+            }
+        }
+        scopes.insert(name.clone(), targets);
+    }
+    scopes
+}
+
 impl ProviderEndpoint {
-    fn from_proto(endpoint: &openshell_core::proto::NetworkEndpoint) -> Self {
+    fn from_proto(name: &str, endpoint: &openshell_core::proto::NetworkEndpoint) -> Self {
         Self {
+            plaintext_rule: endpoint
+                .allow_plaintext_credentials
+                .then(|| name.to_owned()),
             host: endpoint.host.to_ascii_lowercase(),
             ports: connection_ports(endpoint),
             allowed_ips: parse_provider_allowed_ips(&endpoint.allowed_ips),
