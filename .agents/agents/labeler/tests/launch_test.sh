@@ -32,6 +32,8 @@ case "$*" in
         sleep 0.1
         echo '{"status":"preview","commands":["gh api graphql"]}'
         echo 'OPENSHELL_AGENT_RESULT {"status":"complete","reason":"preview"}'
+        # The command completed but CLI teardown failed after printing the report.
+        if [[ "${OUTCOME:-}" == cleanup-* ]]; then exit 1; fi
         ;;
     *'provider create'*)
         if [[ "$*" == *'--credential GITHUB_TOKEN'* ]]; then
@@ -43,7 +45,8 @@ case "$*" in
         [[ "$id" =~ ^(github|claude)-labeler-[0-9a-f]{14}$ ]] || exit 3
         if [[ "$id" == "${CONFLICT:-none}"-* ]]; then echo 'already exists' >&2; exit 1; fi
         ;;
-    *'profile delete'*|*'provider delete'*|*'sandbox provider detach'*|*'sandbox delete'*) ;;
+    *'sandbox delete'*) [[ "${OUTCOME:-}" != cleanup-detach ]] ;;
+    *'profile delete'*|*'provider delete'*|*'sandbox provider detach'*) ;;
     *) exit 90 ;;
 esac
 STUB
@@ -121,10 +124,12 @@ for profile in github-labeler claude-labeler; do
     if grep -Fq "provider create --name $profile-" "$TEST_CALLS"; then exit 1; fi
     if [[ "$profile" == claude-labeler ]]; then grep -Fq 'provider delete github-labeler-' "$TEST_CALLS"; fi
 done
-for outcome in preview partial error timeout; do
+for outcome in preview partial error timeout cleanup-retry cleanup-detach; do
+    keep=--keep
+    if [[ "$outcome" == cleanup-* ]]; then keep=; fi
     : > "$TEST_CALLS"
     rc=0
-    OUTCOME="$outcome" bash "$ROOT_DIR/.agents/agents/labeler/run.sh" 5406 --keep --image "$image" -- --trusted-actor maintainer > "$tmp/output" 2>&1 || rc=$?
+    OUTCOME="$outcome" bash "$ROOT_DIR/.agents/agents/labeler/run.sh" 5406 ${keep:+"$keep"} --image "$image" -- --trusted-actor maintainer > "$tmp/output" 2>&1 || rc=$?
     if [[ "$outcome" == preview ]]; then [[ "$rc" == 0 ]]; else [[ "$rc" == 1 ]]; fi
     for profile in github-labeler claude-labeler; do
         name=$(awk -v profile="$profile" '$0 ~ ("^" profile "-") {print}' "$TEST_LAUNCH")
@@ -134,7 +139,9 @@ for outcome in preview partial error timeout; do
             /provider delete/ && $NF==name {provider=NR}
             /profile delete/ && $NF==name {profile=NR}
             END {
-                if (outcome=="timeout") first=deleted
+                if (outcome=="cleanup-detach") {
+                    if (deleted && deleted < detached) first=detached
+                } else if (outcome=="cleanup-retry" || outcome=="timeout") first=deleted
                 else if (!deleted) first=detached
                 exit !(first && first < provider && provider < profile)
             }' "$TEST_CALLS" || { cat "$TEST_CALLS"; exit 1; }

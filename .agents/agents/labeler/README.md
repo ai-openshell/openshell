@@ -109,7 +109,10 @@ The launcher waits up to ten minutes for the report and terminal status.
 A blocked run exits 2. A partial write, failure or missing report fails the job.
 Profiles and credentials use fresh IDs on every launch. A collision fails closed.
 A timeout preserves partial output and requests sandbox deletion before cleanup.
-Check labels and confirm cleanup before retrying a failed or interrupted job.
+Without `--keep`, a failed launch retries sandbox deletion even after a terminal
+report. If deletion fails, the launcher attempts to detach temporary providers
+before deleting them. Check labels and confirm cleanup before retrying a failed
+or interrupted job.
 A hard kill can bypass cleanup. Detach any remaining providers, then remove
 the per-run providers and profiles identified in the launch log.
 With `--keep`, a confirmed terminal report preserves the sandbox, supervisor
