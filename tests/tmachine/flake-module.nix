@@ -19,7 +19,12 @@
 # feature and runtime. README.md, "Using tmachine from another repository",
 # has the full example.
 { tmachineFor }:
-{ lib, flake-parts-lib, ... }:
+{
+  lib,
+  flake-parts-lib,
+  self,
+  ...
+}:
 let
   inherit (lib) mkOption types;
   # A name of one of core's, or your own attrset.
@@ -106,6 +111,7 @@ in
             inherit (cfg) environments;
           };
           machines = t.mkTmachine {
+            flakeHash = self.narHash;
             environments = map (environment: resolve { inherit environment; }) (
               builtins.attrNames cfg.environments
             );

@@ -512,7 +512,7 @@ in
       guest = toolchains."${pkgs.stdenv.hostPlatform.parsed.cpu.name}-musl";
       consumerWith =
         environments:
-        flake-parts.lib.mkFlake { inputs.self = { }; } {
+        flake-parts.lib.mkFlake { inputs.self.narHash = "test-consumer"; } {
           systems = [ system ];
           imports = [ tmachineModule ];
           perSystem.tmachine = {
@@ -523,7 +523,10 @@ in
           };
         };
       consumer = consumerWith {
-        ubuntu-docker-rootful.base = "ubuntu-docker-rootful";
+        ubuntu-docker-rootful = {
+          base = "ubuntu-docker-rootful";
+          features = [ "additional-ca" ];
+        };
         docker = {
           base = "ubuntu-docker-rootful";
           features = [
@@ -538,6 +541,11 @@ in
         };
       };
       envs = consumer.legacyPackages.${system}.tmachine-envs;
+      withCa = library.mkEnvironment {
+        name = "with-ca";
+        base = bases.ubuntu-docker-rootful;
+        features = [ features.additional-ca ];
+      };
       # A feature on a runtime it doesn't run on fails evaluation.
       rejected =
         (builtins.tryEval
@@ -550,11 +558,12 @@ in
         ).success;
     in
     assert pkgs.lib.assertMsg (!rejected) "tmachine-flake-module: otlp on Docker should fail";
+    assert envs.ubuntu-docker-rootful.drvPath == withCa.disk.drvPath;
     assert
       (consumer.legacyPackages.${system}.tmachine-select {
         environment = "ubuntu-docker-rootful";
         additions = [ "consumer-file" ];
-      }).drvPath != "";
+      }).disk.drvPath == envs.docker.drvPath;
     pkgs.writeText "tmachine-flake-module-check" ''
       docker: ${builtins.unsafeDiscardStringContext envs.docker.drvPath}
       podman: ${builtins.unsafeDiscardStringContext envs.podman.drvPath}

@@ -161,6 +161,11 @@ A repository on [flake-parts](https://flake.parts) imports core's module and lis
 }
 ```
 
+Presets may share their base's name. Their defaults still apply before additions.
+For added features, the wrapper checks the Git snapshot against the source hash
+of the flake that built it before loading install hooks. After changing tracked
+files, rerun `nix run` from the checkout to refresh the wrapper.
+
 The module exports named disks under `legacyPackages.tmachine-envs` and the
 selection function `legacyPackages.tmachine-select`. It builds `packages.tmachine`,
 `openshell-test-runner`, `openshell-test-runner-prebuilt` and `openshell-test-matrix`
@@ -179,7 +184,7 @@ The module wraps `lib.<system>.tmachine`, which you can also use directly:
 | `features` | Core's features, by name |
 | `tmachineLib` | The helpers features use for their files and images (see "Adding a feature") |
 | `mkEnvironment { name, base, features ? [], images ? [], install ? null }` | An environment: a base, features, images and an optional install hook |
-| `mkTmachine { environments, installers, testsuites, envsAttr ? "tmachine-envs" }` | The config and the wrappers: `tmachine`, `testRunner` (without toolchains), `mkTestRunner`, and `environments`, the disks by name |
+| `mkTmachine { environments, installers, testsuites, flakeHash ? null, envsAttr ? "tmachine-envs" }` | The config and the wrappers: `tmachine`, `testRunner` (without toolchains), `mkTestRunner`, and `environments`, the disks by name. Set `flakeHash = self.narHash;` for feature additions. |
 | `installers`, `testsuites` | Core's installers (such as `binaries`, `none`, the k3s ones) and testsuites (`shell`, `boot`), by name |
 | `ansible` | Core's Ansible tree, for playbooks: `"${ansible}/playbooks/<playbook>.yaml"` |
 

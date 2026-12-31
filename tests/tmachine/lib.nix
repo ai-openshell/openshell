@@ -191,20 +191,13 @@ rec {
       additions ? [ ],
     }:
     let
-      lib = pkgs.lib;
+      # A preset may have the same name as its base. Look up the base
+      # directly in the base registry, never through another preset.
       spec = environments.${environment} or { base = environment; };
       defaults = spec.features or [ ];
       selected = defaults ++ additions;
       lookup = registry: value: if builtins.isString value then registry.${value} else value;
-      bare =
-        spec.base == environment
-        && defaults == [ ]
-        && spec.images or [ ] == [ ]
-        && spec.install or null == null;
     in
-    assert lib.assertMsg (
-      !(bases ? ${environment}) || bare
-    ) "tmachine: environment shadows base ${environment}";
     mkEnvironment {
       name = environment;
       base = lookup bases spec.base;
@@ -224,6 +217,7 @@ rec {
     in
     pkgs.runCommand "tmachine-env-selection"
       {
+        passthru.disk = env.disk;
         preferLocalBuild = true;
         allowSubstitutes = false;
       }
@@ -247,14 +241,14 @@ rec {
   #   (TMACHINE_ARTIFACTS, `<repository root>/artifacts` by default), and a
   #   missing one is an error; `vars` are literal values, passed as they are.
   #
-  # The wrappers run from the repository's checkout (they use its root to
-  # find the flake and the artifacts) and need `nix` on PATH, as under
-  # `nix run`.
+  # - flakeHash: the consumer's self.narHash. Required for additions,
+  #   whose hooks must come from the wrapper's source, not the current repo.
   mkTmachine =
     {
       environments,
       installers,
       testsuites,
+      flakeHash ? null,
       envsAttr ? "tmachine-envs",
       name ? "tmachine",
     }:
@@ -266,23 +260,24 @@ rec {
         inherit installers testsuites;
       };
 
-      # Prints an environment's boot files, for TMACHINE_RESOLVE_ENVIRONMENT:
-      # it builds `${envsAttr}.<environment>` from the checkout's flake.
-      # tmachine runs it when it isn't given --environment-dir; the binary
-      # makes no git or Nix calls itself.
+      # Named environments already have trusted hooks in config. A selection
+      # also supplies host-side playbooks, so pin its flake at wrapper build time.
       resolveEnvironment = pkgs.writeShellApplication {
         name = "${name}-resolve-environment";
         runtimeInputs = [ pkgs.git ];
         text = ''
           root=$(git rev-parse --show-toplevel)
           if (( $# > 1 )); then
-            # Only the checkout path and request come from the caller. Keep
-            # both out of the Nix expression, which selects the locked flake.
+            # Verify the immutable snapshot before evaluating it. Pinning its
+            # hash keeps the entire checkout out of the wrapper's closure.
             export TMACHINE_ROOT="$root" TMACHINE_NAME="$1" TMACHINE_FEATURES="$2"
             exec nix build --out-link "$TMACHINE_ENVIRONMENT_OUT_LINK" --print-out-paths --impure --expr '
               let
-                flake = builtins.getFlake (builtins.getEnv "TMACHINE_ROOT");
-              in flake.legacyPackages.${pkgs.stdenv.hostPlatform.system}.tmachine-select {
+                src = builtins.fetchTree { type = "git"; url = builtins.getEnv "TMACHINE_ROOT"; };
+                flake = builtins.getFlake (builtins.unsafeDiscardStringContext src.outPath);
+              in if src.narHash != ${builtins.toJSON flakeHash} then
+                throw "tmachine: wrapper source mismatch; rebuild the wrapper from this checkout with flakeHash = self.narHash"
+              else flake.legacyPackages.${pkgs.stdenv.hostPlatform.system}.tmachine-select {
                 environment = builtins.getEnv "TMACHINE_NAME";
                 additions = builtins.fromJSON (builtins.getEnv "TMACHINE_FEATURES");
               }'
