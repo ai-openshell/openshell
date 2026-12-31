@@ -204,6 +204,11 @@ in
 {
   package = core.tmachine;
   unwrapped = tmachine;
+  lockPackages = import ./lock-packages.nix {
+    inherit pkgs;
+    inherit (images) cloudImages;
+    inherit (packages) requests;
+  };
   inherit (core) config environments;
   select = library.selectionPackage resolve;
   inherit testRunner testRunnerUnwrapped;
