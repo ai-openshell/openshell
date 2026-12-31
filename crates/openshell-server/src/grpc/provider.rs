@@ -4190,6 +4190,27 @@ fn profiles_from_import_items(
                 });
             }
         }
+        for credential in &profile.credentials {
+            let mechanism = credential
+                .token_grant
+                .as_ref()
+                .and_then(|grant| grant.client_authentication.as_ref())
+                .map(|authentication| authentication.mechanism);
+            if let Some(mechanism) = mechanism
+                && openshell_core::proto::ProviderCredentialTokenGrantClientAuthenticationMechanism::try_from(mechanism).is_err()
+            {
+                diagnostics.push(ProfileValidationDiagnostic {
+                    source: source.clone(),
+                    profile_id: profile.id.clone(),
+                    field: "credentials.token_grant.client_authentication.mechanism".to_string(),
+                    message: format!(
+                        "unsupported client_authentication mechanism {mechanism} for credential '{}'",
+                        credential.name
+                    ),
+                    severity: "error".to_string(),
+                });
+            }
+        }
         profiles.push((source, ProviderTypeProfile::from_proto(profile)));
     }
     (profiles, diagnostics)
@@ -4912,7 +4933,7 @@ async fn exchange_provider_subject_token_inner(
         .subject_token
         .as_ref()
         .ok_or_else(|| token_grant_configuration_status(tonic::Code::FailedPrecondition))?;
-    if subject_token.source != "provider_credential" {
+    if subject_token.source.trim() != oauth::SUBJECT_TOKEN_SOURCE_PROVIDER_CREDENTIAL {
         return Err(token_grant_configuration_status(
             tonic::Code::FailedPrecondition,
         ));
@@ -4975,7 +4996,7 @@ async fn exchange_provider_subject_token_inner(
     let token_response = perform_intermediate_token_exchange(
         &token_grant.token_endpoint,
         &TokenExchangeParams {
-            client_assertion: &gateway_jwt_svid,
+            client_assertion: Some(&gateway_jwt_svid),
             client_assertion_type: &token_grant.client_assertion_type,
             subject_token: &stored_subject_token,
             subject_token_type: &subject_token.subject_token_type,
@@ -5012,6 +5033,13 @@ fn validate_intermediate_grant_configuration(
     subject_credential: &str,
 ) -> Result<(Option<std::time::Duration>, Option<i64>), Status> {
     oauth::parse_token_endpoint_url(&grant.token_endpoint).map_err(TokenGrantFailure::to_status)?;
+    // The intermediate exchange always sends a client assertion, so refuse a
+    // grant that configures anything else, including an unknown mechanism.
+    if oauth::resolve_client_assertion(grant.client_authentication.as_ref()) != Some(true) {
+        return Err(token_grant_configuration_status(
+            tonic::Code::FailedPrecondition,
+        ));
+    }
     let cache_ttl = grant
         .cache_ttl
         .as_ref()
@@ -6772,7 +6800,25 @@ pub(super) mod tests {
                 token_endpoint: format!("ftp://example.com/{SECRET}"),
                 ..valid.clone()
             };
+            let with_mechanism = |mechanism| ProviderCredentialTokenGrant {
+                client_authentication: Some(
+                    openshell_core::proto::ProviderCredentialTokenGrantClientAuthentication {
+                        mechanism,
+                        credential: None,
+                    },
+                ),
+                ..valid.clone()
+            };
+            let unknown_mechanism = with_mechanism(99);
+            let no_authentication = with_mechanism(
+                openshell_core::proto::ProviderCredentialTokenGrantClientAuthenticationMechanism::None as i32,
+            );
+            assert!(
+                validate_intermediate_grant_configuration(&valid, &provider, "subject").is_ok()
+            );
             for (grant, provider, code) in [
+                (&unknown_mechanism, &provider, Code::FailedPrecondition),
+                (&no_authentication, &provider, Code::FailedPrecondition),
                 (&negative_ttl, &provider, Code::InvalidArgument),
                 (&valid, &bad_expiry, Code::FailedPrecondition),
                 (&bad_endpoint, &provider, Code::FailedPrecondition),
@@ -6870,7 +6916,7 @@ pub(super) mod tests {
                 String::from_utf8_lossy(&request).to_ascii_lowercase()
             });
             let params = TokenExchangeParams {
-                client_assertion: SECRET,
+                client_assertion: Some(SECRET),
                 client_assertion_type: "",
                 subject_token: SECRET,
                 subject_token_type: "",
@@ -6995,6 +7041,7 @@ pub(super) mod tests {
             env_vars: Vec::new(),
             required: false,
             stable_placeholder: false,
+            gce_metadata_token: false,
             auth_style: "bearer".to_string(),
             header_name: "Authorization".to_string(),
             query_param: String::new(),
@@ -7012,6 +7059,7 @@ pub(super) mod tests {
                 subject_token: None,
                 scopes: vec!["openid".to_string()],
                 requested_token_type: String::new(),
+                client_authentication: None,
                 cache_ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
                 audience_overrides: service_audiences
                     .iter()
@@ -8563,6 +8611,7 @@ pub(super) mod tests {
             env_vars: vec![env_var.to_string()],
             required: true,
             stable_placeholder: false,
+            gce_metadata_token: false,
             auth_style: "bearer".to_string(),
             header_name: "authorization".to_string(),
             query_param: String::new(),
@@ -8636,6 +8685,7 @@ pub(super) mod tests {
             env_vars: vec![env_var.to_string()],
             required,
             stable_placeholder: false,
+            gce_metadata_token: false,
             auth_style: "bearer".to_string(),
             header_name: "authorization".to_string(),
             query_param: String::new(),
@@ -8653,6 +8703,7 @@ pub(super) mod tests {
             env_vars: Vec::new(),
             required: true,
             stable_placeholder: false,
+            gce_metadata_token: false,
             auth_style: "bearer".to_string(),
             header_name: "authorization".to_string(),
             query_param: String::new(),
@@ -8668,6 +8719,7 @@ pub(super) mod tests {
                 subject_token: None,
                 scopes: vec!["read".to_string()],
                 requested_token_type: String::new(),
+                client_authentication: None,
                 cache_ttl: Some(prost_types::Duration {
                     seconds: 300,
                     nanos: 0,
@@ -9010,6 +9062,92 @@ pub(super) mod tests {
             diagnostic.field == "credentials.refresh.refresh_before"
                 && diagnostic.message.contains("valid non-negative duration")
         }));
+    }
+
+    #[tokio::test]
+    async fn profile_writes_reject_unknown_client_authentication_mechanism() {
+        let state = test_server_state().await;
+        let workspace = || {
+            Some(openshell_core::proto::workspace_selector(
+                "default".to_string(),
+            ))
+        };
+        let has_diagnostic = |diagnostics: &[ProviderProfileDiagnostic]| {
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.field == "credentials.token_grant.client_authentication.mechanism"
+                    && diagnostic.message.contains("99")
+            })
+        };
+        let mut profile = custom_profile("unknown-mechanism");
+        let mut credential = token_grant_credential("access_token");
+        credential
+            .token_grant
+            .as_mut()
+            .unwrap()
+            .client_authentication = Some(
+            openshell_core::proto::ProviderCredentialTokenGrantClientAuthentication {
+                mechanism: 99,
+                credential: None,
+            },
+        );
+        profile.credentials = vec![credential];
+
+        let imported = handle_import_provider_profiles(
+            &state,
+            authed_request(ImportProviderProfilesRequest {
+                profiles: vec![ProviderProfileImportItem {
+                    profile: Some(profile.clone()),
+                    source: "unknown.proto".to_string(),
+                }],
+                workspace_scope: workspace(),
+                request_id: String::new(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(!imported.imported);
+        assert!(has_diagnostic(&imported.diagnostics));
+
+        state
+            .store
+            .put_message(&stored_provider_profile(custom_profile(
+                "unknown-mechanism",
+            )))
+            .await
+            .unwrap();
+        let before: StoredProviderProfile = state
+            .store
+            .get_message_by_name("default", "unknown-mechanism")
+            .await
+            .unwrap()
+            .unwrap();
+        profile.resource_version = before.metadata.as_ref().unwrap().resource_version;
+        let updated = handle_update_provider_profiles(
+            &state,
+            authed_request(UpdateProviderProfilesRequest {
+                request_id: String::new(),
+                profile: Some(ProviderProfileImportItem {
+                    profile: Some(profile),
+                    source: "unknown.proto".to_string(),
+                }),
+                expected_resource_version: 0,
+                id: "unknown-mechanism".to_string(),
+                workspace_scope: workspace(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(!updated.updated);
+        assert!(has_diagnostic(&updated.diagnostics));
+        let after: StoredProviderProfile = state
+            .store
+            .get_message_by_name("default", "unknown-mechanism")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, before);
     }
 
     #[tokio::test]
@@ -14169,6 +14307,7 @@ pub(super) mod tests {
                             token_grant_owners: Vec::new(),
                             required: true,
                             stable_placeholder: false,
+                            gce_metadata_token: false,
                             auth_style: "bearer".to_string(),
                             header_name: "authorization".to_string(),
                             query_param: String::new(),

@@ -251,6 +251,9 @@ mod tests {
     // and the public/durable overlap remain unchanged.
     // The service backend HTTP version is part of both schemas. Legacy
     // endpoint records omit it and continue to use HTTP/1.1.
+    // Provider token grants add a client_authentication message and credentials
+    // add gce_metadata_token. Both are new tags whose zero values keep the
+    // prior behavior, so earlier profile payloads decode unchanged.
     // Installation acknowledgements, peer discovery invalidation, and log
     // relays extend control protocols without changing durable schemas.
     // Deprecated PushSandboxLogs restores two public-only message roots;
@@ -263,14 +266,14 @@ mod tests {
     // and durable refresh rows share the JwtBearerScopePlacement enum.
     // Provisioning-event imports add a public-only relay operation.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "37102329aa7047ff7591a9d7e4c00d726bafa54cd9a2a2fd7c2f92233b9232c4";
+        "b799ee203f73e14fc88dc41dc5640da1cf104a85ef329a7c86d680dadf27b271";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     // Fields 119 and 120 pin the JWT audience and scope placement at configuration.
     const DURABLE_SCHEMA_SHA256: &str =
-        "be48ee152fc0b48fcdf7696fe340a48b5078cd47ab90f546e3e1fd272cc47641";
+        "f7f2a706753315a07620912c75361e514a647633ce138e30e1248eef00360f19";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
-        "8b97e8e6deadae118eb02155fc2c254e640acc2d38f769eeee4e062a6eabc7f6";
+        "e1d15124aea497f4e94b8ef84faf9d1219e6d57692c29b7d5b7946df3ef37b86";
     // Encoded with the schema that omitted stable_placeholder. Keep these
     // bytes fixed so the current encoder cannot hide a compatibility change.
     const LEGACY_STATIC_PROFILE: &str = "0a240a116c65676163792d70726f66696c652d6964120d6c65676163792d737461746963280712510a0d6c65676163792d73746174696312184c6567616379207374617469632063726564656e7469616c2a260a076170695f6b65791a1153594e5448455449435f4150495f4b455920012a06626561726572";
@@ -833,9 +836,9 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (378, 34),
-                (105, 24),
-                (89, 24),
+                (380, 35),
+                (107, 25),
+                (91, 25),
                 PUBLIC_RPC_SCHEMA_SHA256,
                 DURABLE_SCHEMA_SHA256,
                 PUBLIC_DURABLE_OVERLAP_SHA256
