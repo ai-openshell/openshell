@@ -77,9 +77,10 @@ use openshell_core::proto::{
 };
 use openshell_core::proto::{
     CreateSecretRequest, DeleteSecretRequest, DeleteSecretResponse, GetSecretRequest,
-    InlineProviderRefreshSecretsRequest, InlineProviderRefreshSecretsResponse, ListSecretsRequest,
-    ListSecretsResponse, RevealSecretRequest, RevealSecretResponse, SecretResponse,
-    SetSecretRefreshUseRequest, UpdateSecretRequest,
+    InlineProviderRefreshSecretsRequest, InlineProviderRefreshSecretsResponse,
+    IssueGitHubAppJwtRequest, IssueGitHubAppJwtResponse, ListSecretsRequest, ListSecretsResponse,
+    RevealSecretRequest, RevealSecretResponse, SecretResponse, SetSecretRefreshUseRequest,
+    UpdateSecretRequest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -916,9 +917,10 @@ impl OpenShell for OpenShellService {
     ) -> Result<Response<SecretResponse>, Status> {
         let targets = {
             let request = request.get_ref();
-            mutation_audit::scoped(
+            mutation_audit::secret_targets(
                 request.workspace_scope.as_ref(),
-                [mutation_audit::requested("secret", &request.name)],
+                &request.name,
+                request.github_app_jwt_issuer,
             )
         };
         mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
@@ -944,9 +946,10 @@ impl OpenShell for OpenShellService {
     ) -> Result<Response<SecretResponse>, Status> {
         let targets = {
             let request = request.get_ref();
-            mutation_audit::scoped(
+            mutation_audit::secret_targets(
                 request.workspace_scope.as_ref(),
-                [mutation_audit::requested("secret", &request.name)],
+                &request.name,
+                request.github_app_jwt_issuer,
             )
         };
         mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
@@ -978,6 +981,24 @@ impl OpenShell for OpenShellService {
             )
         };
         mutation_audit::audited(targets, secret::handle_reveal_secret(&self.state, request)).await
+    }
+
+    async fn issue_git_hub_app_jwt(
+        &self,
+        request: Request<IssueGitHubAppJwtRequest>,
+    ) -> Result<Response<IssueGitHubAppJwtResponse>, Status> {
+        let req = request.get_ref();
+        let targets = mutation_audit::secret_targets(
+            req.workspace_scope.as_ref(),
+            &req.name,
+            Some(req.app_id),
+        );
+        // Like RevealSecret, this credential must never enter mutation replay.
+        mutation_audit::audited(
+            targets,
+            secret::handle_issue_git_hub_app_jwt(&self.state, request),
+        )
+        .await
     }
 
     async fn set_secret_refresh_use(

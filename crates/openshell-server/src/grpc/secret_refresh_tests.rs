@@ -195,6 +195,7 @@ async fn create_secret(state: &Arc<ServerState>, value: &str, allowed_endpoint: 
             name: "acme".to_string(),
             description: String::new(),
             value: value.to_string(),
+            github_app_jwt_issuer: None,
             refresh_use: Some(SecretRefreshUse {
                 allowed_endpoints: vec![allowed_endpoint.to_string()],
             }),

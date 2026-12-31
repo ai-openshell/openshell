@@ -261,7 +261,7 @@ For browser sign-in with a public OAuth client, use `openshell provider refresh 
 
 Prefer `--secret-material-env KEY[=ENVVAR]` for secret refresh material. `--material KEY=VALUE` is for non-secret material; `--secret-material-key` marks supplied material keys as secret.
 
-When many providers share one OAuth client secret, store it once as a workspace secret and reference it with `--material-secret client_secret=NAME`. Rotating it with `openshell secret update` reaches every referencing provider at its next refresh. A secret only reaches its allowed token endpoints (`--allowed-endpoint` at creation); one without them is reveal-only and cannot be referenced. On a gateway with `enable_secret_endpoint_updates`, an mTLS operator can change them with `openshell secret update-endpoints NAME --add URL|--remove URL|--clear`. and `openshell secret delete` fails while a refresh references it; run `openshell provider refresh inline-secrets` to copy the value into the provider first. The gateway operator must set `enable_workspace_secrets`. See `openshell secret --help`.
+When many providers share one OAuth client secret, store it once as a workspace secret and reference it with `--material-secret client_secret=NAME`. Rotating it with `openshell secret update` reaches every referencing provider at its next refresh. A secret only reaches its allowed token endpoints (`--allowed-endpoint` at creation); one without them cannot supply provider refresh material. On a gateway with `enable_secret_endpoint_updates`, an mTLS operator can change them with `openshell secret update-endpoints NAME --add URL|--remove URL|--clear`. `openshell secret delete` fails while a refresh references it; run `openshell provider refresh inline-secrets` to copy the value into the provider first. The gateway operator must set `enable_workspace_secrets`. See `openshell secret --help`.
 
 For OAuth JWT Bearer grants, check `openshell provider refresh configure --help`
 for `oauth2-jwt-bearer` and follow the
@@ -285,6 +285,13 @@ name selects its configured environment alias; use status without a credential
 filter and exact-key deletion to clean up legacy alias conflicts. Clear any
 static sibling alias before configuring refresh. For `gh` on GitHub Enterprise
 Server, declare and configure `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN`.
+
+For installation discovery, check `openshell secret create --help` for
+`--github-app-jwt-issuer APP_ID`. Use it only with explicit approval to let
+every mTLS operator act as the entire App, beyond the allowed endpoints.
+Replacing the key clears approval unless you pass the flag again.
+Withdraw with `openshell secret update NAME --github-app-jwt-issuer 0`.
+Keep App JWTs in the controller and out of sandboxes.
 
 Do not infer GitHub App installation access from `GITHUB_TOKEN` or `GH_TOKEN`.
 These aliases also carry personal access and OAuth tokens. Choose the provider

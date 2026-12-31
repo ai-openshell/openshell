@@ -10,6 +10,8 @@ The gateway still owns provider records and profiles, workspace authorization, a
 
 `IssuerConfig` is an internal projection of the existing credential settings. The embedding process loads configuration and passes credential-specific settings to the issuer. This does not add or change any operator-facing configuration fields.
 
+The GitHub App installation provider and `IssueGitHubAppJwt` share an RS256 signer. The gateway authorizes the operator and checks the App ID against the current workspace secret before signing. The signer supplies the timestamps and returns the JWT and its expiry. Only the provider exchanges a JWT for an installation token.
+
 ## Persistence
 
 The `persistence` module re-exports the existing `DbCredstoreObjectStore` port and its conditional-write types from `openshell-driver-db-credstore`. The gateway supplies a small adapter over its already-open SQLite/Postgres `Store`; the issuer does not open a second pool or duplicate the SQL implementation. The adapter only translates encrypted object records, write conditions, and errors. Envelope encryption and key management remain in the database driver.

@@ -5,7 +5,7 @@
 //!
 //! The gateway record holds only non-secret metadata and an opaque credential
 //! storage handle. Values are written through the credential issuer under the
-//! `WorkspaceSecret` owner kind and are never returned by these handlers.
+//! `WorkspaceSecret` owner kind. Only `RevealSecret` returns the value.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -13,9 +13,9 @@ use std::sync::Arc;
 use openshell_core::proto::datamodel::v1::{CredentialHandle, ObjectMeta};
 use openshell_core::proto::{
     CreateSecretRequest, DeleteSecretRequest, DeleteSecretResponse, DeletionOutcome,
-    GetSecretRequest, ListSecretsRequest, ListSecretsResponse, RevealSecretRequest,
-    RevealSecretResponse, Secret, SecretRefreshUse, SecretResponse, SetSecretRefreshUseRequest,
-    UpdateSecretRequest,
+    GetSecretRequest, IssueGitHubAppJwtRequest, IssueGitHubAppJwtResponse, ListSecretsRequest,
+    ListSecretsResponse, RevealSecretRequest, RevealSecretResponse, Secret, SecretRefreshUse,
+    SecretResponse, SetSecretRefreshUseRequest, UpdateSecretRequest,
 };
 use openshell_core::{GetResourceVersion, ObjectId, ObjectLabels, ObjectName, ObjectWorkspace};
 use openshell_credential_issuer::endpoint::normalize_token_endpoint;
@@ -66,6 +66,7 @@ pub fn public_secret(stored: &StoredWorkspaceSecret) -> Secret {
                 allowed_endpoints: refresh_use.allowed_endpoints.clone(),
             }),
         value_update_time: stored.value_update_time,
+        github_app_jwt_issuer: stored.github_app_jwt_issuer,
     }
 }
 
@@ -104,6 +105,14 @@ pub async fn ensure_workspace_secrets_active(state: &ServerState) -> Result<(), 
     state
         .store
         .ensure_workspace_secrets_deployment_compatible()
+        .await
+        .map_err(|err| Status::failed_precondition(err.to_string()))
+}
+
+async fn ensure_signing_supported(state: &ServerState) -> Result<(), Status> {
+    state
+        .store
+        .ensure_github_app_jwt_deployment_compatible()
         .await
         .map_err(|err| Status::failed_precondition(err.to_string()))
 }
@@ -157,7 +166,7 @@ fn validate_description(description: &str) -> Result<(), Status> {
 fn normalize_allowed_endpoints(endpoints: &[String]) -> Result<Vec<String>, Status> {
     if endpoints.is_empty() {
         return Err(Status::invalid_argument(
-            "refresh_use.allowed_endpoints must name at least one token endpoint; omit refresh_use for a reveal-only secret",
+            "refresh_use.allowed_endpoints must name at least one token endpoint; omit refresh_use to disable provider refresh",
         ));
     }
     normalize_endpoint_list(endpoints)
@@ -311,6 +320,14 @@ pub(super) async fn handle_create_secret(
         })
         .transpose()?;
     ensure_workspace_secrets_active(state).await?;
+    if let Some(issuer) = req.github_app_jwt_issuer {
+        if issuer <= 0 {
+            return Err(Status::invalid_argument(
+                "github_app_jwt_issuer must be positive",
+            ));
+        }
+        ensure_signing_supported(state).await?;
+    }
     ensure_credential_storage(state)?;
     clear_stale_record(state, &workspace, &workspace_id, &req.name).await?;
 
@@ -339,6 +356,7 @@ pub(super) async fn handle_create_secret(
         pending_handle_deletions: Vec::new(),
         workspace_id: workspace_id.clone(),
         create_pending_since: now,
+        github_app_jwt_issuer: req.github_app_jwt_issuer,
     };
     let labels = labels_json(&stored)?;
     let write = state
@@ -666,13 +684,34 @@ pub(super) async fn handle_update_secret(
             "secret resource version is {current_version}, not {expected}"
         )));
     }
-    if req.value.is_none() && req.description.is_none() && req.labels.is_none() {
+    if req.value.is_none()
+        && req.description.is_none()
+        && req.labels.is_none()
+        && req.github_app_jwt_issuer.is_none()
+    {
         return Ok(Response::new(SecretResponse {
             secret: Some(public_secret(&current)),
         }));
     }
 
     let mut updated = current.clone();
+    // Approval belongs to a particular key, not its name. Commit the new
+    // approval and handle in the same version-checked write.
+    updated.github_app_jwt_issuer = match req.github_app_jwt_issuer {
+        Some(0) => None,
+        Some(id) if id < 0 || req.value.is_none() => {
+            return Err(Status::invalid_argument(
+                "github_app_jwt_issuer requires a positive App ID and a new value, or zero to withdraw",
+            ));
+        }
+        Some(id) => {
+            ensure_workspace_secrets_active(state).await?;
+            ensure_signing_supported(state).await?;
+            Some(id)
+        }
+        None if req.value.is_some() => None,
+        None => current.github_app_jwt_issuer,
+    };
     let staged = if let Some(value) = req.value.as_deref() {
         ensure_credential_storage(state)?;
         let handle = stage_value(state, &workspace, current.object_id(), value).await?;
@@ -818,22 +857,77 @@ pub(super) async fn handle_reveal_secret(
     let stored = get_live_secret(&state.store, &workspace, &req.name)
         .await?
         .ok_or_else(|| Status::not_found("secret not found"))?;
+    Ok(Response::new(RevealSecretResponse {
+        value: resolve_secret_value(state, &stored).await?,
+        value_update_time: stored.value_update_time,
+    }))
+}
+
+async fn resolve_secret_value(
+    state: &ServerState,
+    stored: &StoredWorkspaceSecret,
+) -> Result<String, Status> {
     let handle = stored
         .value_handle
         .clone()
         .ok_or_else(|| Status::not_found("secret not found"))?;
-    let resolved = state
+    state
         .credentials
-        .resolve_secrets(owner(&stored), &value_handles(handle), 0)
-        .await?;
-    let value = resolved
+        .resolve_secrets(owner(stored), &value_handles(handle), 0)
+        .await?
         .values
-        .get(SECRET_VALUE_KEY)
-        .cloned()
-        .ok_or_else(|| Status::unavailable("secret value could not be read"))?;
-    Ok(Response::new(RevealSecretResponse {
-        value,
-        value_update_time: stored.value_update_time,
+        .remove(SECRET_VALUE_KEY)
+        .ok_or_else(|| Status::unavailable("secret value could not be read"))
+}
+
+pub(super) async fn handle_issue_git_hub_app_jwt(
+    state: &Arc<ServerState>,
+    request: Request<IssueGitHubAppJwtRequest>,
+) -> Result<Response<IssueGitHubAppJwtResponse>, Status> {
+    crate::auth::guard::require_operator(&request)?;
+    let principal = super::extract_principal(&request)?;
+    let req = request.into_inner();
+    let workspace = authorized_workspace(
+        state,
+        &principal,
+        req.workspace_scope.as_ref(),
+        MinWorkspaceRole::Admin,
+    )
+    .await?
+    .ensure_active()?;
+    validate_name(&req.name)?;
+    if req.app_id <= 0 {
+        return Err(Status::invalid_argument("app_id must be positive"));
+    }
+    ensure_workspace_secrets_active(state).await?;
+    ensure_signing_supported(state).await?;
+    let stored = get_live_secret(&state.store, &workspace, &req.name)
+        .await?
+        .ok_or_else(|| Status::not_found("secret not found"))?;
+    super::mutation_audit::record_signing_secret(stored.metadata.as_ref());
+    if stored.github_app_jwt_issuer != Some(req.app_id) {
+        return Err(Status::permission_denied(
+            "secret is not approved for this GitHub App",
+        ));
+    }
+    let key = resolve_secret_value(state, &stored).await?;
+    // Credential storage can be remote. Do not sign on a stale approval if
+    // the key was replaced, deleted or withdrawn while we fetched it.
+    let current = get_live_secret(&state.store, &workspace, &req.name).await?;
+    if !current.is_some_and(|live| {
+        live.object_id() == stored.object_id()
+            && live.get_resource_version() == stored.get_resource_version()
+    }) {
+        return Err(Status::aborted("secret changed during issuance; retry"));
+    }
+    let (jwt, seconds) = openshell_credential_issuer::refresh::minter::sign_github_app_jwt(
+        &req.app_id.to_string(),
+        &key,
+    )
+    .map_err(|_| Status::failed_precondition("secret cannot sign a GitHub App JWT"))?;
+    Ok(Response::new(IssueGitHubAppJwtResponse {
+        jwt,
+        expiration_time: Some(prost_types::Timestamp { seconds, nanos: 0 }),
     }))
 }
 
@@ -1206,6 +1300,7 @@ mod tests {
             workspace_scope: Some(workspace_selector("default".to_string())),
             name: name.to_string(),
             description: "shared OAuth client secret".to_string(),
+            github_app_jwt_issuer: None,
             value: value.to_string(),
             refresh_use: Some(SecretRefreshUse {
                 allowed_endpoints: vec!["HTTPS://Login.Example.com:443/oauth/token".to_string()],
@@ -1300,6 +1395,7 @@ mod tests {
             authed_request(UpdateSecretRequest {
                 workspace_scope: Some(workspace_selector("default".to_string())),
                 name: "acme".to_string(),
+                github_app_jwt_issuer: None,
                 value: Some("second-value".to_string()),
                 description: None,
                 labels: Some(SecretLabels {
@@ -1430,6 +1526,7 @@ mod tests {
                 authed_request(UpdateSecretRequest {
                     workspace_scope: Some(workspace_selector("default".to_string())),
                     name: "acme".to_string(),
+                    github_app_jwt_issuer: None,
                     value: value.map(str::to_string),
                     description: None,
                     labels: None,
@@ -1534,6 +1631,193 @@ mod tests {
             },
             certificate_sha256: "00".to_string(),
         })
+    }
+
+    fn issue_request(
+        workspace: &str,
+        app_id: i64,
+        principal: Principal,
+    ) -> Request<IssueGitHubAppJwtRequest> {
+        let mut request = Request::new(IssueGitHubAppJwtRequest {
+            workspace_scope: Some(workspace_selector(workspace)),
+            name: "acme".into(),
+            app_id,
+        });
+        request.extensions_mut().insert(principal);
+        request
+    }
+
+    #[tokio::test]
+    async fn github_app_jwt_approval_is_bound_to_the_supplied_key() {
+        use crate::provider_refresh::TEST_RSA_PRIVATE_KEY;
+        let state = enabled_state().await;
+        let mut create = create_request("acme", TEST_RSA_PRIVATE_KEY);
+        create.refresh_use = None;
+        for invalid in [0, -1] {
+            create.github_app_jwt_issuer = Some(invalid);
+            let err = handle_create_secret(&state, authed_request(create.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::InvalidArgument);
+        }
+        create.github_app_jwt_issuer = None;
+        handle_create_secret(&state, authed_request(create))
+            .await
+            .unwrap();
+
+        let issue =
+            |id| handle_issue_git_hub_app_jwt(&state, issue_request("default", id, operator()));
+        let update = |issuer, value: Option<&str>, description: Option<&str>| {
+            handle_update_secret(
+                &state,
+                authed_request(UpdateSecretRequest {
+                    workspace_scope: Some(workspace_selector("default")),
+                    name: "acme".into(),
+                    github_app_jwt_issuer: issuer,
+                    value: value.map(str::to_owned),
+                    description: description.map(str::to_owned),
+                    ..Default::default()
+                }),
+            )
+        };
+        assert_eq!(issue(456).await.unwrap_err().code(), Code::PermissionDenied);
+        assert_eq!(
+            update(Some(456), None, None).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            update(Some(-1), Some(TEST_RSA_PRIVATE_KEY), None)
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        update(Some(456), Some(TEST_RSA_PRIVATE_KEY), None)
+            .await
+            .unwrap();
+        update(None, None, Some("metadata only")).await.unwrap();
+        issue(456).await.unwrap();
+        assert_eq!(
+            update(Some(789), None, None).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        update(None, Some(TEST_RSA_PRIVATE_KEY), None)
+            .await
+            .unwrap();
+        assert_eq!(issue(456).await.unwrap_err().code(), Code::PermissionDenied);
+        update(Some(789), Some(TEST_RSA_PRIVATE_KEY), None)
+            .await
+            .unwrap();
+        issue(789).await.unwrap();
+        let before = stored(&state, "acme").await.unwrap();
+        update(Some(0), None, None).await.unwrap();
+        let after = stored(&state, "acme").await.unwrap();
+        assert_eq!(before.value_handle, after.value_handle);
+        assert_eq!(before.value_update_time, after.value_update_time);
+        assert_eq!(after.github_app_jwt_issuer, None);
+        assert_eq!(issue(789).await.unwrap_err().code(), Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn github_app_jwt_requires_an_operator_and_matching_live_workspace_secret() {
+        let state = enabled_state().await;
+        create_workspace(&state, "other").await;
+        let mut create = create_request("acme", crate::provider_refresh::TEST_RSA_PRIVATE_KEY);
+        create.github_app_jwt_issuer = Some(456);
+        handle_create_secret(&state, authed_request(create.clone()))
+            .await
+            .unwrap();
+        create.workspace_scope = Some(workspace_selector("other"));
+        create.github_app_jwt_issuer = Some(789);
+        create.value = "invalid-key-canary".into();
+        handle_create_secret(&state, authed_request(create))
+            .await
+            .unwrap();
+        let issue = |workspace: &str, id, principal| {
+            handle_issue_git_hub_app_jwt(&state, issue_request(workspace, id, principal))
+        };
+        for provider in [IdentityProvider::Oidc, IdentityProvider::Mtls] {
+            let writer = user(
+                provider,
+                &["openshell:all", "secret:write", "provider:write"],
+            );
+            assert_eq!(
+                issue("default", 456, writer).await.unwrap_err().code(),
+                Code::PermissionDenied
+            );
+        }
+        assert_eq!(
+            issue("other", 456, operator()).await.unwrap_err().code(),
+            Code::PermissionDenied
+        );
+        let err = issue("other", 789, operator()).await.unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(!err.message().contains("invalid-key-canary"));
+        assert_eq!(
+            issue("default", 0, operator()).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        let mut missing_scope = issue_request("default", 456, operator());
+        missing_scope.get_mut().workspace_scope = None;
+        assert_eq!(
+            handle_issue_git_hub_app_jwt(&state, missing_scope)
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        issue("default", 456, operator()).await.unwrap();
+        tombstone(&state, stored(&state, "acme").await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            issue("default", 456, operator()).await.unwrap_err().code(),
+            Code::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn github_app_jwt_audits_success_and_denial_without_credentials() {
+        use crate::auth::audit::test_support::audited_mutation;
+        use crate::grpc::OpenShellService;
+        use openshell_core::proto::open_shell_server::OpenShell;
+        let state = enabled_state().await;
+        let mut create = create_request("acme", crate::provider_refresh::TEST_RSA_PRIVATE_KEY);
+        create.github_app_jwt_issuer = Some(456);
+        create.refresh_use = None;
+        let secret = handle_create_secret(&state, authed_request(create))
+            .await
+            .unwrap()
+            .into_inner()
+            .secret
+            .unwrap();
+        let service = OpenShellService::new(state);
+        for (id, status) in [(456, 1), (789, 2)] {
+            let (result, events) = audited_mutation(
+                "/openshell.v1.OpenShell/IssueGitHubAppJwt",
+                &operator(),
+                service.issue_git_hub_app_jwt(issue_request("default", id, operator())),
+            )
+            .await;
+            assert_eq!(events.len(), 1);
+            let event = &events[0];
+            assert_eq!(event["status_id"], status);
+            assert_eq!(
+                event["resources"],
+                serde_json::json!([
+                    {"type":"workspace","name":"default"},
+                    {"type":"secret","name":"acme","uid":secret.object_id()},
+                    {"type":"github_app","name":id.to_string()}
+                ])
+            );
+            assert!(!event.to_string().contains("PRIVATE KEY"));
+            if id == 456 {
+                let jwt = result.unwrap().into_inner().jwt;
+                assert!(!event.to_string().contains(&jwt));
+            } else {
+                assert_eq!(result.unwrap_err().code(), Code::PermissionDenied);
+            }
+        }
     }
 
     #[tokio::test]

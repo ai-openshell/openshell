@@ -941,6 +941,81 @@ async fn rejects_supervisor_dynamic_grants_even_with_stored_values() {
     );
 }
 
+async fn verify_app_jwt_without_reveal(
+    client: &mut openshell_core::proto::open_shell_client::OpenShellClient<
+        tonic::transport::Channel,
+    >,
+    issue: openshell_core::proto::IssueGitHubAppJwtRequest,
+) {
+    use crate::provider_refresh::TEST_RSA_PRIVATE_KEY;
+    use openshell_core::proto::{CreateSecretRequest, RevealSecretRequest, UpdateSecretRequest};
+
+    let created = client
+        .create_secret(CreateSecretRequest {
+            workspace_scope: issue.workspace_scope.clone(),
+            name: issue.name.clone(),
+            value: TEST_RSA_PRIVATE_KEY.into(),
+            github_app_jwt_issuer: Some(issue.app_id),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .secret
+        .unwrap();
+    assert!(created.refresh_use.is_none());
+    assert_eq!(created.github_app_jwt_issuer, Some(issue.app_id));
+    let reveal = client
+        .reveal_secret(RevealSecretRequest {
+            workspace_scope: issue.workspace_scope.clone(),
+            name: issue.name.clone(),
+        })
+        .await;
+    assert_eq!(reveal.unwrap_err().code(), Code::FailedPrecondition);
+
+    let before = openshell_core::time::now_ms() / 1000;
+    let signed = client
+        .issue_git_hub_app_jwt(issue.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    let after = openshell_core::time::now_ms() / 1000;
+    let key = openshell_crypto::pki::KeyPair::from_pem(TEST_RSA_PRIVATE_KEY).unwrap();
+    let decoded = openshell_crypto::jwt::decode::<serde_json::Value>(
+        &signed.jwt,
+        &jsonwebtoken::DecodingKey::from_rsa_pem(key.public_key_pem().as_bytes()).unwrap(),
+        &jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256),
+    )
+    .unwrap();
+    let expiry = signed.expiration_time.unwrap();
+    assert_eq!(expiry.nanos, 0);
+    assert!((before + 540..=after + 540).contains(&expiry.seconds));
+    assert_eq!(
+        decoded.claims,
+        serde_json::json!({
+            "iss": issue.app_id.to_string(), "iat": expiry.seconds - 600, "exp": expiry.seconds,
+        })
+    );
+
+    client
+        .update_secret(UpdateSecretRequest {
+            workspace_scope: issue.workspace_scope.clone(),
+            name: issue.name.clone(),
+            github_app_jwt_issuer: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .issue_git_hub_app_jwt(issue)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+}
+
 #[tokio::test]
 async fn real_tls_operator_boundary_and_admin_capabilities() {
     use crate::multiplex::{
@@ -955,6 +1030,7 @@ async fn real_tls_operator_boundary_and_admin_capabilities() {
     let (mut state, _) = fixture().await;
     let config = &mut Arc::get_mut(&mut state).unwrap().config;
     config.mtls_auth.operator_enabled = true;
+    config.workspace_secrets.enabled = true;
     config.mtls_auth.enabled = false;
     config.auth.allow_unauthenticated_users = false;
     let dir = tempfile::tempdir().unwrap();
@@ -1036,8 +1112,14 @@ async fn real_tls_operator_boundary_and_admin_capabilities() {
         let response = client
             .get_provider_credentials(request(&["STATIC_KEY"]))
             .await;
+        let issue = openshell_core::proto::IssueGitHubAppJwtRequest {
+            workspace_scope: Some(workspace_selector("default")),
+            name: "app-key".into(),
+            app_id: 456,
+        };
         if role == Some("operator") {
             sandboxes.unwrap();
+            verify_app_jwt_without_reveal(&mut client, issue).await;
             assert_eq!(
                 response.unwrap().into_inner().credentials["STATIC_KEY"].value,
                 "static-secret"
@@ -1081,6 +1163,14 @@ async fn real_tls_operator_boundary_and_admin_capabilities() {
             );
         } else {
             assert_eq!(sandboxes.unwrap_err().code(), Code::Unauthenticated);
+            assert_eq!(
+                client
+                    .issue_git_hub_app_jwt(issue)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::Unauthenticated
+            );
             assert_eq!(response.unwrap_err().code(), Code::Unauthenticated);
             let mut spoof = Request::new(request(&["STATIC_KEY"]));
             spoof

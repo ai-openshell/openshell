@@ -262,13 +262,15 @@ mod tests {
     // JWT Bearer adds strategy 8 and profile fields 8 and 9. Public profiles
     // and durable refresh rows share the JwtBearerScopePlacement enum.
     // Provisioning-event imports add a public-only relay operation.
+    // IssueGitHubAppJwt adds two public roots. Approval is optional on
+    // Secret, CreateSecretRequest, UpdateSecretRequest and the stored record.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "37102329aa7047ff7591a9d7e4c00d726bafa54cd9a2a2fd7c2f92233b9232c4";
+        "f2c046d4881823e8fb987b348ff5bef40fc8719d6710a4cea7fc30ade9e89b07";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     // Fields 119 and 120 pin the JWT audience and scope placement at configuration.
     const DURABLE_SCHEMA_SHA256: &str =
-        "be48ee152fc0b48fcdf7696fe340a48b5078cd47ab90f546e3e1fd272cc47641";
+        "cf6f3096bdad59dcf8a6ae73d2a6d52715b8912a57ed49cd8ea7dd0883effd95";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "8b97e8e6deadae118eb02155fc2c254e640acc2d38f769eeee4e062a6eabc7f6";
     // Encoded with the schema that omitted stable_placeholder. Keep these
@@ -762,7 +764,7 @@ mod tests {
         }
         assert_eq!(
             compiled_method_count,
-            124 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            125 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_NOTIFICATION_RPC_SIGNATURES.len()
                 + isolation_methods.len()
@@ -772,7 +774,7 @@ mod tests {
         );
         assert_eq!(
             methods.len(),
-            92 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            93 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_NOTIFICATION_RPC_SIGNATURES.len(),
             "inventory every public gateway RPC"
@@ -782,7 +784,7 @@ mod tests {
                 .iter()
                 .filter(|method| method.starts_with("openshell.v1.OpenShell/"))
                 .count(),
-            89 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            90 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_NOTIFICATION_RPC_SIGNATURES.len()
         );
@@ -833,7 +835,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (378, 34),
+                (380, 34),
                 (105, 24),
                 (89, 24),
                 PUBLIC_RPC_SCHEMA_SHA256,
@@ -842,6 +844,16 @@ mod tests {
             ),
             "the public/durable schema inventory changed; review API and storage ownership, preserve prior-payload decoding, and update the reviewed fingerprints"
         );
+    }
+
+    #[test]
+    fn legacy_workspace_secret_does_not_approve_github_app_signing() {
+        // Encoded with 4b74b0eb6 before StoredWorkspaceSecret field 9 existed.
+        let bytes =
+            legacy_bytes("0a1212076170702d6b65793a0764656661756c7412066c65676163793a027773");
+        let stored = StoredWorkspaceSecret::decode(bytes.as_slice()).unwrap();
+        assert_eq!(stored.object_name(), "app-key");
+        assert_eq!(stored.github_app_jwt_issuer, None);
     }
 
     #[test]

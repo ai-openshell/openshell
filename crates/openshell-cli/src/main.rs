@@ -2849,9 +2849,13 @@ enum SecretCommands {
         #[arg(long = "value-file", value_name = "PATH")]
         value_file: Option<PathBuf>,
 
+        /// Allow every mTLS operator to act as this GitHub App using the supplied key.
+        /// The App JWT is not limited to allowed endpoints.
+        #[arg(long, value_name = "APP_ID", value_parser = clap::value_parser!(i64).range(1..))]
+        github_app_jwt_issuer: Option<i64>,
+
         /// Token endpoint provider refresh may send the value to. Repeatable.
-        /// Omit for a reveal-only secret. Change later with
-        /// `secret update-endpoints`.
+        /// Change later with `secret update-endpoints`.
         #[arg(long = "allowed-endpoint", value_name = "URL")]
         allowed_endpoints: Vec<String>,
 
@@ -2882,6 +2886,11 @@ enum SecretCommands {
         /// any trailing newline. Write it with `printf '%s'` to avoid one.
         #[arg(long = "value-file", value_name = "PATH")]
         value_file: Option<PathBuf>,
+
+        /// Approve a replacement key for this GitHub App, or pass 0 to withdraw.
+        /// Replacing the key without this flag disables signing.
+        #[arg(long, value_name = "APP_ID", value_parser = clap::value_parser!(i64).range(0..))]
+        github_app_jwt_issuer: Option<i64>,
 
         /// New description.
         #[arg(long)]
@@ -2914,7 +2923,7 @@ enum SecretCommands {
         #[arg(long = "remove", value_name = "URL", conflicts_with = "clear")]
         remove: Vec<String>,
 
-        /// Remove every endpoint, making the secret reveal-only.
+        /// Remove every endpoint without changing GitHub App signing approval.
         #[arg(long)]
         clear: bool,
 
@@ -4732,6 +4741,7 @@ async fn run_async() -> Result<()> {
                     name,
                     value_env,
                     value_file,
+                    github_app_jwt_issuer,
                     allowed_endpoints,
                     description,
                     labels,
@@ -4741,6 +4751,7 @@ async fn run_async() -> Result<()> {
                         endpoint,
                         run::SecretCreateInput {
                             name: &name,
+                            github_app_jwt_issuer,
                             description: &description,
                             value: run::SecretValueSource {
                                 env: value_env.as_deref(),
@@ -4759,6 +4770,7 @@ async fn run_async() -> Result<()> {
                     name,
                     value_env,
                     value_file,
+                    github_app_jwt_issuer,
                     description,
                     labels,
                     output,
@@ -4767,6 +4779,7 @@ async fn run_async() -> Result<()> {
                         endpoint,
                         run::SecretUpdateInput {
                             name: &name,
+                            github_app_jwt_issuer,
                             value: run::SecretValueSource {
                                 env: value_env.as_deref(),
                                 file: value_file.as_deref(),
@@ -5738,6 +5751,35 @@ mod tests {
             assert!(error.contains("edge credentials are missing"));
             assert!(!tls.is_bearer_auth());
         });
+    }
+
+    #[test]
+    fn secret_signing_approval_requires_a_positive_id_except_for_withdrawal() {
+        let create = |id| {
+            Cli::try_parse_from([
+                "openshell",
+                "secret",
+                "create",
+                "app-key",
+                "--value-file",
+                "app.pem",
+                "--github-app-jwt-issuer",
+                id,
+            ])
+        };
+        assert!(create("456").is_ok());
+        assert!(create("0").is_err());
+        assert!(
+            Cli::try_parse_from([
+                "openshell",
+                "secret",
+                "update",
+                "app-key",
+                "--github-app-jwt-issuer",
+                "0",
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

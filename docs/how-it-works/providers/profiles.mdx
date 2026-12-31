@@ -795,6 +795,51 @@ root loading in the gateway, including GitHub requests. Its bundle must contain
 the CA roots needed for both the OIDC issuer and outbound provider endpoints;
 a bundle containing only a private OIDC CA can prevent GitHub TLS validation.
 
+### Discover GitHub App installations
+
+A controller that needs to find an installation before it knows the installation
+ID can request a short-lived App JWT. The gateway signs it locally without
+calling GitHub or revealing the private key. Signing defaults to off.
+
+<Warning>
+  Only approve signing if you trust **every gateway operator** to act as the
+  entire App. An App JWT can authorize administrative actions and mint tokens
+  across installations, even outside the secret's allowed provider endpoints.
+</Warning>
+
+Upgrade every serving gateway before approving a key. Older gateways can ignore
+withdrawal requests. Enable workspace secrets and operator mTLS. Leave
+`enable_secret_reveal` off. Supply a dedicated private key and the numeric App ID.
+
+```shell
+openshell secret create discovery-key --value-file /secure/path/github-app.pem \
+  --github-app-jwt-issuer 456
+```
+
+The controller calls `IssueGitHubAppJwt` over direct operator mTLS with a named
+workspace, secret name and matching App ID. Secret or provider write access
+alone cannot issue a JWT.
+
+```json
+{"workspaceScope":{"workspace":"default"},"name":"discovery-key","appId":"456"}
+```
+
+Use the returned `jwt` to [list installations](https://docs.github.com/en/rest/apps/apps#list-installations-for-the-authenticated-app)
+before `expirationTime` (nine minutes after signing). Keep it in the control plane.
+Use a separate, scoped installation token for repository access. The gateway
+audits issuance without recording the JWT or key.
+
+To keep signing enabled when replacing the key, pass `--github-app-jwt-issuer 456`
+again with the new value. Metadata edits preserve approval. To stop issuance
+without replacing the key, run the following command.
+
+```shell
+openshell secret update discovery-key --github-app-jwt-issuer 0
+```
+
+Existing JWTs remain valid until expiry. Installation tokens they issued can
+last longer.
+
 ### Additional Outputs
 
 Most refresh strategies mint a single credential. `aws_sts_assume_role` mints three. A refresh declares the extra credentials it co-mints with `additional_outputs`, mapping each strategy-defined output id to a sibling credential whose `env_vars` receive the value:

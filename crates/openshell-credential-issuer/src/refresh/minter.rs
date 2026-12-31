@@ -22,7 +22,9 @@ use tracing::warn;
 
 #[path = "github_app.rs"]
 mod github_app;
-pub use github_app::validate_configuration as validate_github_app_configuration;
+pub use github_app::{
+    sign_github_app_jwt, validate_configuration as validate_github_app_configuration,
+};
 
 const DEFAULT_REFRESH_BEFORE_SECONDS: i64 = 300;
 const DEFAULT_MAX_LIFETIME_SECONDS: i64 = 3600;

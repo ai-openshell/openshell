@@ -134,19 +134,26 @@ fn sign_assertion<S: std::hash::BuildHasher>(
 ) -> Result<String, Status> {
     let client_id = required_material(material, "client_id")?;
     let private_key = required_material(material, "private_key")?;
+    sign_github_app_jwt(&client_id, &private_key).map(|(jwt, _)| jwt)
+}
+
+/// Sign GitHub's fixed App claims and return the JWT and its Unix expiry in seconds.
+/// The caller must authorize the issuer and key before calling this function.
+pub fn sign_github_app_jwt(issuer: &str, private_key: &str) -> Result<(String, i64), Status> {
     let now_secs = current_time_ms() / 1000;
-    openshell_crypto::jwt::encode(
+    let claims = AppClaims {
+        iss: issuer,
+        iat: now_secs - 60,
+        exp: now_secs + 540,
+    };
+    let jwt = openshell_crypto::jwt::encode(
         &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
-        &AppClaims {
-            iss: &client_id,
-            iat: now_secs - 60,
-            exp: now_secs + 540,
-        },
-        &jsonwebtoken::EncodingKey::from_rsa_pem(private_key.as_bytes()).map_err(|_| {
-            Status::invalid_argument("github_app_installation private_key must be RSA PEM")
-        })?,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_rsa_pem(private_key.trim().as_bytes())
+            .map_err(|_| Status::invalid_argument("GitHub App private_key must be RSA PEM"))?,
     )
-    .map_err(|_| Status::invalid_argument("could not sign GitHub App JWT with private_key"))
+    .map_err(|_| Status::invalid_argument("could not sign GitHub App JWT with private_key"))?;
+    Ok((jwt, claims.exp))
 }
 
 pub(super) async fn mint(state: &MintRequest) -> Result<MintedCredential, RefreshFailure> {

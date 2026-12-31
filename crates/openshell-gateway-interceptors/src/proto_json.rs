@@ -338,6 +338,23 @@ mod tests {
     }
 
     #[test]
+    fn interceptor_view_omits_the_operator_github_app_jwt() {
+        let codec = ProtoJsonCodec::openshell().unwrap();
+        let response = openshell_core::proto::IssueGitHubAppJwtResponse {
+            jwt: "must-not-observe".into(),
+            expiration_time: Some(prost_types::Timestamp::default()),
+        };
+        let view = codec
+            .decode_bytes_to_interceptor_json(
+                "openshell.v1.IssueGitHubAppJwtResponse",
+                &response.encode_to_vec(),
+            )
+            .unwrap();
+        assert!(view.get("jwt").is_none());
+        assert!(view.get("expirationTime").is_some());
+    }
+
+    #[test]
     fn operator_credential_response_omits_values_inside_maps() {
         let codec = ProtoJsonCodec::openshell().unwrap();
         let response = openshell_core::proto::GetProviderCredentialsResponse {
@@ -401,6 +418,7 @@ mod tests {
             ("openshell.datamodel.v1.Provider", "credentials"),
             ("openshell.compute.v1.DriverSandboxSpec", "sandbox_token"),
             ("openshell.v1.IssueSandboxTokenResponse", "token"),
+            ("openshell.v1.IssueGitHubAppJwtResponse", "jwt"),
             ("openshell.v1.RefreshSandboxTokenResponse", "token"),
             ("openshell.v1.ExtensionServiceCredential", "token"),
             ("openshell.v1.CreateSshSessionResponse", "token"),

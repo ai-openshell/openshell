@@ -8,7 +8,9 @@
 //! and incompatible gateways can return after the check.
 
 use super::{ObjectRecord, PersistenceError, PersistenceResult, Store};
-use crate::gateway_members::{MEMBER_TTL, SANDBOX_UPDATE_PROTOCOL, WORKSPACE_SECRETS_PROTOCOL};
+use crate::gateway_members::{
+    GITHUB_APP_JWT_PROTOCOL, MEMBER_TTL, SANDBOX_UPDATE_PROTOCOL, WORKSPACE_SECRETS_PROTOCOL,
+};
 use openshell_core::time::now_ms;
 
 const MEMBER_OBJECT_TYPE: &str = "gateway_member";
@@ -40,13 +42,27 @@ impl Store {
     /// workspace secrets activation flag. `SQLite` relies on its single-gateway
     /// contract, and the snapshot is not a fence.
     pub async fn ensure_workspace_secrets_deployment_compatible(&self) -> PersistenceResult<()> {
+        self.ensure_member_capability(&WORKSPACE_SECRETS_CAPABILITY)
+            .await
+    }
+
+    /// Older replicas could acknowledge withdrawal while ignoring the new field.
+    pub async fn ensure_github_app_jwt_deployment_compatible(&self) -> PersistenceResult<()> {
+        self.ensure_member_capability(&GITHUB_APP_JWT_CAPABILITY)
+            .await
+    }
+
+    async fn ensure_member_capability(
+        &self,
+        capability: &MemberCapability,
+    ) -> PersistenceResult<()> {
         let Self::Postgres(_) = self else {
             return Ok(());
         };
         let records = self
             .list_by_type(MEMBER_OBJECT_TYPE, MEMBER_LIMIT + 1, 0)
             .await?;
-        ensure_live_members_advertise(&records, now_ms(), &WORKSPACE_SECRETS_CAPABILITY)
+        ensure_live_members_advertise(&records, now_ms(), capability)
     }
 }
 
@@ -73,6 +89,14 @@ const WORKSPACE_SECRETS_CAPABILITY: MemberCapability = MemberCapability {
     feature: "workspace-secrets",
     requirement: "workspace secrets require",
     protocol_label: "workspace-secrets",
+};
+
+const GITHUB_APP_JWT_CAPABILITY: MemberCapability = MemberCapability {
+    field: "github_app_jwt_protocol",
+    protocol: GITHUB_APP_JWT_PROTOCOL,
+    feature: "GitHub App signing",
+    requirement: "GitHub App signing requires",
+    protocol_label: "GitHub App JWT",
 };
 
 fn ensure_live_members_compatible(records: &[ObjectRecord], now: i64) -> PersistenceResult<()> {
@@ -182,6 +206,10 @@ mod tests {
             .await
             .unwrap();
         store
+            .ensure_github_app_jwt_deployment_compatible()
+            .await
+            .unwrap();
+        store
             .put_if(
                 MEMBER_OBJECT_TYPE,
                 "gateway-member:legacy",
@@ -195,6 +223,10 @@ mod tests {
             .unwrap();
         assert!(matches!(
             store.ensure_image_update_deployment_compatible().await,
+            Err(PersistenceError::Config(_))
+        ));
+        assert!(matches!(
+            store.ensure_github_app_jwt_deployment_compatible().await,
             Err(PersistenceError::Config(_))
         ));
         store.close().await;
@@ -241,6 +273,26 @@ mod tests {
             ensure_live_members_compatible(&[record(b"legacy", 100)], 100 + ttl_ms - 1).is_err()
         );
         assert!(ensure_live_members_compatible(&[record(b"legacy", 200)], 100).is_err());
+    }
+
+    #[test]
+    fn signing_requires_support_for_withdrawal_from_every_live_gateway() {
+        let old = record(
+            br#"{"replica_id":"old","workspace_secrets_protocol":1}"#,
+            100,
+        );
+        let new = record(br#"{"replica_id":"new","github_app_jwt_protocol":1}"#, 100);
+        assert!(
+            ensure_live_members_advertise(
+                std::slice::from_ref(&new),
+                100,
+                &GITHUB_APP_JWT_CAPABILITY
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_live_members_advertise(&[new, old], 100, &GITHUB_APP_JWT_CAPABILITY).is_err()
+        );
     }
 
     #[test]

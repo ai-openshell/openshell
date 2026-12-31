@@ -479,6 +479,13 @@ impl OpenShell for TestOpenShell {
         Err(Status::unimplemented("not implemented in test"))
     }
 
+    async fn issue_git_hub_app_jwt(
+        &self,
+        _request: tonic::Request<openshell_core::proto::IssueGitHubAppJwtRequest>,
+    ) -> Result<Response<openshell_core::proto::IssueGitHubAppJwtResponse>, Status> {
+        Err(Status::unimplemented("not implemented in test"))
+    }
+
     async fn set_secret_refresh_use(
         &self,
         _request: tonic::Request<openshell_core::proto::SetSecretRefreshUseRequest>,

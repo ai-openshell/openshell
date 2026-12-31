@@ -507,6 +507,13 @@ impl OpenShell for RelayGateway {
         Err(Status::unimplemented("unused"))
     }
 
+    async fn issue_git_hub_app_jwt(
+        &self,
+        _: tonic::Request<openshell_core::proto::IssueGitHubAppJwtRequest>,
+    ) -> Result<Response<openshell_core::proto::IssueGitHubAppJwtResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
     async fn set_secret_refresh_use(
         &self,
         _: tonic::Request<openshell_core::proto::SetSecretRefreshUseRequest>,

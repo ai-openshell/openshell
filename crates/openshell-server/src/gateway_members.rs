@@ -23,6 +23,9 @@ pub const SANDBOX_UPDATE_PROTOCOL: u32 = 1;
 /// advertises it validates secret references and guards workspace deletion.
 pub const WORKSPACE_SECRETS_PROTOCOL: u32 = 1;
 
+/// This replica understands value-bound GitHub App signing approval and withdrawal.
+pub const GITHUB_APP_JWT_PROTOCOL: u32 = 1;
+
 const MEMBER_OBJECT_TYPE: &str = "gateway_member";
 
 /// How long a membership record stays valid without a refresh.
@@ -56,6 +59,8 @@ struct MemberPayload {
     /// Binary capability, not feature activation. Missing denotes old replicas.
     #[serde(default)]
     workspace_secrets_protocol: u32,
+    #[serde(default)]
+    github_app_jwt_protocol: u32,
 }
 
 /// A gateway replica that was alive as of its last refresh.
@@ -86,6 +91,7 @@ impl GatewayMemberIndex {
             peer_endpoint: peer_endpoint.to_string(),
             sandbox_update_protocol: SANDBOX_UPDATE_PROTOCOL,
             workspace_secrets_protocol: WORKSPACE_SECRETS_PROTOCOL,
+            github_app_jwt_protocol: GITHUB_APP_JWT_PROTOCOL,
         };
         let bytes = serde_json::to_vec(&payload)
             .map_err(|err| PersistenceError::Encode(err.to_string()))?;

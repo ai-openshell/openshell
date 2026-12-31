@@ -157,6 +157,23 @@ impl Audited for SandboxTemplateResponse {
 /// Records who read which secret. The named target comes from the request;
 /// the response carries the value and contributes nothing to the record.
 impl Audited for openshell_core::proto::RevealSecretResponse {}
+impl Audited for openshell_core::proto::IssueGitHubAppJwtResponse {}
+
+pub(super) fn secret_targets(
+    selector: Option<&WorkspaceSelector>,
+    name: &str,
+    issuer: Option<i64>,
+) -> Vec<ResourceDetails> {
+    let mut targets = scoped(selector, [requested("secret", name)]);
+    if let Some(id) = issuer {
+        targets.push(requested("github_app", &id.to_string()));
+    }
+    targets
+}
+
+pub(super) fn record_signing_secret(metadata: Option<&ObjectMeta>) {
+    audit::amend_targets(|targets| complete(targets, stored("secret", metadata)));
+}
 
 impl Audited for InlineProviderRefreshSecretsResponse {
     fn produced(&self) -> Vec<Produced<'_>> {

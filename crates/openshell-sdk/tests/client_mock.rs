@@ -989,6 +989,13 @@ impl OpenShell for TestOpenShell {
         Err(Status::unimplemented("unused"))
     }
 
+    async fn issue_git_hub_app_jwt(
+        &self,
+        _: tonic::Request<proto::IssueGitHubAppJwtRequest>,
+    ) -> Result<Response<proto::IssueGitHubAppJwtResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
     async fn set_secret_refresh_use(
         &self,
         _: tonic::Request<proto::SetSecretRefreshUseRequest>,

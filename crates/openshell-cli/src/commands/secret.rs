@@ -56,6 +56,7 @@ pub struct SecretCreateInput<'a> {
     pub name: &'a str,
     pub description: &'a str,
     pub value: SecretValueSource<'a>,
+    pub github_app_jwt_issuer: Option<i64>,
     pub allowed_endpoints: &'a [String],
     pub labels: &'a [String],
 }
@@ -79,8 +80,7 @@ pub async fn secret_create(
             name: input.name.to_string(),
             description: input.description.to_string(),
             value,
-            // Endpoints make the value usable as refresh material; without
-            // them the secret is reveal-only.
+            github_app_jwt_issuer: input.github_app_jwt_issuer,
             refresh_use: (!input.allowed_endpoints.is_empty()).then(|| SecretRefreshUse {
                 allowed_endpoints: input.allowed_endpoints.to_vec(),
             }),
@@ -106,6 +106,7 @@ pub async fn secret_create(
 pub struct SecretUpdateInput<'a> {
     pub name: &'a str,
     pub value: SecretValueSource<'a>,
+    pub github_app_jwt_issuer: Option<i64>,
     pub description: Option<&'a str>,
     pub labels: Option<&'a [String]>,
 }
@@ -123,9 +124,18 @@ pub async fn secret_update(
         .map(|labels| parse_key_value_pairs(labels, "--label"))
         .transpose()?
         .map(|labels| SecretLabels { labels });
-    if value.is_none() && input.description.is_none() && labels.is_none() {
+    if value.is_none() && input.github_app_jwt_issuer.is_some_and(|id| id > 0) {
         return Err(miette!(
-            "nothing to update; pass --value-env, --value-file, --description, or --label"
+            "approving a GitHub App requires --value-env or --value-file"
+        ));
+    }
+    if value.is_none()
+        && input.description.is_none()
+        && labels.is_none()
+        && input.github_app_jwt_issuer.is_none()
+    {
+        return Err(miette!(
+            "nothing to update; pass --value-env, --value-file, --description, --label, or --github-app-jwt-issuer"
         ));
     }
     let mut client = grpc_client(server, tls).await?;
@@ -135,6 +145,7 @@ pub async fn secret_update(
             name: input.name.to_string(),
             value,
             description: input.description.map(str::to_string),
+            github_app_jwt_issuer: input.github_app_jwt_issuer,
             labels,
             expected_resource_version: None,
             request_id: String::new(),
@@ -290,6 +301,9 @@ pub async fn secret_get(
         "Refresh endpoints:".dimmed(),
         refresh_endpoints(&secret)
     );
+    if let Some(id) = secret.github_app_jwt_issuer {
+        println!("  {} {id}", "GitHub App JWT issuer:".dimmed());
+    }
     println!("  {} {}", "Value updated:".dimmed(), value_updated(&secret));
     if is_deleting(&secret) {
         println!(
@@ -354,18 +368,22 @@ pub async fn secret_list(
         .unwrap_or(4)
         .max(4);
     println!(
-        "{:<name_width$}  {:<8}  {:<20}  {}",
+        "{:<name_width$}  {:<8}  {:<20}  {:<14}  {}",
         "NAME".bold(),
         "STATUS".bold(),
         "VALUE UPDATED".bold(),
+        "GITHUB APP ID".bold(),
         "REFRESH ENDPOINTS".bold(),
     );
     for secret in &response.secrets {
         println!(
-            "{:<name_width$}  {:<8}  {:<20}  {}",
+            "{:<name_width$}  {:<8}  {:<20}  {:<14}  {}",
             secret_name(secret),
             status(secret),
             value_updated(secret),
+            secret
+                .github_app_jwt_issuer
+                .map_or_else(|| "-".to_owned(), |id| id.to_string()),
             refresh_endpoints(secret)
         );
     }
@@ -406,10 +424,16 @@ fn secret_name(secret: &Secret) -> &str {
         .map_or("", |meta| meta.name.as_str())
 }
 
-/// Endpoints a refresh may send the value to, or `reveal-only`.
+/// Endpoints a refresh may send the value to.
 fn refresh_endpoints(secret: &Secret) -> String {
     secret.refresh_use.as_ref().map_or_else(
-        || "reveal-only".to_string(),
+        || {
+            if secret.github_app_jwt_issuer.is_some() {
+                "-".to_string()
+            } else {
+                "reveal-only".to_string()
+            }
+        },
         |refresh_use| refresh_use.allowed_endpoints.join(", "),
     )
 }
@@ -446,6 +470,7 @@ fn secret_to_json(secret: &Secret) -> serde_json::Value {
         "resource_version": meta.resource_version,
         "labels": meta.labels,
         "description": secret.description,
+        "github_app_jwt_issuer": secret.github_app_jwt_issuer,
         "refresh_use": secret.refresh_use.as_ref().map(|refresh_use| {
             serde_json::json!({ "allowed_endpoints": refresh_use.allowed_endpoints })
         }),
@@ -495,6 +520,18 @@ mod tests {
         assert_eq!(json["status"], "active");
         assert!(json["refresh_use"].is_null());
         assert_eq!(refresh_endpoints(&Secret::default()), "reveal-only");
+    }
+
+    #[test]
+    fn signing_approval_is_visible_without_refresh_endpoints() {
+        let secret = Secret {
+            github_app_jwt_issuer: Some(456),
+            ..Default::default()
+        };
+        let json = secret_to_json(&secret);
+        assert_eq!(json["github_app_jwt_issuer"], 456);
+        assert!(json.get("value").is_none());
+        assert_eq!(refresh_endpoints(&secret), "-");
     }
 
     #[test]

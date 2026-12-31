@@ -9796,6 +9796,8 @@ pub(super) mod tests {
             authed_request(CreateSecretRequest {
                 name: "app-key".into(),
                 value: configure.material.remove("private_key").unwrap(),
+                // App-wide operator signing must not expand the provider's scope.
+                github_app_jwt_issuer: Some(456),
                 refresh_use: Some(SecretRefreshUse {
                     allowed_endpoints: vec![endpoint],
                 }),

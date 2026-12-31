@@ -788,9 +788,11 @@ For mixed-version deployments, follow the
 ## Workspace Secrets
 
 `[openshell.gateway] enable_workspace_secrets` defaults to `false`. It gates
-creating [workspace secrets](/how-it-works/providers/overview#shared-secret-material)
-and referencing them from provider refresh configuration. Reading, updating,
-and deleting existing secrets do not need it, and neither does
+creating [workspace secrets](/how-it-works/providers/overview#shared-secret-material),
+referencing them from provider refresh configuration, and approving or
+issuing [GitHub App JWTs](/how-it-works/providers/profiles#discover-github-app-installations).
+Reading, withdrawing signing approval, and deleting existing secrets do not
+need it, and neither does
 `provider refresh inline-secrets`. The equivalent gateway process flag and
 environment variable are `--enable-workspace-secrets true` and
 `OPENSHELL_ENABLE_WORKSPACE_SECRETS=true`.
@@ -815,13 +817,11 @@ Before rolling back to a release without workspace secrets:
    delete the grant with `openshell provider refresh delete`. Inlining also
    refuses a grant whose endpoint a referenced secret no longer allows. Retry a
    command that fails because a mint is in progress.
-3. Run `openshell secret list` in each workspace and find every secret another
-   service reads directly through `RevealSecret`. These include all secrets
-   whose `REFRESH ENDPOINTS` column shows `reveal-only`, and any
-   refresh-enabled secret that a control-plane service also reveals. Provider
-   refresh status does not show them, and their readers do not block deletion.
-   Move each value that is still needed to storage the target release
-   supports, and confirm its readers no longer use `RevealSecret`.
+3. Run `openshell secret list` in each workspace. Check for controllers that
+   call `IssueGitHubAppJwt` on keys with a `GITHUB APP ID` or read values
+   through `RevealSecret`. Provider refresh status does not show these
+   callers, and they do not block deletion. Move each value that is still
+   needed to storage the target release supports and migrate its callers.
 4. Delete every workspace secret.
 5. Remove `enable_workspace_secrets`, `enable_secret_reveal`, and
    `enable_secret_endpoint_updates` from the gateway configuration, including

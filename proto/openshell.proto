@@ -549,6 +549,13 @@ service OpenShell {
     option (openshell.options.v1.authorization) = { auth_mode: "operator" audit: "read" };
   }
 
+  // Sign a short-lived GitHub App JWT for a direct mTLS operator. Requires
+  // explicit approval for this App ID on the current value. Independent of
+  // secret reveal and provider endpoints. The JWT grants App-wide authority.
+  rpc IssueGitHubAppJwt(IssueGitHubAppJwtRequest) returns (IssueGitHubAppJwtResponse) {
+    option (openshell.options.v1.authorization) = { auth_mode: "operator" audit: "other" };
+  }
+
   // Replace a workspace secret's allowed token endpoints without reading or
   // rewriting its value. Disabled unless the gateway sets
   // enable_secret_endpoint_updates. Only directly authenticated mTLS operators
@@ -3042,7 +3049,7 @@ message DeleteProviderProfileResponse {
 // A workspace-scoped, non-injectable value. OpenShell never injects a secret
 // into sandboxes and never returns its value from Get or List. A secret with
 // refresh_use may also supply provider refresh material, such as an OAuth
-// client secret shared by many providers; one without it is reveal-only.
+// client secret shared by many providers. GitHub App signing is independent.
 message Secret {
   openshell.datamodel.v1.ObjectMeta metadata = 1;
   string description = 2;
@@ -3051,6 +3058,8 @@ message Secret {
   SecretRefreshUse refresh_use = 3;
   // Last time the value was written.
   google.protobuf.Timestamp value_update_time = 4;
+  // Approved GitHub App ID for operator JWT issuance. Absent when disabled.
+  optional int64 github_app_jwt_issuer = 5;
 }
 
 // How a secret may be used as provider refresh material.
@@ -3069,13 +3078,16 @@ message CreateSecretRequest {
   string description = 3;
   // Required and non-empty.
   string value = 4 [(openshell.options.v1.secret) = true];
-  // Set to allow provider refresh to use the value. Omit for a reveal-only
-  // secret. Only SetSecretRefreshUse changes it after creation.
+  // Set to allow provider refresh to use the value. Only SetSecretRefreshUse
+  // changes it after creation.
   SecretRefreshUse refresh_use = 5;
   map<string, string> labels = 6;
   // Optional nonzero UUID for durable at-most-once admission. Successful results
   // can be replayed for 24 hours; see the API errors and retries reference.
   string request_id = 7;
+  // Positive App ID authorizing every direct mTLS operator to act as this
+  // GitHub App with the supplied key. Omit to disable signing.
+  optional int64 github_app_jwt_issuer = 8;
 }
 
 message GetSecretRequest {
@@ -3117,6 +3129,10 @@ message UpdateSecretRequest {
   // Optional nonzero UUID for durable at-most-once admission. Successful results
   // can be replayed for 24 hours; see the API errors and retries reference.
   string request_id = 7;
+  // Set a positive App ID only with a replacement value. Replacing the value
+  // without an ID clears approval. Metadata edits preserve approval unless
+  // explicitly set to zero, which withdraws it without replacing the key.
+  optional int64 github_app_jwt_issuer = 8;
 }
 
 message DeleteSecretRequest {
@@ -3156,6 +3172,19 @@ message RevealSecretResponse {
   google.protobuf.Timestamp value_update_time = 2;
 }
 
+message IssueGitHubAppJwtRequest {
+  // Workspace scope. Only a named workspace selection is accepted.
+  openshell.datamodel.v1.WorkspaceSelector workspace_scope = 1;
+  string name = 2;
+  // Must match the positive App ID approved for the current secret value.
+  int64 app_id = 3;
+}
+
+message IssueGitHubAppJwtResponse {
+  string jwt = 1 [(openshell.options.v1.secret) = true];
+  google.protobuf.Timestamp expiration_time = 2;
+}
+
 message SetSecretRefreshUseRequest {
   // Workspace scope. Only a named workspace selection is accepted.
   openshell.datamodel.v1.WorkspaceSelector workspace_scope = 1;
@@ -3166,8 +3195,8 @@ message SetSecretRefreshUseRequest {
   // Required and nonzero. Rejects the edit unless it matches the current
   // resource version.
   uint64 expected_resource_version = 4;
-  // Required. Replaces the whole list. An empty list removes refresh use, so
-  // the secret becomes reveal-only. The value is never read or rewritten.
+  // Required. Replaces the whole list. An empty list removes refresh use.
+  // The value and GitHub App signing approval are unchanged.
   SecretRefreshUse refresh_use = 5;
   // Optional nonzero UUID for durable at-most-once admission. Successful results
   // can be replayed for 24 hours; see the API errors and retries reference.
