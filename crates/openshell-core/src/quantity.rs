@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Exact comparison of Kubernetes container resource quantities.
+
+use std::cmp::Ordering;
+
 const MAX_BINARY: &[u8] = b"9223372036854775807";
 
 /// Exact decimal coefficient and exponent for a nonnegative container resource
@@ -91,7 +95,26 @@ fn decimal(value: &str) -> Option<(Vec<u8>, i64)> {
     Some((digits, exponent))
 }
 
-pub(super) fn equivalent(expected: &serde_json::Value, actual: &serde_json::Value) -> bool {
+/// Order two nonnegative quantities, or `None` when either does not parse.
+pub fn compare(left: &str, right: &str) -> Option<Ordering> {
+    let (left, left_exponent) = decimal(left)?;
+    let (right, right_exponent) = decimal(right)?;
+    // Normalized digits have no leading or trailing zeros; zero has none at all.
+    let magnitude = |digits: &[u8], exponent: i64| {
+        i64::try_from(digits.len()).map(|len| len.saturating_add(exponent))
+    };
+    Some(match (left.is_empty(), right.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => magnitude(&left, left_exponent)
+            .ok()?
+            .cmp(&magnitude(&right, right_exponent).ok()?)
+            .then_with(|| left.cmp(&right)),
+    })
+}
+
+pub fn equivalent(expected: &serde_json::Value, actual: &serde_json::Value) -> bool {
     // The raw Pod template can use JSON numbers. Kubernetes emits Quantity as a string.
     let parse = |value: &serde_json::Value| match value {
         serde_json::Value::String(value) => decimal(value),
@@ -104,6 +127,23 @@ pub(super) fn equivalent(expected: &serde_json::Value, actual: &serde_json::Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orders_quantities_across_spellings() {
+        for (left, right, expected) in [
+            (".5", "750m", Ordering::Less),
+            ("2Gi", "1.5Gi", Ordering::Greater),
+            ("1e3", "1k", Ordering::Equal),
+            ("1G", "1Gi", Ordering::Less),
+            ("0", "1n", Ordering::Less),
+            ("999m", "1", Ordering::Less),
+            ("10", "9.99", Ordering::Greater),
+        ] {
+            assert_eq!(compare(left, right), Some(expected), "{left} vs {right}");
+        }
+        assert_eq!(compare("1x", "1"), None);
+        assert_eq!(compare("-1", "1"), None);
+    }
 
     #[test]
     fn compares_at_kubernetes_precision() {

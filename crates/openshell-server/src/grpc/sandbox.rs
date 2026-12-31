@@ -2133,71 +2133,30 @@ fn template_resource_struct(resources: &SandboxResources) -> Option<Struct> {
     (!fields.is_empty()).then_some(Struct { fields })
 }
 
-/// Reject a request above its limit when both use common quantity forms;
-/// Kubernetes rejects other combinations when it admits the Pod.
+/// Reject a request above its limit before the template is stored.
 fn validate_template_resource_requests(resources: &SandboxResources) -> Result<(), Status> {
-    let check = |name: &str, request: &str, limit: &str, parse: fn(&str) -> Option<u128>| match (
-        parse(request),
-        parse(limit),
-    ) {
-        (Some(requested), Some(limited)) if requested > limited => Err(Status::invalid_argument(
-            format!("template {name} request {request} exceeds its limit {limit}"),
-        )),
-        _ => Ok(()),
-    };
-    check(
-        "cpu",
-        &resources.cpu_request,
-        &resources.cpu,
-        cpu_millicores,
-    )?;
-    check(
-        "memory",
-        &resources.memory_request,
-        &resources.memory,
-        memory_bytes,
-    )
-}
-
-fn cpu_millicores(value: &str) -> Option<u128> {
-    if let Some(millicores) = value.strip_suffix('m') {
-        return millicores.parse().ok();
+    for (name, request, limit) in [
+        ("cpu", &resources.cpu_request, &resources.cpu),
+        ("memory", &resources.memory_request, &resources.memory),
+    ] {
+        if request.is_empty() || limit.is_empty() {
+            continue;
+        }
+        match openshell_core::quantity::compare(request, limit) {
+            Some(std::cmp::Ordering::Greater) => {
+                return Err(Status::invalid_argument(format!(
+                    "template {name} request {request} exceeds its limit {limit}"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                return Err(Status::invalid_argument(format!(
+                    "template {name} request {request} or limit {limit} is not a valid quantity"
+                )));
+            }
+        }
     }
-    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let whole = if whole.is_empty() && !fraction.is_empty() {
-        0
-    } else {
-        whole.parse::<u128>().ok()?
-    };
-    let fraction = format!("{fraction:0<3}").parse::<u128>().ok()?;
-    Some(whole * 1000 + fraction)
-}
-
-fn memory_bytes(value: &str) -> Option<u128> {
-    let split = value
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(value.len());
-    let (digits, suffix) = value.split_at(split);
-    let multiplier: u128 = match suffix {
-        "" => 1,
-        "Ki" => 1 << 10,
-        "Mi" => 1 << 20,
-        "Gi" => 1 << 30,
-        "Ti" => 1 << 40,
-        "Pi" => 1 << 50,
-        "Ei" => 1 << 60,
-        "k" | "K" => 1_000,
-        "M" => 1_000_000,
-        "G" => 1_000_000_000,
-        "T" => 1_000_000_000_000,
-        "P" => 1_000_000_000_000_000,
-        "E" => 1_000_000_000_000_000_000,
-        _ => return None,
-    };
-    digits.parse::<u128>().ok()?.checked_mul(multiplier)
+    Ok(())
 }
 
 fn owner_requested<T>(request: &Request<T>) -> bool {
@@ -6982,22 +6941,26 @@ mod tests {
         assert!(validate("250m", "512Mi").is_ok());
         assert!(validate("1000m", "1024Mi").is_ok());
         assert!(validate("0.5", "1000M").is_ok());
-        assert_eq!(cpu_millicores(".5"), Some(500));
-        assert_eq!(cpu_millicores("."), None);
-        // Kubernetes validates quantity forms this check does not parse.
-        assert!(validate("1e3", "1e12").is_ok());
 
-        let err = validate("1.5", "").unwrap_err();
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert_eq!(
-            err.message(),
-            "template cpu request 1.5 exceeds its limit 1"
-        );
-        let err = validate("", "2G").unwrap_err();
-        assert_eq!(
-            err.message(),
-            "template memory request 2G exceeds its limit 1Gi"
-        );
+        for (cpu_request, memory_request, message) in [
+            ("1.5", "", "template cpu request 1.5 exceeds its limit 1"),
+            ("1e1", "", "template cpu request 1e1 exceeds its limit 1"),
+            (
+                "",
+                "1.5Gi",
+                "template memory request 1.5Gi exceeds its limit 1Gi",
+            ),
+            ("", "2G", "template memory request 2G exceeds its limit 1Gi"),
+            (
+                "1x",
+                "",
+                "template cpu request 1x or limit 1 is not a valid quantity",
+            ),
+        ] {
+            let err = validate(cpu_request, memory_request).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+            assert_eq!(err.message(), message);
+        }
     }
 
     #[tokio::test]

@@ -59,6 +59,7 @@ pub mod proposals;
 pub mod proto;
 pub mod proto_struct;
 pub mod provider_credentials;
+pub mod quantity;
 pub mod replica_routing;
 pub mod resource_admission;
 #[cfg(unix)]

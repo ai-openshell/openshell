@@ -40,9 +40,6 @@ fn validate_trust(trust: &WarmRuntimeTrust) -> Result<(), KubernetesDriverError>
     .map_err(|_| invalid("invalid warm runtime gateway verification bundle"))
 }
 
-#[path = "warm_pool/quantity.rs"]
-mod quantity;
-
 #[path = "warm_pool/compatibility.rs"]
 mod compatibility;
 
@@ -1195,7 +1192,7 @@ fn shape_difference<'a>(
                     ]
                 ) =>
         {
-            (!quantity::equivalent(left, right)).then(String::new)
+            (!openshell_core::quantity::equivalent(left, right)).then(String::new)
         }
         _ => (expected != actual).then(String::new),
     }
