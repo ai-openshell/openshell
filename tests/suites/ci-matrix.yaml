@@ -136,8 +136,8 @@ rows:
   - { suite: drivers/kubernetes/app-listener,    environment: ubuntu-k3s, features: [app-listener-tls], installer: k3s-app-listener-push }
   - { suite: drivers/kubernetes/app-listener,    environment: ubuntu-k3s, features: [app-listener-tls], installer: k3s-app-listener-shared }
   - { suite: features/child-sandboxes,           environment: ubuntu-k3s, features: [gateway-ocsf], installer: k3s-child-sandboxes }
-  - { suite: features/service-router-envoy,      environment: ubuntu-k3s, features: [envoy], installer: k3s-service-router-envoy }
-  - { suite: features/service-router-envoy,      environment: ubuntu-k3s, features: [envoy], installer: k3s-service-router-envoy-dedicated }
+  - { suite: features/service-router-envoy,      environment: ubuntu-k3s, features: [envoy, app-listener-tls], installer: k3s-service-router-envoy }
+  - { suite: features/service-router-envoy,      environment: ubuntu-k3s, features: [envoy, app-listener-tls], installer: k3s-service-router-envoy-dedicated }
   - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-secrets }
   - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s, features: [openbao], installer: k3s-credentials-vault }
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-external-driver }
@@ -166,7 +166,7 @@ rows:
   - { suite: drivers/kubernetes/spire,           environment: ubuntu-k3s, features: [spire], installer: k3s-spire }
   - { suite: features/provider-token-exchange,   environment: ubuntu-k3s, features: [spire, additional-ca], installer: k3s-spire }
   - { suite: drivers/kubernetes/spire,           environment: ubuntu-k3s, features: [spire], installer: k3s-spire-dedicated }
-  - { suite: destructive/kubernetes-spire-node-local, environment: ubuntu-k3s, features: [spire-node-local], installer: k3s-spire-node-local }
+  - { suite: destructive/kubernetes-spire-node-local, environment: ubuntu-k3s, features: [spire-node-local, postgres], installer: k3s-spire-node-local }
   - { suite: destructive/kubernetes-warm-pool,   environment: ubuntu-k3s,                                  installer: k3s-warm-pool }
   - { suite: destructive/kubernetes-warm-pool,   environment: ubuntu-k3s,                                  installer: k3s-warm-pool-shared-supervisor }
   - { suite: features/gateway-session-migration, environment: ubuntu-k3s, features: [postgres], installer: k3s-session-migration }
@@ -181,12 +181,12 @@ rows:
   - { suite: destructive/kubernetes-additional-ca, environment: ubuntu-k3s, features: [additional-ca], installer: k3s-shared-supervisor }
   - { suite: drivers/kubernetes/additional-ca,   environment: ubuntu-k3s, features: [additional-ca], installer: k3s-shared-supervisor }
   - { suite: features/additional-ca,             environment: ubuntu-k3s, features: [additional-ca], installer: k3s-shared-supervisor }
-  - { suite: destructive/kubernetes-autoscaling, environment: ubuntu-k3s, features: [autoscaling], installer: k3s-autoscaling }
+  - { suite: destructive/kubernetes-autoscaling, environment: ubuntu-k3s, features: [autoscaling, postgres], installer: k3s-autoscaling }
   - { suite: conformance,                        environment: ubuntu-k3s, features: [ipv6, postgres], installer: k3s-ha }
   - { suite: features/policy-dns-ipv6,           environment: ubuntu-k3s, features: [ipv6, postgres], installer: k3s-ha }
   - { suite: features/mcp-conformance,           environment: ubuntu-k3s, features: [mcp-conformance], installer: k3s }
   - { suite: features/keycloak-provider-refresh, environment: ubuntu-k3s, features: [keycloak], installer: k3s }
-  - { suite: features/oidc-auth,                 environment: ubuntu-k3s, features: [oidc], installer: k3s-tls }
+  - { suite: features/oidc-auth,                 environment: ubuntu-k3s, features: [keycloak, oidc], installer: k3s-tls }
   - { suite: drivers/kubernetes/trace-export,    environment: ubuntu-k3s, features: [otlp], installer: k3s }
   - { suite: features/otlp-relay,                environment: ubuntu-k3s, features: [otlp], installer: k3s }
   - { suite: features/workloads,                 environment: ubuntu-k3s, features: [workloads], installer: k3s }

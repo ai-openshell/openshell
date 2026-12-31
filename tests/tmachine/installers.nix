@@ -188,7 +188,7 @@ in
   })
   # The default install served over mTLS, with no unauthenticated users:
   # for gateway-mtls, and for environments whose features set gateway values
-  # that need it (ubuntu-k3s+oidc).
+  # that need it (ubuntu-k3s+keycloak+oidc).
   (k3sInstaller {
     name = "k3s-tls";
     values = [ "${ansible}/playbooks/files/k3s-values-authenticated.yaml" ];

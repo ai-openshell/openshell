@@ -244,9 +244,17 @@ in
 
 tmachine selects exactly one implementation. This example fails on k3s and plain bases. Only `name` and runtime keys may appear at the top level in this form. There is no inheritance or merging between implementations. See [OTLP](features/otlp/default.nix) for a fixture with Podman and k3s implementations.
 
-When a fixture always uses another feature, return a list that imports it.
-For example, [Envoy](features/envoy/default.nix) includes `app-listener-tls`,
-so its rows select only `envoy`. tmachine flattens nested lists in order.
+Select independent fixtures explicitly, for example `features: [envoy, app-listener-tls]`.
+tmachine flattens private component lists in order and rejects duplicate names.
+It does not infer which services a scenario needs. An incomplete selection can
+evaluate successfully and fail when the guest starts or the suite runs.
+
+**Downstream OIDC migration:** `oidc` configures OpenShell to use Keycloak.
+It no longer deploys Keycloak. When updating the core flake input, replace
+`features = [ "oidc" ];` with `features = [ "keycloak" "oidc" ];` for Docker
+and K3s environments that use the bundled provider. If a named environment
+already supplies Keycloak, append only `oidc`. Update matrix commands and
+unsupported-test keys to match the declared additions.
 
 Implementation fields go beside `name` for universal features or inside the selected runtime for runtime-specific features. `container` and `driverSettings` are only valid inside `docker` and `podman`. The cluster fields (`namespace` through `helmValues` below) are only valid inside `k3s`, and rely on k3s itself, not just Kubernetes.
 
@@ -263,7 +271,7 @@ Implementation fields go beside `name` for universal features or inside the sele
 | `helmValues` | k3s only. Values for OpenShell's chart, including gateway settings as `gatewayConfig` (`"openshell.gateway.otlp".endpoint = ...`), in `helm-values.d/<name>.yaml`, which the k3s installer applies before its own values. Helm keeps only the last value at a path, so an environment fails to evaluate when two features set the same path |
 | `install` | `{ playbooks; inputs; vars; }`, run at install time, for things built from the commit under test |
 
-1. Add `tests/tmachine/features/<feature>.nix`, or `features/<feature>/default.nix` with its config files and scripts beside it (read them with `builtins.readFile ./<file>`). It's a function of `{ pkgs, tmachineLib, muslTarget, ... }` returning the attrset (or a list of them, as `oidc` adds `keycloak`).
+1. Add `tests/tmachine/features/<feature>.nix`, or `features/<feature>/default.nix` with its config files and scripts beside it (read them with `builtins.readFile ./<file>`). It's a function of `{ pkgs, tmachineLib, muslTarget, ... }` returning the attrset or a list of private components, as in [SPIRE](features/spire/default.nix).
    - Spec helpers for `files` and `units`: `testEnvFile "<name>" { ... }` (publishes `OPENSHELL_TEST_*` variables to tests), `gatewayOverrideFile "<name>" ''<toml>''` (gateway settings that aren't driver settings), `unit { ... }` (systemd units; add `requiredBy = [ "tmachine-ready.target" ]` and make the unit active only once usable), `homeDirs`, `containerFile` (an SELinux label containers can read).
    - Use only `tmachineLib`, so the feature works from another repository as is. Run `git add` on new files so Nix flakes can see them.
 2. Add `features: [<feature>]` to a row in `tests/suites/ci-matrix.yaml`. Downstream flakes can register their own definitions under `perSystem.tmachine.features.<name>` and keep inline defaults in named environments.
@@ -278,13 +286,14 @@ Use the environment selected in `tests/suites/ci-matrix.yaml`. Each environment 
 | `ubuntu-k3s+ipv6+postgres` | IPv6 and PostgreSQL | `k3s-ha` |
 | `ubuntu-k3s+regcred` | Image pull Secret | Managed workspaces and naming upgrades |
 | `ubuntu-k3s+app-listener-tls` | Wildcard TLS Secret and test CA | App listeners |
-| `ubuntu-k3s+envoy` | Listener TLS, Envoy Gateway and GatewayClass | Both `k3s-service-router-envoy` variants |
+| `ubuntu-k3s+envoy+app-listener-tls` | Listener TLS, Envoy Gateway and GatewayClass | Both `k3s-service-router-envoy` variants |
+| `ubuntu-k3s+keycloak+oidc` | Keycloak and gateway OIDC configuration | `k3s-tls` |
 | `ubuntu-k3s+corporate-proxy` | Node proxy, cluster DNS, credentials and CA | `k3s-corporate-proxy` |
 | `ubuntu-k3s+openbao` | OpenBao with persistent storage, static unseal and Kubernetes auth | `k3s-credentials-vault` |
 | `ubuntu-k3s+spire` | SPIRE server, agents, CSI driver and Broker Service | `k3s-spire`, `k3s-spire-dedicated` |
 | `ubuntu-k3s+spire+additional-ca` | SPIRE and the test CA for HTTPS token refresh at `host.openshell.internal` | `k3s-spire` for `features/provider-token-exchange` |
-| `ubuntu-k3s+spire-node-local` | SPIRE without the Broker Service, plus PostgreSQL | `k3s-spire-node-local` |
-| `ubuntu-k3s+autoscaling` | PostgreSQL, KEDA, Prometheus and scrape policy | `k3s-autoscaling` |
+| `ubuntu-k3s+spire-node-local+postgres` | SPIRE without the Broker Service, plus PostgreSQL | `k3s-spire-node-local` |
+| `ubuntu-k3s+autoscaling+postgres` | PostgreSQL, KEDA, Prometheus and scrape policy | `k3s-autoscaling` |
 
 Anyone with access to cached layers can read the disposable listener, proxy and OpenBao keys. OpenBao generates the root token in the guest on first boot. The service router image and its discovery credentials stay with the installer.
 

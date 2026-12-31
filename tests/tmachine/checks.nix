@@ -228,6 +228,7 @@ in
         base = bases.ubuntu-k3s;
         features = [
           features.otlp
+          features.keycloak
           features.oidc
         ];
       };
@@ -422,15 +423,37 @@ in
         "additional-ca"
       ]).disk.drvPath;
     assert (preset [ features.envoy ] [ ]).disk.drvPath == (select [ "envoy" ]).disk.drvPath;
-    assert lib.last features.envoy == features.app-listener-tls;
-    assert lib.last features.autoscaling == features.postgres;
-    assert lib.last features.spire-node-local == features.postgres;
+    # The caller selects independent fixtures. Each one contributes media.
+    assert builtins.all
+      (
+        pair:
+        (select pair).disk.drvPath != (select [ (builtins.head pair) ]).disk.drvPath
+        && (select pair).disk.drvPath != (select [ (lib.last pair) ]).disk.drvPath
+      )
+      [
+        [
+          "envoy"
+          "app-listener-tls"
+        ]
+        [
+          "autoscaling"
+          "postgres"
+        ]
+        [
+          "spire-node-local"
+          "postgres"
+        ]
+        [
+          "keycloak"
+          "oidc"
+        ]
+      ];
     assert (select [ "spire" ]).disk.drvPath != (select [ "spire-node-local" ]).disk.drvPath;
     assert (hookOnly "a").disk.drvPath == (hookOnly "b").disk.drvPath;
     assert (hookOnly "a").install != (hookOnly "b").install;
     assert invalid [
       "keycloak"
-      "oidc"
+      "keycloak"
     ];
     assert invalid [
       "spire"

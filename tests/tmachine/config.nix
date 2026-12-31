@@ -141,7 +141,7 @@ let
   };
   # Features: features/<name>.nix, or features/<name>/default.nix when it has
   # files beside it. Each is a feature attrset (apply-feature.nix) or a
-  # list of them (oidc), built only with tmachineLib.
+  # list of private components (SPIRE), built only with tmachineLib.
   featureFiles = pkgs.lib.filterAttrs (
     file: type:
     (type == "regular" && pkgs.lib.hasSuffix ".nix" file)
