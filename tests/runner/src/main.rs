@@ -275,7 +275,11 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
         (Some(file), Some(suite)) => with_suite(std::env::args_os(), file, suite)?,
         _ => args,
     };
-    tmachine::validate_selection(&args.environment, &args.features)?;
+    let selection = tmachine::Selection {
+        environment: args.environment,
+        features: args.features,
+    };
+    tmachine::validate_selection(&selection.environment, &selection.features)?;
     let root = repo_root()?;
     let family = args.family.as_deref().context("--family is required")?;
     let packages = &args.packages;
@@ -307,8 +311,7 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
     let status = execute::run(
         &tmachine,
         &Run {
-            environment: &args.environment,
-            features: &args.features,
+            selection: &selection,
             environment_dir: args.environment_dir.as_deref(),
             installer: &args.installer,
             gateway: &args.gateway,
@@ -323,7 +326,7 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
     )
     .await;
 
-    let label = format!("{} / {} / {family}", args.environment, args.installer);
+    let label = format!("{} / {} / {family}", selection.environment, args.installer);
     eprintln!("\n{label}: {status}");
     eprintln!("Results: {}", results.display());
     match &status {

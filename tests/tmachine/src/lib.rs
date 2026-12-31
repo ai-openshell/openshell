@@ -18,7 +18,14 @@ use anyhow::{Context, Result, ensure};
 use config::{Config, Environment};
 use std::path::Path;
 
-/// The declared request travels unchanged through matrix, prebuild and run.
+#[derive(clap::Args, Debug)]
+pub struct Selection {
+    pub environment: String,
+    /// Append a feature to the environment (repeat in layer order).
+    #[arg(long = "feature")]
+    pub features: Vec<String>,
+}
+
 pub fn validate_selection(environment: &str, features: &[String]) -> Result<()> {
     let valid = |name: &str| {
         !name.is_empty()
@@ -41,66 +48,66 @@ pub struct ResolvedEnvironment {
     pub environment: Environment,
 }
 
-impl ResolvedEnvironment {
+impl Selection {
     pub async fn resolve(
+        &self,
         config: &Config,
-        name: &str,
-        features: &[String],
         dir: Option<&Path>,
-    ) -> Result<Self> {
-        validate_selection(name, features)?;
-        if features.is_empty() {
-            // Existing named environments have trusted hooks in the config.
-            let environment = config.environment(name)?.clone();
-            let disk = EnvironmentDisk::resolve(name, features, dir).await?;
-            return Ok(Self { disk, environment });
+    ) -> Result<ResolvedEnvironment> {
+        validate_selection(&self.environment, &self.features)?;
+        if self.features.is_empty() {
+            let environment = config.environment(&self.environment)?.clone();
+            let disk = EnvironmentDisk::resolve(self, dir).await?;
+            return Ok(ResolvedEnvironment { disk, environment });
         }
         // Only the configured resolver may supply executable hooks. An
         // external directory cannot authorize its own contents or hooks.
-        let disk = EnvironmentDisk::resolve(name, features, None).await?;
+        let disk = EnvironmentDisk::resolve(self, None).await?;
         if let Some(path) = dir {
             ensure!(
                 path.canonicalize()? == disk.path(),
-                "--environment-dir must point to the resolver output for {name} with {features:?}"
+                "--environment-dir must point to the resolver output for {self:?}"
             );
         }
-        let environment = read_selection(disk.path(), name, features)?;
-        Ok(Self { disk, environment })
+        let environment = self.read_selection(disk.path())?;
+        Ok(ResolvedEnvironment { disk, environment })
     }
-}
 
-fn read_selection(dir: &Path, name: &str, features: &[String]) -> Result<Environment> {
-    #[derive(serde::Deserialize)]
-    struct Selection {
-        features: Vec<String>,
-        environment: Environment,
+    fn read_selection(&self, dir: &Path) -> Result<Environment> {
+        let metadata =
+            std::fs::read(dir.join("selection.json")).context("read resolved selection")?;
+        let env: Environment = serde_json::from_slice(&metadata)?;
+        ensure!(
+            env.name == self.environment && env.features == self.features,
+            "resolver returned a different selection for {self:?}"
+        );
+        Ok(env)
     }
-    let metadata = std::fs::read(dir.join("selection.json")).context("read resolved selection")?;
-    let selection: Selection = serde_json::from_slice(&metadata)?;
-    ensure!(
-        selection.environment.name == name && selection.features == features,
-        "resolver returned a different selection for {name} with {features:?}"
-    );
-    Ok(selection.environment)
 }
 
 #[test]
 fn selection_requires_matching_metadata_and_retains_hooks() {
     let dir = tempfile::tempdir().unwrap();
-    let features = ["first".into(), "second".into()];
-    assert!(read_selection(dir.path(), "preset", &features).is_err());
+    let mut request = Selection {
+        environment: "preset".into(),
+        features: vec!["first".into(), "second".into()],
+    };
+    assert!(request.read_selection(dir.path()).is_err());
     std::fs::write(
         dir.path().join("selection.json"),
         r#"{
         "features":["first","second"],
-        "environment":{"name":"preset","install":{"playbooks":["setup.yaml"]}}
+        "name":"preset","install":{"playbooks":["setup.yaml"]}
     }"#,
     )
     .unwrap();
-    assert!(read_selection(dir.path(), "other", &features).is_err());
-    assert!(read_selection(dir.path(), "preset", &["second".into(), "first".into()]).is_err());
-    let env = read_selection(dir.path(), "preset", &features).unwrap();
+    let env = request.read_selection(dir.path()).unwrap();
     assert_eq!(env.install.unwrap().playbooks[0], Path::new("setup.yaml"));
+    request.features.reverse();
+    assert!(request.read_selection(dir.path()).is_err());
+    request.features.reverse();
+    request.environment = "other".into();
+    assert!(request.read_selection(dir.path()).is_err());
     assert!(validate_selection("base", &["a+b".into()]).is_err());
     assert!(validate_selection("base+a", &[]).is_err());
 }

@@ -18,6 +18,8 @@ pub struct Config {
 pub struct Environment {
     /// Declared environment name, independent of requested features.
     pub name: String,
+    #[serde(default)]
+    pub features: Vec<String>,
     /// Optional install-time Ansible hook for environment fixtures built from
     /// the commit under test (e.g., `middleware-http-hooks`).
     #[serde(default)]

@@ -64,7 +64,7 @@ impl Suite {
     }
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
 struct Row {
     suite: String,
@@ -87,12 +87,10 @@ pub struct Select<'a> {
 /// what it needs before the runner starts.
 #[derive(Debug, Serialize)]
 pub struct Job<'a> {
-    suite: &'a str,
+    #[serde(flatten)]
+    row: &'a Row,
     family: &'a str,
-    environment: &'a str,
-    features: &'a [String],
     label: String,
-    installer: &'a str,
     /// The suffix of the results artifact's name.
     artifact: String,
     /// The prebuilt bundle artifact of the suite's workspace, without the
@@ -180,17 +178,14 @@ impl Matrix {
                 let suite = &self.suites[&row.suite];
                 let installer = &self.installers[&row.installer];
                 select.admits(suite, installer).then(|| {
-                    let label = std::iter::once(&row.environment)
-                        .chain(&row.features)
-                        .map(String::as_str)
-                        .collect::<Vec<_>>()
-                        .join("+");
+                    let mut label = row.environment.clone();
+                    for feature in &row.features {
+                        label.push('+');
+                        label.push_str(feature);
+                    }
                     Job {
-                        suite: &row.suite,
+                        row,
                         family: &suite.family,
-                        environment: &row.environment,
-                        features: &row.features,
-                        installer: &row.installer,
                         artifact: format!("{}-{label}-{}", row.suite, row.installer)
                             .replace('/', "-"),
                         label,
@@ -226,13 +221,14 @@ rows:
             kubernetes_driver: false,
         })
         .unwrap();
-    assert_eq!(jobs[0].environment, "base");
-    assert_eq!(jobs[1].features, ["ipv6", "postgres"]);
-    assert_eq!(jobs[1].label, "base+ipv6+postgres");
+    let job = serde_json::to_value(&jobs[1]).unwrap();
+    assert_eq!(job["environment"], "base");
+    assert_eq!(job["features"], serde_json::json!(["ipv6", "postgres"]));
+    assert_eq!(job["label"], "base+ipv6+postgres");
     assert_ne!(jobs[0].artifact, jobs[1].artifact);
-    for job in jobs {
+    for Job { row, .. } in jobs {
         matrix
-            .check_row(job.suite, job.environment, job.features, job.installer)
+            .check_row(&row.suite, &row.environment, &row.features, &row.installer)
             .unwrap();
     }
     assert!(matrix.check_row("conformance", "base", &[], "ha").is_err());

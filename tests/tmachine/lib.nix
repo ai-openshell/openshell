@@ -219,10 +219,7 @@ rec {
     let
       env = resolve request;
       metadata = pkgs.writeText "tmachine-selection.json" (
-        builtins.toJSON {
-          features = request.additions or [ ];
-          environment = removeAttrs env [ "disk" ];
-        }
+        builtins.toJSON (removeAttrs env [ "disk" ] // { features = request.additions or [ ]; })
       );
     in
     pkgs.runCommand "tmachine-env-selection"
