@@ -3016,6 +3016,7 @@ impl SupervisorPool {
     /// rewritten whenever it differs from the report, conditioned on the row
     /// as listed, so a row another writer replaced or removed is repaired by
     /// the next pass; a row a newer stream of the same term wrote is kept.
+    /// A refusal is recorded only while its owner record is still as listed.
     async fn record_reports(&self, owners: &BTreeMap<String, OwnerRecord>, rows: &ReportRows) {
         let reports = self.served_reports();
         #[cfg(test)]
@@ -3028,18 +3029,18 @@ impl SupervisorPool {
         }
         for report in reports {
             let route = report.status.route.clone();
-            if !owners.get(&route).is_some_and(|owner| {
+            let Some(owner) = owners.get(&route).filter(|owner| {
                 owner.payload.phase == OwnerPhase::Granted && served_by(&owner.payload, &report)
-            }) {
+            }) else {
                 continue;
-            }
+            };
             let auth_epoch = report.auth_epoch;
             let payload = ReportPayload {
                 route: route.clone(),
                 member_id: report.member_id,
                 process_id: report.process_id,
                 auth_epoch,
-                sandbox_id: report.status.sandbox_id,
+                sandbox_id: report.status.sandbox_id.clone(),
                 phase: report.status.phase,
                 ready: report.status.ready,
                 exit_code: report.status.exit_code,
@@ -3056,23 +3057,37 @@ impl SupervisorPool {
             let Ok(bytes) = serde_json::to_vec(&payload) else {
                 continue;
             };
-            let condition = listed.map_or(WriteCondition::MustCreate, |(_, version)| {
-                WriteCondition::MatchResourceVersion(*version)
-            });
-            match self
-                .store
-                .put_if(
-                    REPORT_OBJECT_TYPE,
-                    &id,
-                    &report_object_name(&route, auth_epoch),
-                    "",
-                    &bytes,
-                    None,
-                    condition,
-                )
-                .await
-            {
-                // Another writer changed the row since it was listed; the
+            let row = match listed {
+                None => AtomicWrite::Create {
+                    object_type: REPORT_OBJECT_TYPE.to_string(),
+                    id,
+                    name: report_object_name(&route, auth_epoch),
+                    workspace: String::new(),
+                    payload: bytes,
+                },
+                Some((_, version)) => AtomicWrite::Update {
+                    object_type: REPORT_OBJECT_TYPE.to_string(),
+                    id,
+                    payload: bytes,
+                    expected_version: *version,
+                },
+            };
+            let mut writes = vec![row];
+            // A takeover is conditioned on the owner record it read. Rewriting
+            // that record with the refusal lets only one of the two commit.
+            if reports_refusal(&report.status) {
+                let Ok(bytes) = serde_json::to_vec(&owner.payload) else {
+                    continue;
+                };
+                writes.push(AtomicWrite::Update {
+                    object_type: OWNER_OBJECT_TYPE.to_string(),
+                    id: owner_object_id(&route),
+                    payload: bytes,
+                    expected_version: owner.resource_version,
+                });
+            }
+            match self.store.write_atomically(&writes).await {
+                // Another writer changed a record since it was listed; the
                 // next pass compares against what it wrote.
                 Ok(_)
                 | Err(
@@ -4952,6 +4967,89 @@ mod tests {
                     assert_eq!(seen.phase, phase, "{case}");
                     assert_eq!(term, Some(owner.auth_epoch), "{case}");
                 }
+            }
+        }
+    }
+
+    /// One replica takes an instance over while another records its refusal.
+    /// Whichever is written first prevents the other.
+    #[tokio::test]
+    async fn a_refusal_and_a_concurrent_takeover_cannot_both_be_recorded() {
+        for refusal_first in [true, false] {
+            let fixture = Fixture::new().await;
+            fixture.member("m1", "p1", false).await;
+            fixture
+                .sandbox("sandbox-a", "generation-1", SandboxPhase::Provisioning)
+                .await;
+            let route = "rt-refused-0001";
+            fixture.publish(route, "sandbox-a", "generation-1").await;
+            fixture.own(route, "sandbox-a", "m1", "p1").await;
+            let owner = fixture.owner(route).await.unwrap();
+            fixture.member("m1", "p1", true).await;
+            fixture.member("m2", "p2", false).await;
+
+            let refused = SandboxInstanceStatusReport {
+                route: route.to_string(),
+                sandbox_id: "sandbox-a".to_string(),
+                phase: SandboxInstancePhaseReport::Refused {
+                    refusal: NetworkPolicyRefusal::NotEnforced,
+                },
+                ready: false,
+            };
+            let serving = fixture.replica("gw-a");
+            serving.serve_reports(vec![MemberReport {
+                member_id: "m1".to_string(),
+                process_id: "p1".to_string(),
+                auth_epoch: owner.auth_epoch,
+                connected_at_ms: 1,
+                status: refused.to_proto(),
+            }]);
+            let taking = fixture.replica("gw-b");
+            let pass = |pool: &Arc<SupervisorPool>| {
+                let pool = pool.clone();
+                tokio::spawn(async move { pool.reconcile_once().await })
+            };
+            if refusal_first {
+                // The takeover found no refusal and is about to be written.
+                let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                let reached = taking.pause_next_transition_reached(barrier.clone());
+                let stalled = pass(&taking);
+                reached.await.unwrap();
+                serving.reconcile_once().await.unwrap();
+                barrier.wait().await;
+                stalled.await.unwrap().unwrap();
+            } else {
+                // The refusal is about to be written for the current owner.
+                let (paused, resume) = serving.pause_next_report_recording();
+                let stalled = pass(&serving);
+                paused.await.unwrap();
+                taking.reconcile_once().await.unwrap();
+                let _ = resume.send(());
+                stalled.await.unwrap().unwrap();
+            }
+
+            let recorded = fixture.report_rows(route).await;
+            assert_eq!(recorded.len(), usize::from(refusal_first));
+            taking.reconcile_once().await.unwrap();
+            let term = fixture.identity("sandbox-a").await.auth_epoch.get();
+            if refusal_first {
+                assert_eq!(fixture.owner(route).await, Some(owner.clone()));
+                assert_eq!(term, owner.auth_epoch);
+                assert_eq!(
+                    taking.controller.observed_in_term(route),
+                    (
+                        openshell_supervisor_control::ObservedInstance::Reported(
+                            SandboxInstanceStatus {
+                                error: String::new(),
+                                ..refused.to_proto()
+                            }
+                        ),
+                        Some(owner.auth_epoch)
+                    )
+                );
+            } else {
+                assert_eq!(fixture.owner(route).await.unwrap().member_id, "m2");
+                assert_eq!(term, owner.auth_epoch + 1);
             }
         }
     }
