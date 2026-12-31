@@ -91,12 +91,13 @@ fn selection_requires_matching_metadata_and_retains_hooks() {
         dir.path().join("selection.json"),
         r#"{
         "key":"preset+first+second",
-        "environment":{"name":"base+default+first+second","install":{"playbooks":["setup.yaml"]}}
+        "environment":{"name":"preset+first+second","install":{"playbooks":["setup.yaml"]}}
     }"#,
     )
     .unwrap();
     assert!(read_selection(dir.path(), "preset+second+first").is_err());
     let env = read_selection(dir.path(), &key).unwrap();
+    assert_eq!(env.name, key);
     assert_eq!(env.install.unwrap().playbooks[0], Path::new("setup.yaml"));
     assert!(selection_key("base", &["a+b".into()]).is_err());
     assert!(selection_key("base++a", &[]).is_err());

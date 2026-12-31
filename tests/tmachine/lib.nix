@@ -178,8 +178,8 @@ rec {
       // setup
     );
 
-  # Resolve a complete request, preserving the order of both lists. Inline
-  # definitions have no registry key, so retain their environment's name.
+  # Keep the caller's spelling for lookup and reporting. Defaults affect
+  # composition, while the media derivation depends only on its inputs.
   mkResolver =
     {
       bases,
@@ -201,18 +201,12 @@ rec {
         && defaults == [ ]
         && spec.images or [ ] == [ ]
         && spec.install or null == null;
-      keyed =
-        builtins.isString spec.base
-        && builtins.all builtins.isString defaults
-        && spec.images or [ ] == [ ]
-        && spec.install or null == null;
-      parts = if keyed then [ spec.base ] ++ selected else [ environment ] ++ additions;
     in
     assert lib.assertMsg (
       !(bases ? ${environment}) || bare
     ) "tmachine: environment shadows base ${environment}";
     mkEnvironment {
-      name = lib.concatStringsSep "+" parts;
+      name = lib.concatStringsSep "+" ([ environment ] ++ additions);
       base = lookup bases spec.base;
       features = map (lookup features) selected;
       images = spec.images or [ ];
@@ -226,7 +220,7 @@ rec {
       env = resolve request;
       metadata = pkgs.writeText "tmachine-selection.json" (
         builtins.toJSON {
-          key = pkgs.lib.concatStringsSep "+" ([ request.environment ] ++ (request.additions or [ ]));
+          key = env.name;
           environment = removeAttrs env [ "disk" ];
         }
       );

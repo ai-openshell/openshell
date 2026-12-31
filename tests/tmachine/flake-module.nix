@@ -106,7 +106,7 @@ in
             inherit (cfg) environments;
           };
           machines = t.mkTmachine {
-            environments = map (name: (resolve { environment = name; }) // { inherit name; }) (
+            environments = map (environment: resolve { inherit environment; }) (
               builtins.attrNames cfg.environments
             );
             installers = map (named "installer" t.installers) cfg.installers;

@@ -404,12 +404,18 @@ in
         features.openbao
         features.autoscaling
       ];
-    # A downstream preset plus an addition resolves like the explicit list.
+    # Distinct requests can share the same disk and hooks.
     assert
-      preset [ "spire" ] [ "additional-ca" ] == select [
-        "spire"
-        "additional-ca"
-      ];
+      let
+        named = preset [ "spire" ] [ "additional-ca" ];
+        explicit = select [
+          "spire"
+          "additional-ca"
+        ];
+      in
+      named.name == "identity+additional-ca"
+      && explicit.name == "ubuntu-k3s+spire+additional-ca"
+      && removeAttrs named [ "name" ] == removeAttrs explicit [ "name" ];
     assert
       (preset [ features.spire ] [ "additional-ca" ]).disk.drvPath == (select [
         "spire"
