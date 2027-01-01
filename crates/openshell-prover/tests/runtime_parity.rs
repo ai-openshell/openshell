@@ -343,7 +343,7 @@ fn recursive_path_globs_preserve_zero_directory_grants_and_denies() {
         ),
     ] {
         let input: Value = serde_json::from_value(json!({
-            "exec": {"path": "/usr/bin/curl", "ancestors": [], "cmdline_paths": []},
+            "exec": {"path": "/usr/bin/curl", "ancestors": []}, "diagnostics": {"cmdline_paths": []},
             "network": {"host": "api.example.com", "port": 443},
             "request": {"method": "GET", "path": "/a/b", "query_params": {}}
         }))
@@ -400,7 +400,7 @@ network_policies:
 
     for path in ["/items/é", "/items/汉", "/items/e\u{301}", "/items/😀"] {
         let input: Value = serde_json::from_value(json!({
-            "exec": {"path": "/usr/bin/curl", "ancestors": [], "cmdline_paths": []},
+            "exec": {"path": "/usr/bin/curl", "ancestors": []}, "diagnostics": {"cmdline_paths": []},
             "network": {"host": "api.example.com", "port": 443},
             "request": {"method": "GET", "path": path, "query_params": {}}
         }))

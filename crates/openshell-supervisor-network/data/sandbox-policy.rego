@@ -49,7 +49,7 @@ deny_reason := reason if {
 	not network_policy_for_request
 	endpoint_policy_for_request
 	ancestors_str := concat(" -> ", input.exec.ancestors)
-	cmdline_str := concat(", ", input.exec.cmdline_paths)
+	cmdline_str := concat(", ", input.diagnostics.cmdline_paths)
 	binary_misses := [r |
 		some name
 		policy := data.network_policies[name]

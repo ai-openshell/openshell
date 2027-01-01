@@ -1510,6 +1510,8 @@ fn network_input_json(input: &NetworkInput) -> serde_json::Value {
         "exec": {
             "path": input.binary_path.to_string_lossy(),
             "ancestors": ancestor_strs,
+        },
+        "diagnostics": {
             "cmdline_paths": cmdline_strs,
         },
         "network": {
@@ -5292,7 +5294,9 @@ process:
             "network": { "host": host, "port": port },
             "exec": {
                 "path": "/usr/bin/curl",
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
@@ -5308,7 +5312,9 @@ process:
             "network": { "host": host, "port": port },
             "exec": {
                 "path": "/usr/bin/curl",
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
@@ -5340,7 +5346,9 @@ process:
             "network": { "host": host, "port": port },
             "exec": {
                 "path": "/usr/bin/curl",
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
@@ -5361,7 +5369,9 @@ process:
             "network": { "host": host, "port": 443 },
             "exec": {
                 "path": "/usr/bin/curl",
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
@@ -5380,7 +5390,9 @@ process:
             "network": { "host": host, "port": 443 },
             "exec": {
                 "path": "/usr/bin/curl",
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
@@ -5400,7 +5412,9 @@ process:
             "network": { "host": host, "port": 443 },
             "exec": {
                 "path": "/usr/bin/curl",
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
@@ -5576,7 +5590,7 @@ process:
             "/a/item",
             serde_json::json!({"team": ["prod-east"]}),
         );
-        input["exec"]["cmdline_paths"] = serde_json::json!(["/opt/tools/client"]);
+        input["diagnostics"]["cmdline_paths"] = serde_json::json!(["/opt/tools/client"]);
         assert!(
             eval_token_grant_owners(&engine, &input).is_empty(),
             "argv cannot grant access"
@@ -6909,7 +6923,9 @@ network_policies:
             "network": { "host": "jsonrpc.stream.test", "port": 8000 },
             "exec": {
                 "path": "/usr/bin/curl",
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
@@ -6929,7 +6945,9 @@ network_policies:
             "network": { "host": "jsonrpc.stream.test", "port": 8000 },
             "exec": {
                 "path": "/usr/bin/curl",
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
@@ -6949,7 +6967,9 @@ network_policies:
             "network": { "host": "jsonrpc.stream.test", "port": 8000 },
             "exec": {
                 "path": "/usr/bin/curl",
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
@@ -6968,7 +6988,9 @@ network_policies:
             "network": { "host": "mcp.stream.test", "port": 8000 },
             "exec": {
                 "path": "/usr/bin/curl",
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
@@ -7004,7 +7026,9 @@ network_policies:
             "network": { "host": "mcp.stream.test", "port": 8000 },
             "exec": {
                 "path": "/usr/bin/curl",
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
@@ -7025,7 +7049,9 @@ network_policies:
             "network": { "host": "mcp.stream.test", "port": 8000 },
             "exec": {
                 "path": "/usr/bin/curl",
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
@@ -7681,7 +7707,9 @@ network_policies:
             "network": { "host": "jsonrpc.null.test", "port": 8000 },
             "exec": {
                 "path": "/usr/bin/curl",
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
@@ -7719,7 +7747,9 @@ network_policies:
             "network": { "host": "mcp.null-params.test", "port": 8000 },
             "exec": {
                 "path": "/usr/bin/curl",
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
@@ -7880,7 +7910,9 @@ network_policies:
             "network": { "host": "api.example.com", "port": 8080 },
             "exec": {
                 "path": "/usr/bin/python3",
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
@@ -13509,7 +13541,9 @@ process:
             "network": { "host": "example.com", "port": 443 },
             "exec": {
                 "path": target_path,
-                "ancestors": [],
+                "ancestors": []
+            },
+            "diagnostics": {
                 "cmdline_paths": []
             },
             "request": {
