@@ -32,8 +32,11 @@ Keep `sandboxServiceAccount.name` aligned with the gateway chart's
 `gateway.allowDriverConfig=true` in every workspace release so caller-selected
 PVCs can be admitted.
 
-Warm pooling requires no additional workspace Secret-read permissions.
-Preparation and claim recovery use gateway persistence.
+The workspace Role grants `create`, `get`, and `delete` on Secrets.
+Shared-supervisor recovery reads generation launch Secrets by name when the
+pool record is missing. Kubernetes RBAC cannot limit this read to a name prefix,
+so keep gateway TLS, database, and provider Secrets outside workspace namespaces.
+Warm preparation and claim recovery use gateway persistence.
 
 ## Values
 
@@ -41,7 +44,7 @@ Preparation and claim recovery use gateway persistence.
 |-----|------|---------|-------------|
 | fullnameOverride | string | `""` | Override the full generated resource name. |
 | gateway.allowDriverConfig | bool | `false` | Grant PVC metadata reads required when the gateway enables caller driver config. Keep this aligned with server.drivers.kubernetes.allowDriverConfig in the gateway chart. |
-| gateway.allowDriverConfigImagePullSecrets | bool | `false` | Grant the gateway `get` on all Secrets in this namespace (full Secret data; Kubernetes RBAC cannot restrict it to metadata) so it can admit caller-selected image-pull Secrets. Keep this aligned with gatewayConfig."openshell.drivers.kubernetes".allow_driver_config_image_pull_secrets in the gateway chart, and prefer a sandbox namespace separate from the gateway's own TLS/database Secrets to limit blast radius. |
+| gateway.allowDriverConfigImagePullSecrets | bool | `false` | Retained for compatibility; generation recovery now always requires Secret reads. Enable caller-selected image-pull Secrets in the gateway's allow_driver_config_image_pull_secrets configuration instead. |
 | gateway.networkPolicy.podSelector | object | `{"app.kubernetes.io/instance":"openshell","app.kubernetes.io/name":"openshell"}` | Labels selecting gateway pods allowed to reach sandbox SSH. |
 | gateway.serviceAccount.name | string | `"openshell"` | Name of the shared gateway ServiceAccount. |
 | gateway.serviceAccount.namespace | string | `"openshell"` | Namespace containing the shared gateway ServiceAccount. |

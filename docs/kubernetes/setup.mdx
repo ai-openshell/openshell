@@ -181,19 +181,12 @@ gatewayConfig:
     allow_driver_config_image_pull_secrets: true
 ```
 
-Set `gateway.allowDriverConfigImagePullSecrets=true` on every workspace release
-as well. The gateway fails to start with this opt-in unless
+The gateway fails to start with this opt-in unless
 `resourceAdmission.enabled` is `true` and `resourceAdmission.requiredLabels`
 contains a label with the exact value `${workspace}`; the default labels satisfy
-this. This grants a `get` on Secrets so the gateway can admit each caller-selected Secret by
-its workspace labels. Kubernetes RBAC cannot restrict `get` to metadata: it
-returns the full data of every Secret in the sandbox namespace, so the gateway's
-ServiceAccount can read every Secret there. In shared mode the sandbox namespace
-defaults to the gateway's release namespace, which also holds its TLS and
-database Secrets; give the gateway a sandbox namespace separate from its own
-Secrets to limit the blast radius. The flag has no effect in managed mode, which
-rejects caller-selected pull Secrets. Leave both values disabled when callers do
-not select pull Secrets.
+this. The gateway admits each caller-selected Secret by its workspace labels.
+The flag has no effect in managed mode, which rejects caller-selected pull
+Secrets. Leave it disabled when callers do not select pull Secrets.
 
 ### Store provider credentials in Kubernetes Secrets
 
@@ -447,8 +440,20 @@ supervisor Pod names for remaining Pods.
 | `""` | `events` | get, list, watch |
 | `""` | `pods` | create, delete, get, list, patch, watch |
 | `""` | `services` | create, get |
-| `""` | `secrets` | create, delete |
+| `""` | `secrets` | create, get, delete |
 | `networking.k8s.io` | `networkpolicies` | create, get |
+
+Shared-supervisor recovery reads generation launch Secrets when their pool
+records are missing. Kubernetes RBAC cannot restrict these reads to a name
+prefix: the gateway can read every Secret in the sandbox namespace. Keep gateway
+TLS, database, and provider Secrets in separate namespaces. The workspace chart's
+`gateway.allowDriverConfigImagePullSecrets` value is retained for compatibility
+and no longer changes Secret permissions.
+
+Managed mode's ClusterRole grants only `create` and `delete` on Secrets.
+Recovery that needs to read launch Secrets requires an operator-provided,
+namespace-scoped Role and RoleBinding; the chart does not grant cluster-wide
+Secret reads.
 
 The ClusterRole grants node inspection and token validation:
 
