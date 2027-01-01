@@ -10,6 +10,7 @@ use crate::paths::{create_dir_restricted, xdg_config_dir};
 use crate::ssh_host_key::HostKeyCheck;
 use miette::{IntoDiagnostic, Result, WrapErr};
 use std::borrow::Cow;
+use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::path::{Component, PathBuf};
 use std::process::Command;
@@ -667,10 +668,16 @@ impl ForwardSpec {
     /// - `"8080"` → `ForwardSpec { bind_addr: "127.0.0.1", port: 8080 }`
     /// - `"0.0.0.0:8080"` → `ForwardSpec { bind_addr: "0.0.0.0", port: 8080 }`
     /// - `"::1:8080"` → `ForwardSpec { bind_addr: "::1", port: 8080 }`
+    /// - `"[::1]:8080"` → `ForwardSpec { bind_addr: "::1", port: 8080 }`
     pub fn parse(s: &str) -> Result<Self> {
         // Split on the last ':' to handle IPv6 addresses like "::1:8080".
         if let Some(pos) = s.rfind(':') {
             let addr = &s[..pos];
+            // Accept bracketed IPv6 literals such as "[::1]:8080".
+            let addr = addr
+                .strip_prefix('[')
+                .and_then(|inner| inner.strip_suffix(']'))
+                .unwrap_or(addr);
             let port_str = &s[pos + 1..];
             if let Ok(port) = port_str.parse::<u16>() {
                 if port == 0 {
@@ -751,9 +758,19 @@ impl std::fmt::Display for ForwardSpec {
 pub fn check_port_available(spec: &ForwardSpec) -> Result<()> {
     let port = spec.port;
 
-    // Fast path: try binding on the requested address.  If this fails, the
-    // port is definitely taken on this address family.
-    let bind_ok = TcpListener::bind((spec.bind_addr.as_str(), port)).is_ok();
+    // Fast path: try binding on the requested address. `AddrInUse` means the
+    // port is taken on this address family; any other error (an unresolvable
+    // address, a privileged port) is a different problem, so report it as is.
+    let bind_ok = match TcpListener::bind((spec.bind_addr.as_str(), port)) {
+        Ok(_) => true,
+        Err(err) if err.kind() == ErrorKind::AddrInUse => false,
+        Err(err) => {
+            return Err(miette::miette!(
+                "cannot listen on {}:{port}: {err}",
+                bracket_ipv6_host(&spec.bind_addr)
+            ));
+        }
+    };
 
     // Also ask the OS whether *any* process is listening on this port,
     // regardless of address family.  This catches situations where e.g. a
@@ -1595,6 +1612,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn check_port_available_reports_unusable_bind_address() {
+        // TEST-NET-1 (RFC 5737) is never assigned to a local interface, so the
+        // bind fails with `AddrNotAvailable` without a DNS lookup.
+        let spec = ForwardSpec {
+            bind_addr: "192.0.2.1".to_string(),
+            port: 8080,
+        };
+
+        let msg = check_port_available(&spec).unwrap_err().to_string();
+        assert!(
+            msg.contains("cannot listen on 192.0.2.1:8080"),
+            "expected a bind-address error, got: {msg}"
+        );
+        assert!(!msg.contains("already in use"), "got: {msg}");
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn check_port_available_occupied_ipv6_wildcard() {
@@ -1638,6 +1672,14 @@ mod tests {
         let spec = ForwardSpec::parse("::1:8080").unwrap();
         assert_eq!(spec.bind_addr, "::1");
         assert_eq!(spec.port, 8080);
+    }
+
+    #[test]
+    fn forward_spec_parse_bracketed_ipv6_and_port() {
+        let spec = ForwardSpec::parse("[::1]:8080").unwrap();
+        assert_eq!(spec.bind_addr, "::1");
+        assert_eq!(spec.port, 8080);
+        assert_eq!(spec.ssh_forward_arg(), "[::1]:8080:127.0.0.1:8080");
     }
 
     #[test]
