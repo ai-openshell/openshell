@@ -2018,6 +2018,15 @@ normalizes that name to host loopback. Inspect `supervisor.log` and
 `supervisor.err.log` under the sandbox state directory for connection or
 credential failures.
 
+### Exit reporting and missing exec status
+
+`main-process exit report failed; retrying` and finalization retries include the
+sandbox and process-instance IDs. A permanent gateway rejection stops retries;
+transient transport failures and a finalization precondition race still retry.
+For SSH exec exit code 74, look for `exec exit status unavailable` with the
+sandbox, channel, and underlying wait error. Mediated DNS accept retry warnings
+also carry the sandbox ID, so correlate them with that sandbox's runtime state.
+
 ## Common Failure Patterns
 
 | Symptom | Likely cause | Check |

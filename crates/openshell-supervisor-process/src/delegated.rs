@@ -241,61 +241,254 @@ async fn start_optional_ssh(
     Ok(None)
 }
 
-/// Report the canonical process exit until the gateway acknowledges it.
+type ExitNotificationResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+fn is_permanent_exit_rejection(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    error.downcast_ref::<tonic::Status>().is_some_and(|status| {
+        openshell_core::rpc_error::is_sandbox_identity_retired(status)
+            || matches!(
+                status.code(),
+                tonic::Code::PermissionDenied
+                    | tonic::Code::NotFound
+                    | tonic::Code::InvalidArgument
+                    | tonic::Code::Unimplemented
+                    | tonic::Code::OutOfRange
+            )
+    })
+}
+
+async fn retry_exit_notification<F, Fut>(
+    sandbox_id: &str,
+    instance_id: &str,
+    operation: &'static str,
+    credentials: &openshell_core::grpc_client::GatewayCredentials,
+    mut notify: F,
+) -> ExitNotificationResult
+where
+    F: FnMut() -> Fut + Send,
+    Fut: Future<Output = ExitNotificationResult> + Send,
+{
+    let mut delay = Duration::from_millis(250);
+    loop {
+        // An unstructured authentication error can be a lost rotation response.
+        // Stop only on explicit local revocation or a terminal gateway rejection.
+        if credentials.is_revoked() {
+            return Err(Box::new(tonic::Status::unauthenticated(
+                "sandbox instance gateway credentials were revoked",
+            )));
+        }
+        match notify().await {
+            Ok(()) => return Ok(()),
+            Err(error) if is_permanent_exit_rejection(error.as_ref()) => {
+                tracing::warn!(sandbox_id, instance_id, %error, "{operation} permanently rejected; stopping retries");
+                return Err(error);
+            }
+            Err(error) => {
+                // Unauthenticated remains retryable while credential renewal
+                // can recover a committed rotation whose response was lost.
+                // FailedPrecondition may mean finalization raced with exit
+                // persistence. Transport and store failures also remain retryable.
+                tracing::warn!(sandbox_id, instance_id, %error, "{operation} failed; retrying");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+/// Report the canonical process exit until accepted or permanently rejected.
 pub async fn report_main_process_exit(
     gateway: &openshell_core::grpc_client::GatewayEndpoint,
     sandbox_id: &str,
     instance_id: &str,
     exit_code: i32,
-) {
-    let mut delay = Duration::from_millis(250);
-    loop {
-        match crate::supervisor_session::report_main_process_exit(
-            gateway,
-            sandbox_id,
-            instance_id,
-            exit_code,
-        )
-        .await
-        {
-            Ok(()) => break,
-            Err(error) => {
-                tracing::warn!(%error, "main-process exit report failed; retrying");
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(2));
-            }
-        }
-    }
+) -> ExitNotificationResult {
+    retry_exit_notification(
+        sandbox_id,
+        instance_id,
+        "main-process exit report",
+        gateway.credentials(),
+        || {
+            crate::supervisor_session::report_main_process_exit(
+                gateway,
+                sandbox_id,
+                instance_id,
+                exit_code,
+            )
+        },
+    )
+    .await
 }
 
-/// Finalize canonical process terminal delivery until acknowledged.
+/// Finalize terminal delivery until accepted or permanently rejected.
 pub async fn finalize_main_process_exit(
     gateway: &openshell_core::grpc_client::GatewayEndpoint,
     sandbox_id: &str,
     instance_id: &str,
-) {
-    let mut delay = Duration::from_millis(250);
-    loop {
-        match crate::supervisor_session::finalize_main_process_exit(
-            gateway,
-            sandbox_id,
-            instance_id,
-        )
-        .await
-        {
-            Ok(()) => break,
-            Err(error) => {
-                tracing::warn!(%error, "main-process finalization failed; retrying");
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(2));
-            }
-        }
-    }
+) -> ExitNotificationResult {
+    retry_exit_notification(
+        sandbox_id,
+        instance_id,
+        "main-process finalization",
+        gateway.credentials(),
+        || crate::supervisor_session::finalize_main_process_exit(gateway, sandbox_id, instance_id),
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn exit_notifications_stop_after_a_permanent_gateway_rejection() {
+        use std::sync::atomic::AtomicUsize;
+        for code in [
+            tonic::Code::PermissionDenied,
+            tonic::Code::NotFound,
+            tonic::Code::InvalidArgument,
+            tonic::Code::Unimplemented,
+            tonic::Code::OutOfRange,
+        ] {
+            let attempts = AtomicUsize::new(0);
+            let credentials =
+                openshell_core::grpc_client::GatewayCredentials::from_gateway_token("test")
+                    .unwrap();
+            let result = retry_exit_notification(
+                "sandbox-deleted",
+                "instance-old",
+                "test report",
+                &credentials,
+                || {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    let result: ExitNotificationResult =
+                        Err(Box::new(tonic::Status::new(code, "permanent rejection")));
+                    std::future::ready(result)
+                },
+            )
+            .await;
+            assert!(result.is_err(), "rejection must not acknowledge the report");
+            assert_eq!(attempts.load(Ordering::Relaxed), 1, "{code:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exit_notifications_retry_transient_errors_until_acknowledged() {
+        use std::sync::atomic::AtomicUsize;
+        let credentials =
+            openshell_core::grpc_client::GatewayCredentials::from_gateway_token("test").unwrap();
+        for code in [
+            tonic::Code::Unauthenticated,
+            tonic::Code::Unavailable,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::ResourceExhausted,
+            tonic::Code::Aborted,
+            tonic::Code::Internal,
+            tonic::Code::Unknown,
+            tonic::Code::FailedPrecondition,
+        ] {
+            let attempts = AtomicUsize::new(0);
+            retry_exit_notification(
+                "sandbox-live",
+                "instance-current",
+                "test report",
+                &credentials,
+                || {
+                    let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                    let result: ExitNotificationResult = if attempt < 2 {
+                        Err(Box::new(tonic::Status::new(code, "retryable failure")))
+                    } else {
+                        Ok(())
+                    };
+                    std::future::ready(result)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(attempts.load(Ordering::Relaxed), 3, "{code:?}");
+        }
+        let attempts = AtomicUsize::new(0);
+        retry_exit_notification(
+            "sandbox-live",
+            "instance-current",
+            "test report",
+            &credentials,
+            || {
+                let result: ExitNotificationResult =
+                    if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                        Err(Box::new(std::io::Error::from(
+                            std::io::ErrorKind::ConnectionReset,
+                        )))
+                    } else {
+                        Ok(())
+                    };
+                std::future::ready(result)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_identity_retirement_stops_notifications_with_locally_active_credentials() {
+        use openshell_core::rpc_error::{
+            ERROR_DOMAIN, ErrorDetails, SANDBOX_IDENTITY_RETIRED, StatusExt,
+        };
+        use std::sync::atomic::AtomicUsize;
+        let credentials =
+            openshell_core::grpc_client::GatewayCredentials::from_gateway_token("test").unwrap();
+        for operation in ["main-process exit report", "main-process finalization"] {
+            for code in [
+                tonic::Code::Unauthenticated,
+                tonic::Code::FailedPrecondition,
+            ] {
+                let attempts = AtomicUsize::new(0);
+                let result = retry_exit_notification(
+                    "sandbox-replaced",
+                    "instance-old",
+                    operation,
+                    &credentials,
+                    || {
+                        attempts.fetch_add(1, Ordering::Relaxed);
+                        let result: ExitNotificationResult =
+                            Err(Box::new(tonic::Status::with_error_details(
+                                code,
+                                "identity retired",
+                                ErrorDetails::with_error_info(
+                                    SANDBOX_IDENTITY_RETIRED,
+                                    ERROR_DOMAIN,
+                                    std::collections::HashMap::new(),
+                                ),
+                            )));
+                        std::future::ready(result)
+                    },
+                )
+                .await;
+                assert!(result.is_err());
+                assert_eq!(attempts.load(Ordering::Relaxed), 1);
+                assert!(!credentials.is_revoked());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoked_credentials_stop_exit_notifications_without_sending() {
+        let credentials =
+            openshell_core::grpc_client::GatewayCredentials::from_gateway_token("test").unwrap();
+        credentials.revoke();
+        let result = retry_exit_notification(
+            "sandbox-revoked",
+            "instance-old",
+            "test report",
+            &credentials,
+            || async {
+                panic!("must not send using a revoked instance");
+            },
+        )
+        .await;
+        assert!(result.is_err());
+    }
 
     // Unit-only boundary fixture: these tests exercise access-plane composition,
     // not isolation enforcement or E2E qualification.

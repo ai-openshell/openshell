@@ -18969,6 +18969,252 @@ mod tests {
         );
     }
 
+    /// Use the production auth router and notification clients while a real
+    /// driver delete is held at the lifecycle transition.
+    async fn check_exit_notification_during_delete(finalizing: bool, delete_succeeds: bool) {
+        use crate::auth::authenticator::{
+            AuthRejection, Authentication, Authenticator, AuthenticatorChain,
+        };
+        use crate::auth::sandbox_jwt::SandboxSessionJwtAuthenticator;
+        use crate::auth::sandbox_session::PersistedSandboxIdentity;
+        use openshell_core::grpc_client::{GatewayCredentials, GatewayEndpoint};
+
+        struct ObserveAuth {
+            inner: SandboxSessionJwtAuthenticator,
+            attempted: Arc<Notify>,
+        }
+        #[async_trait::async_trait]
+        impl Authenticator for ObserveAuth {
+            async fn authenticate(
+                &self,
+                headers: &http::HeaderMap,
+                path: &str,
+            ) -> Result<Authentication, AuthRejection> {
+                let result = self.inner.authenticate(headers, path).await;
+                if path.ends_with("/ReportMainProcessExit")
+                    || path.ends_with("/FinalizeMainProcessExit")
+                {
+                    self.attempted.notify_one();
+                }
+                result
+            }
+        }
+        struct StopServer(tokio::task::JoinHandle<Result<(), tonic::transport::Error>>);
+        impl Drop for StopServer {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        let driver = ControlledDriver::new();
+        driver.block_delete();
+        if !delete_succeeds {
+            driver.set_delete_outcome(ControlledDeleteOutcome::Error("delete failed"));
+            driver.set_get_outcome(ControlledGetOutcome::Error("lookup failed"));
+        }
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Ready);
+        let identity =
+            PersistedSandboxIdentity::read(&sandbox.metadata.as_ref().unwrap().annotations)
+                .unwrap();
+        runtime.store.put_message(&sandbox).await.unwrap();
+        register_test_supervisor_session(&runtime, "sb-1");
+        let authority = Arc::new(test_session_authority());
+        let token = authority
+            .mint_persisted_launch("sb-1", &identity)
+            .unwrap()
+            .supervisor
+            .gateway_token;
+        let state = Arc::new(crate::ServerState::new(
+            openshell_core::Config::new(None)
+                .with_database_url("sqlite::memory:")
+                .with_credential_drivers(["test-static"]),
+            runtime.store.clone(),
+            runtime.clone(),
+            runtime.sandbox_index.clone(),
+            runtime.sandbox_watch_bus.clone(),
+            runtime.record_forwarder.clone(),
+            runtime.supervisor_sessions.clone(),
+            None,
+        ));
+        let attempted = Arc::new(Notify::new());
+        let chain = AuthenticatorChain::new(vec![Arc::new(ObserveAuth {
+            inner: SandboxSessionJwtAuthenticator::new(authority, runtime.store.clone()),
+            attempted: attempted.clone(),
+        })]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener).map(|stream| {
+            if let Ok(stream) = &stream {
+                openshell_core::net::set_tcp_nodelay_best_effort(stream);
+            }
+            stream
+        });
+        let server = StopServer(tokio::spawn(
+            tonic::transport::Server::builder()
+                .layer(tower::layer::layer_fn(move |inner| {
+                    crate::multiplex::AuthGrpcRouter::new(inner, Some(chain.clone()), None)
+                }))
+                .add_service(
+                    openshell_core::proto::open_shell_server::OpenShellServer::new(
+                        crate::grpc::OpenShellService::new(state),
+                    ),
+                )
+                .serve_with_incoming(incoming),
+        ));
+        let gateway = GatewayEndpoint::new(
+            format!("http://{address}"),
+            GatewayCredentials::from_gateway_token(token.expose_secret()).unwrap(),
+        );
+        if finalizing {
+            openshell_supervisor_process::delegated::report_main_process_exit(
+                &gateway,
+                "sb-1",
+                "instance-1",
+                1,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                runtime
+                    .store
+                    .get_message::<Sandbox>("sb-1")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status
+                    .unwrap()
+                    .exit_code,
+                Some(1)
+            );
+            // Consume the observation from the acknowledged report.
+            attempted.notified().await;
+        }
+        let deleting_runtime = runtime.clone();
+        let deletion = tokio::spawn(async move {
+            deleting_runtime
+                .delete_sandbox("default", "sandbox-a")
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), driver.delete_started.notified())
+            .await
+            .unwrap();
+        let before = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.phase(), SandboxPhase::Deleting as i32);
+        let notification_gateway = gateway.clone();
+        let mut notification = tokio::spawn(async move {
+            if finalizing {
+                openshell_supervisor_process::delegated::finalize_main_process_exit(
+                    &notification_gateway,
+                    "sb-1",
+                    "instance-1",
+                )
+                .await
+            } else {
+                openshell_supervisor_process::delegated::report_main_process_exit(
+                    &notification_gateway,
+                    "sb-1",
+                    "instance-1",
+                    1,
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), attempted.notified())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut notification)
+                .await
+                .is_err(),
+            "notification must stay pending during deletion"
+        );
+        assert!(
+            !runtime
+                .supervisor_sessions
+                .terminal_delivery_finalized("sb-1")
+        );
+        assert!(!gateway.credentials().is_revoked());
+        driver.release_delete();
+        let deleted = tokio::time::timeout(Duration::from_secs(5), deletion)
+            .await
+            .unwrap()
+            .unwrap();
+        if delete_succeeds {
+            assert!(deleted.unwrap().acknowledged());
+            // Driver acknowledgment can precede actual removal. Reconciliation
+            // observes the missing backend and removes the durable identity.
+            assert_eq!(
+                runtime
+                    .store
+                    .get_message::<Sandbox>("sb-1")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .phase(),
+                SandboxPhase::Deleting as i32
+            );
+            Box::pin(runtime.reconcile_store_with_backend(ORPHAN_GRACE_PERIOD))
+                .await
+                .unwrap();
+            assert!(
+                runtime
+                    .store
+                    .get_message::<Sandbox>("sb-1")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert!(deleted.is_err());
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), notification)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = runtime.store.get_message::<Sandbox>("sb-1").await.unwrap();
+        if delete_succeeds {
+            assert!(stored.is_none());
+            assert!(openshell_core::rpc_error::is_sandbox_identity_retired(
+                result.unwrap_err().downcast_ref::<Status>().unwrap()
+            ));
+        } else {
+            result.unwrap();
+            let restored = stored.unwrap();
+            assert_eq!(
+                PersistedSandboxIdentity::read(&restored.metadata.unwrap().annotations).unwrap(),
+                identity
+            );
+            assert_eq!(restored.status.unwrap().exit_code, Some(1));
+            assert_eq!(
+                runtime
+                    .supervisor_sessions
+                    .terminal_delivery_finalized("sb-1"),
+                finalizing
+            );
+        }
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn exit_notifications_recover_after_failed_delete_rollback() {
+        for finalizing in [false, true] {
+            check_exit_notification_during_delete(finalizing, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_notifications_stop_after_successful_delete_removes_identity() {
+        for finalizing in [false, true] {
+            check_exit_notification_during_delete(finalizing, true).await;
+        }
+    }
+
     #[tokio::test]
     async fn delete_error_rolls_back_when_driver_lookup_fails() {
         let driver = ControlledDriver::new();

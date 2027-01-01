@@ -1252,25 +1252,46 @@ async fn pump_process_responses(
     mut network: tokio::io::ReadHalf<BoundaryDuplexStream>,
     mut stdout: tokio::io::DuplexStream,
     mut stderr: tokio::io::DuplexStream,
-    completion: Option<tokio::sync::oneshot::Sender<BoundaryExitStatus>>,
+    completion: Option<tokio::sync::oneshot::Sender<Result<BoundaryExitStatus, BackendError>>>,
 ) {
     let status = loop {
         match read_stream_frame(&mut network).await {
             Ok(Some((STREAM_STDOUT, payload))) => {
-                if stdout.write_all(&payload).await.is_err() {
-                    break BoundaryExitStatus::Exited(74);
+                if let Err(error) = stdout.write_all(&payload).await {
+                    break Err(BackendError::Terminated(format!(
+                        "exec stdout delivery failed: {error}"
+                    )));
                 }
             }
             Ok(Some((STREAM_STDERR, payload))) => {
-                if stderr.write_all(&payload).await.is_err() {
-                    break BoundaryExitStatus::Exited(74);
+                if let Err(error) = stderr.write_all(&payload).await {
+                    break Err(BackendError::Terminated(format!(
+                        "exec stderr delivery failed: {error}"
+                    )));
                 }
             }
             Ok(Some((STREAM_EXIT, payload))) => {
                 break crate::protobuf::decode::<ExitStatusWire>(&payload)
-                    .map_or(BoundaryExitStatus::Exited(74), Into::into);
+                    .map(Into::into)
+                    .map_err(|error| {
+                        BackendError::Terminated(format!("invalid exec exit status: {error}"))
+                    });
             }
-            Ok(None | Some(_)) | Err(_) => break BoundaryExitStatus::Exited(74),
+            Ok(None) => {
+                break Err(BackendError::Terminated(
+                    "exec output stream closed before exit status".into(),
+                ));
+            }
+            Ok(Some((channel, _))) => {
+                break Err(BackendError::Terminated(format!(
+                    "unexpected exec output channel {channel}"
+                )));
+            }
+            Err(error) => {
+                break Err(BackendError::Terminated(format!(
+                    "exec output stream failed: {error}"
+                )));
+            }
         }
     };
     if let Some(completion) = completion {
@@ -3244,7 +3265,8 @@ pub struct ExecSession {
     pub terminal: Option<Arc<BoundaryTerminal>>,
     /// Final status of the attached output stream, including delivery failure.
     /// The process handle's stable wait status remains independent of attachment.
-    pub output_status: Option<tokio::sync::oneshot::Receiver<BoundaryExitStatus>>,
+    pub output_status:
+        Option<tokio::sync::oneshot::Receiver<Result<BoundaryExitStatus, BackendError>>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -5301,10 +5323,12 @@ mod tests {
         drop(session.stdin);
         drop(session.stdout);
         drop(session.stderr);
-        assert_eq!(
-            output_status.await.unwrap(),
-            BoundaryExitStatus::Exited(74),
-            "missing stream exit must fail even when the process exits cleanly"
+        let error = output_status.await.unwrap().unwrap_err();
+        assert!(matches!(error, BackendError::Terminated(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("stream closed before exit status")
         );
         let attachment = session.process.attach().await.unwrap();
         drop(attachment);
@@ -5341,7 +5365,10 @@ mod tests {
         let mut bytes = [0; 5];
         output.read_exact(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"hello");
-        assert_eq!(completion_rx.await.unwrap(), BoundaryExitStatus::Exited(74));
+        assert_eq!(
+            completion_rx.await.unwrap().unwrap(),
+            BoundaryExitStatus::Exited(74)
+        );
         pump.await.unwrap();
     }
 

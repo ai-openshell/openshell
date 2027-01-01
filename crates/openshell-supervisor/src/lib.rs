@@ -112,15 +112,18 @@ async fn retain_remote_access_plane(
     }
 }
 
-async fn completion_phase_or_shutdown<F, S>(phase: F, mut shutdown: Pin<&mut S>) -> bool
+async fn completion_phase_or_shutdown<F, S>(
+    phase: F,
+    mut shutdown: Pin<&mut S>,
+) -> Option<F::Output>
 where
-    F: Future<Output = ()>,
+    F: Future,
     S: Future<Output = ()> + ?Sized,
 {
     tokio::pin!(phase);
     tokio::select! {
-        () = &mut phase => false,
-        () = &mut shutdown => true,
+        result = &mut phase => Some(result),
+        () = &mut shutdown => None,
     }
 }
 
@@ -1995,13 +1998,18 @@ pub async fn run_sandbox_instance(
                 &instance_id,
                 exit_code,
             );
-            completion_cancelled =
-                completion_phase_or_shutdown(report, shutdown_requested.as_mut()).await;
+            // Rejection is terminal for this instance, but does not acknowledge
+            // exit persistence or permit terminal delivery/finalization.
+            completion_cancelled = !matches!(
+                completion_phase_or_shutdown(report, shutdown_requested.as_mut()).await,
+                Some(Ok(()))
+            );
         }
         if !completion_cancelled {
             let drain = boundary_access.drain_main_terminal_delivery();
-            completion_cancelled =
-                completion_phase_or_shutdown(drain, shutdown_requested.as_mut()).await;
+            completion_cancelled = completion_phase_or_shutdown(drain, shutdown_requested.as_mut())
+                .await
+                .is_none();
         }
         if !completion_cancelled
             && let (Some(gateway), Some(id)) = (gateway.as_ref(), sandbox_id.as_deref())
@@ -2011,8 +2019,10 @@ pub async fn run_sandbox_instance(
                 id,
                 &instance_id,
             );
-            completion_cancelled =
-                completion_phase_or_shutdown(finalize, shutdown_requested.as_mut()).await;
+            completion_cancelled = !matches!(
+                completion_phase_or_shutdown(finalize, shutdown_requested.as_mut()).await,
+                Some(Ok(()))
+            );
         }
         if completion_cancelled {
             retain_access = false;
@@ -5282,9 +5292,22 @@ mod tests {
     async fn completion_retry_phase_is_cancelled_by_shutdown() {
         let mut shutdown = Box::pin(std::future::ready(()));
         assert!(
-            completion_phase_or_shutdown(std::future::pending(), shutdown.as_mut()).await,
+            completion_phase_or_shutdown(std::future::pending::<()>(), shutdown.as_mut())
+                .await
+                .is_none(),
             "shutdown must cancel an indefinitely retrying completion phase"
         );
+    }
+
+    #[tokio::test]
+    async fn completion_phase_preserves_rejection_instead_of_acknowledging_it() {
+        let mut shutdown = Box::pin(std::future::pending::<()>());
+        let result = completion_phase_or_shutdown(
+            std::future::ready(Err::<(), _>(tonic::Status::not_found("sandbox deleted"))),
+            shutdown.as_mut(),
+        )
+        .await;
+        assert!(matches!(result, Some(Err(error)) if error.code() == tonic::Code::NotFound));
     }
 
     use openshell_isolation_interface::contract::{BackendError, BoundaryExitStatus};

@@ -6952,6 +6952,110 @@ mod tests {
         Ok(principal)
     }
 
+    /// Exercise the real client retry loops through the gateway auth router.
+    async fn assert_retired_exit_notifications_stop(
+        state: &Arc<ServerState>,
+        authenticator: Arc<crate::auth::sandbox_jwt::SandboxSessionJwtAuthenticator>,
+        token: &str,
+    ) {
+        use crate::auth::authenticator::{
+            AuthRejection, Authentication, Authenticator, AuthenticatorChain,
+        };
+        use openshell_core::grpc_client::{GatewayCredentials, GatewayEndpoint};
+        use std::sync::atomic::AtomicUsize;
+        use tokio_stream::StreamExt as _;
+
+        struct CountAuth {
+            inner: Arc<crate::auth::sandbox_jwt::SandboxSessionJwtAuthenticator>,
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl Authenticator for CountAuth {
+            async fn authenticate(
+                &self,
+                headers: &http::HeaderMap,
+                path: &str,
+            ) -> Result<Authentication, AuthRejection> {
+                if path.ends_with("/ReportMainProcessExit")
+                    || path.ends_with("/FinalizeMainProcessExit")
+                {
+                    self.calls.fetch_add(1, Ordering::Relaxed);
+                }
+                self.inner.authenticate(headers, path).await
+            }
+        }
+        struct StopServer(tokio::task::JoinHandle<Result<(), tonic::transport::Error>>);
+        impl Drop for StopServer {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let chain = AuthenticatorChain::new(vec![Arc::new(CountAuth {
+            inner: authenticator,
+            calls: calls.clone(),
+        })]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener).map(|stream| {
+            if let Ok(stream) = &stream {
+                openshell_core::net::set_tcp_nodelay_best_effort(stream);
+            }
+            stream
+        });
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .layer(tower::layer::layer_fn(move |inner| {
+                    crate::multiplex::AuthGrpcRouter::new(inner, Some(chain.clone()), None)
+                }))
+                .add_service(
+                    openshell_core::proto::open_shell_server::OpenShellServer::new(
+                        crate::grpc::OpenShellService::new(state.clone()),
+                    ),
+                )
+                .serve_with_incoming(incoming),
+        );
+        let _server_guard = StopServer(server);
+        let gateway = GatewayEndpoint::new(
+            format!("http://{address}"),
+            GatewayCredentials::from_gateway_token(token).unwrap(),
+        );
+        let report = tokio::time::timeout(
+            Duration::from_secs(2),
+            openshell_supervisor_process::delegated::report_main_process_exit(
+                &gateway,
+                "sb-exit",
+                "instance-a",
+                1,
+            ),
+        )
+        .await
+        .expect("retired identity must stop report retries")
+        .unwrap_err();
+        let finalize = tokio::time::timeout(
+            Duration::from_secs(2),
+            openshell_supervisor_process::delegated::finalize_main_process_exit(
+                &gateway,
+                "sb-exit",
+                "instance-a",
+            ),
+        )
+        .await
+        .expect("retired identity must stop finalization retries")
+        .unwrap_err();
+        for error in [report, finalize] {
+            assert!(openshell_core::rpc_error::is_sandbox_identity_retired(
+                error.downcast_ref::<Status>().unwrap()
+            ));
+        }
+        assert!(!gateway.credentials().is_revoked());
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "one attempt per notification"
+        );
+    }
+
     #[tokio::test]
     async fn a_replaced_term_cannot_report_the_main_process_exit() {
         use crate::auth::sandbox_session::{
@@ -6975,9 +7079,11 @@ mod tests {
             )
             .unwrap(),
         );
-        let authenticator = crate::auth::sandbox_jwt::SandboxSessionJwtAuthenticator::new(
-            Arc::clone(&authority),
-            state.store.clone(),
+        let authenticator = Arc::new(
+            crate::auth::sandbox_jwt::SandboxSessionJwtAuthenticator::new(
+                Arc::clone(&authority),
+                state.store.clone(),
+            ),
         );
         let replaced = authority
             .mint_persisted_launch("sb-exit", &launch)
@@ -7015,6 +7121,15 @@ mod tests {
         .await
         .expect_err("the replaced term's credential is revoked");
         assert_eq!(error.code(), tonic::Code::Unauthenticated);
+        assert!(openshell_core::rpc_error::is_sandbox_identity_retired(
+            &error
+        ));
+        assert_retired_exit_notifications_stop(
+            &state,
+            authenticator.clone(),
+            replaced.expose_secret(),
+        )
+        .await;
         let unchanged = state
             .store
             .get_message::<Sandbox>("sb-exit")
@@ -7046,5 +7161,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(reported.status.unwrap().exit_code, Some(1));
+
+        // Removing the durable identity is terminal even if the client retains
+        // its otherwise valid current-term credential and never receives stop.
+        state.store.delete("sandbox", "sb-exit").await.unwrap();
+        assert_retired_exit_notifications_stop(&state, authenticator, token.expose_secret()).await;
     }
 }

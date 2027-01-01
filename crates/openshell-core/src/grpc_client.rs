@@ -415,7 +415,9 @@ impl GatewayCredentials {
         *renewal = Renewal::Started(task.abort_handle());
     }
 
-    fn is_revoked(&self) -> bool {
+    /// Whether the owning sandbox instance has explicitly revoked these credentials.
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
         matches!(
             *self
                 .inner

@@ -105,3 +105,15 @@ mise run e2e:kubernetes:logging
 ```
 
 The local recovery helper locates the selected container across the fixture's k3d/kind nodes. Other environments must supply `OPENSHELL_TEST_KILL_CONTAINER`. These commands run against the selected fixture; they do not create or remove its Helm release or cluster.
+
+## Exit-report recovery diagnostics
+
+Main-process exit reports and finalization retry transient transport and gateway
+failures with a bounded backoff. Authentication failures remain retryable during
+credential renewal. Explicit local revocation, gateway-confirmed identity
+retirement, and permanent permission denials stop retries. Deletion remains
+retryable until the gateway confirms removal, allowing recovery after a delete
+rollback. Other failed-precondition responses remain retryable because
+finalization can race exit persistence. Retry and rejection warnings carry the
+sandbox and process-instance IDs. SSH exec wait failures record the sandbox,
+channel, and underlying error before returning exit code 74.
