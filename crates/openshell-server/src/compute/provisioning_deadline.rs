@@ -781,6 +781,7 @@ impl super::ComputeRuntime {
                     async move {
                         driver
                             .stop_sandbox(tonic::Request::new(StopSandboxRequest {
+                                target: None,
                                 sandbox_id,
                                 name: sandbox_name,
                             }))

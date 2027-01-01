@@ -18,6 +18,25 @@ pub(in crate::driver) fn physical_resource_id(object: &DynamicObject, logical_id
         .map_or_else(|| logical_id.to_string(), |record| record.physical_id())
 }
 
+/// An activated warm workload is its own first Gateway generation. Older
+/// drivers published only the physical generation. Gateway activation
+/// commits before the final `CLAIM_COMPLETE` acknowledgement, which can be
+/// lost. Validate the physical claim and placement instead. The caller also
+/// checks the Gateway's exact logical ID, resource UID and supervisor binding.
+pub(in crate::driver) fn claimed_gateway_generation(object: &DynamicObject) -> Option<&str> {
+    let gateway = object.metadata.labels.as_ref()?.get(LABEL_GATEWAY_ID)?;
+    let record = read_record(object, gateway).ok()?;
+    let generation = sandbox_runtime_generation(object)?;
+    let route = record.route();
+    if generation != record.physical_id() || annotation(object, CLAIM) != Some(route.as_str()) {
+        return None;
+    }
+    match supervisor_placement(object).ok()? {
+        SupervisorPlacement::Dedicated => stop_target::supervisor_uid(object).map(|_| generation),
+        SupervisorPlacement::Shared { route: bound } => (bound == route).then_some(generation),
+    }
+}
+
 /// Corrupt warm records must not enable legacy workspace Secret recovery.
 pub(in crate::driver) fn requires_gateway_recovery(object: &DynamicObject) -> bool {
     annotation(object, RECORD).is_some_and(|value| {
@@ -827,6 +846,10 @@ impl KubernetesComputeDriver {
             ),
             (
                 ANNOTATION_SANDBOX_RUNTIME_GENERATION.into(),
+                record.physical_id(),
+            ),
+            (
+                ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION.into(),
                 record.physical_id(),
             ),
             (

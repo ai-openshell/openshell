@@ -25,6 +25,21 @@ pub const OWNER_TTL: Duration = Duration::from_secs(45);
 
 const PUBLISH_ATTEMPTS: u32 = 3;
 
+/// A connection may have authenticated before another replica restarted
+/// the sandbox. Check its term against the row guarded by *this* CAS, even
+/// when the previous owner has already released its lease.
+pub fn superseded_registration(sandbox: &Sandbox, term: Option<CredentialEpoch>) -> bool {
+    let Some(term) = term else { return false };
+    sandbox
+        .metadata
+        .as_ref()
+        .and_then(|m| {
+            m.annotations
+                .get(crate::auth::sandbox_session::AUTH_EPOCH_ANNOTATION)
+        })
+        .is_some_and(|stored| stored.parse::<u64>().ok() != Some(term.get()))
+}
+
 fn owner_object_id(sandbox_id: &str) -> String {
     format!("supervisor-owner:{sandbox_id}")
 }
@@ -366,6 +381,9 @@ impl SupervisorOwnerIndex {
         };
         let sandbox_version = record.resource_version;
         let mut sandbox: Sandbox = crate::persistence::decode_record(record)?;
+        if superseded_registration(&sandbox, CredentialEpoch::new(payload.auth_epoch).ok()) {
+            return Err(OwnerError::AlreadyOwned);
+        }
         let fence_changed = sandbox
             .metadata
             .as_ref()

@@ -296,6 +296,20 @@ On Linux with a non-root gateway, the sandbox can create files in a read-write m
 
 ## Kubernetes Driver
 
+The built-in driver ships with its matching gateway. If you run the Kubernetes
+driver in a separate process, the gateway negotiates capabilities at startup.
+Replacing the driver behind an existing connection does not refresh them.
+
+For an upgrade or rollback, pause new lifecycle requests, finish pending
+operations and stop the gateway replicas. Install the matching driver and
+gateway versions. Start the driver first, then restart every gateway so each
+replica negotiates the new capabilities before resuming requests. This driver
+requires `openshell.compute.restart-settlement` to prevent a gateway from
+retrying an uncertain launch. An older gateway fails negotiation.
+
+After the upgrade, controllers can [stop an observed process](/sdk/api-errors#stop-the-observed-main-process)
+without stopping a newer run under the same sandbox name.
+
 The Kubernetes driver runs sandboxes as pods in a sandbox namespace. It requires the [Agent Sandbox](https://github.com/kubernetes-sigs/agent-sandbox) controller. Install the gateway with the Helm chart; see [Kubernetes setup](/kubernetes/setup).
 
 For injected mesh proxies, the administrator-owned

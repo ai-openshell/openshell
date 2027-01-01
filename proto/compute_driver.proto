@@ -548,7 +548,15 @@ message SandboxUpdatePreconditions {
 }
 
 
+// A guarded stop does not populate the legacy sandbox_id.
+message StopRuntimeTarget {
+  string sandbox_id = 1;
+  string generation = 2;
+  string runtime_identity = 3;
+}
+
 message StopSandboxRequest {
+  StopRuntimeTarget target = 3;
   // Stable sandbox ID stored by the gateway.
   string sandbox_id = 1;
   // Compute-runtime name used by the driver.

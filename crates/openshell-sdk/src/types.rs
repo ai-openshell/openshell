@@ -435,6 +435,8 @@ pub struct SandboxRef {
     pub restart_count: u32,
     pub next_restart_at_ms: Option<i64>,
     pub main_process_started_at_ms: Option<i64>,
+    /// Last observed main process. Use a Ready snapshot for conditional stop.
+    pub main_process_instance_id: Option<String>,
 }
 
 /// Reusable workload template revision used to create a sandbox.
@@ -490,6 +492,10 @@ impl SandboxRef {
             restart_count,
             next_restart_at_ms,
             main_process_started_at_ms,
+            main_process_instance_id: sandbox
+                .status
+                .map(|s| s.main_process_instance_id)
+                .filter(|id| !id.is_empty()),
         }
     }
 }

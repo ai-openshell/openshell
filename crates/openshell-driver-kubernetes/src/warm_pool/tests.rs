@@ -1283,6 +1283,59 @@ async fn claim_object(
     (api, object, record)
 }
 
+fn check_claim_stop_target(object: &DynamicObject, id: &str, resource: &WarmRuntimeResource) {
+    let binding = annotation(object, ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID)
+        .or_else(|| annotation(object, ANNOTATION_SUPERVISOR_SESSION))
+        .unwrap();
+    let target = StopRuntimeTarget {
+        sandbox_id: id.to_owned(),
+        runtime_identity: kubernetes_runtime_identity(&resource.namespace, &resource.uid, binding),
+        generation: resource.session_id.to_string(),
+    };
+    assert_eq!(
+        annotation(
+            object,
+            ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION
+        ),
+        Some(target.generation.as_str())
+    );
+    stop_target::check(object, Some(&target)).unwrap();
+    let mut previous = object.clone();
+    previous
+        .metadata
+        .annotations
+        .as_mut()
+        .unwrap()
+        .remove(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION);
+    stop_target::check(&previous, Some(&target)).unwrap();
+    // Activation commits at the Gateway before the driver's final marker.
+    previous
+        .metadata
+        .annotations
+        .as_mut()
+        .unwrap()
+        .remove("openshell.ai/warm-claim-complete");
+    stop_target::check(&previous, Some(&target)).unwrap();
+    let mut unclaimed = previous.clone();
+    let annotations = unclaimed.metadata.annotations.as_mut().unwrap();
+    annotations.remove(claim::CLAIM);
+    assert!(stop_target::check(&unclaimed, Some(&target)).is_err());
+    unclaimed
+        .metadata
+        .annotations
+        .as_mut()
+        .unwrap()
+        .insert(claim::CLAIM.into(), "wrong".into());
+    assert!(stop_target::check(&unclaimed, Some(&target)).is_err());
+    previous
+        .metadata
+        .annotations
+        .as_mut()
+        .unwrap()
+        .remove(RECORD);
+    assert!(stop_target::check(&previous, Some(&target)).is_err());
+}
+
 fn mark_prepared_ready(driver: &KubernetesComputeDriver, prepared: &[WarmRuntimePreparation]) {
     use openshell_supervisor_control::{InstanceOwner, PoolView};
     let mut view = PoolView::default();
@@ -1354,6 +1407,7 @@ async fn create_claims_ready_capacity_and_preserves_physical_resources() {
         )
     );
     let (_, claimed, _) = claim_object(&driver, &resource).await;
+    check_claim_stop_target(&claimed, &sandbox.id, &resource);
     assert_eq!(sandbox_id_from_object(&claimed).unwrap(), sandbox.id);
     assert_eq!(
         physical_resource_id(&claimed, &sandbox.id),
@@ -3160,6 +3214,7 @@ async fn dedicated_warm_claim_persists_credentials_without_projecting_or_replaci
     );
     driver.finish_warm_claim(&api, &pending).await.unwrap();
     let (_, claimed, _) = claim_object(&driver, &prepared.resource).await;
+    check_claim_stop_target(&claimed, &sandbox.id, &prepared.resource);
     assert!(!claim_pending(&claimed));
     let supervisor: Pod =
         serde_json::from_value(state.lock().unwrap().objects[&supervisor_path].clone()).unwrap();

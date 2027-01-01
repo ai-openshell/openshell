@@ -541,6 +541,24 @@ async fn rejected_creates_and_updates_name_the_requested_targets() {
         (
             "rejected:not_found",
             record(
+                "StopSandbox",
+                service.stop_sandbox(authed_request(StopSandboxRequest {
+                    workspace_scope: scope(),
+                    target: Some(openshell_core::proto::StopSandboxTarget {
+                        name: "missing-sbx".into(),
+                        sandbox_id: "expected".into(),
+                        main_process_instance_id: "first".into(),
+                    }),
+                    ..Default::default()
+                })),
+            )
+            .await
+            .1,
+            json!([default_workspace(), sandbox]),
+        ),
+        (
+            "rejected:not_found",
+            record(
                 "StartSandbox",
                 service.start_sandbox(authed_request(StartSandboxRequest {
                     workspace_scope: scope(),

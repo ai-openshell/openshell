@@ -3,6 +3,10 @@
 
 //! Kubernetes compute driver.
 
+mod restart;
+mod stop_target;
+use openshell_core::proto::compute::v1::StopRuntimeTarget;
+
 use crate::config::{
     DEFAULT_SANDBOX_SERVICE_ACCOUNT_NAME, DEFAULT_SANDBOX_UID, DEFAULT_WORKSPACE_STORAGE_SIZE,
     HASHED_MANAGED_NAMESPACE_PREFIX, KubernetesComputeConfig, KubernetesControlConnection,
@@ -522,6 +526,12 @@ pub enum KubernetesDriverError {
     StalePreparation,
     #[error("sandbox not found")]
     NotFound,
+    #[error("targeted stop rejected before dispatch: a different sandbox runtime is active")]
+    StopTargetChanged,
+    #[error("restart outcome could not be confirmed; inspect the active runtime before retrying")]
+    RestartUnsettled,
+    #[error("{0}")]
+    RestartRolledBack(String),
     #[error("{0}")]
     InvalidArgument(String),
     #[error("{0}")]
@@ -647,10 +657,10 @@ async fn patch_sandbox_restart(
     api: &Api<DynamicObject>,
     name: &str,
     sidecar: Option<&crate::config::TrustedSidecarConfig>,
-    mut patch_for_version: impl FnMut(&str) -> serde_json::Value,
+    mut patch_for_version: impl FnMut(&DynamicObject, &str) -> Option<serde_json::Value>,
 ) -> Result<DynamicObject, KubernetesDriverError> {
     patch_dynamic_object_if(api, name, |current, version| {
-        let mut patch = patch_for_version(version);
+        let mut patch = patch_for_version(current, version)?;
         if let Some(sidecar) = sidecar {
             sidecar.mutate_restart_template(
                 &current.data["spec"]["podTemplate"],
@@ -660,7 +670,7 @@ async fn patch_sandbox_restart(
         Some(patch)
     })
     .await?
-    .ok_or(KubernetesDriverError::NotFound)
+    .ok_or_else(stop_target::changed)
 }
 
 /// Delete `pod` by UID and wait until it is gone. A Pod that has since been
@@ -716,7 +726,10 @@ impl From<KubernetesDriverError> for openshell_core::ComputeDriverError {
         match err {
             KubernetesDriverError::AlreadyExists => Self::AlreadyExists,
             KubernetesDriverError::NotFound => Self::NotFound,
-            KubernetesDriverError::StalePreparation => Self::Precondition(err.to_string()),
+            KubernetesDriverError::StalePreparation
+            | KubernetesDriverError::StopTargetChanged
+            | KubernetesDriverError::RestartRolledBack(_)
+            | KubernetesDriverError::RestartUnsettled => Self::Precondition(err.to_string()),
             KubernetesDriverError::InvalidArgument(m) => Self::InvalidArgument(m),
             KubernetesDriverError::Precondition(m) => Self::Precondition(m),
             KubernetesDriverError::Message(m) => Self::Message(m),
@@ -1548,6 +1561,24 @@ impl KubernetesComputeDriver {
     }
 
     pub fn capabilities(&self) -> Result<GetCapabilitiesResponse, String> {
+        use openshell_core::extension_protocol::{
+            self, COMPUTE_CONDITIONAL_STOP, COMPUTE_RESTART_SETTLEMENT,
+            COMPUTE_UPDATE_SANDBOX_CONFIGURATION, ExtensionFamily,
+        };
+        let mut extension = extension_protocol::extension_metadata(
+            ExtensionFamily::Compute,
+            "openshell/kubernetes",
+            openshell_core::VERSION,
+            [
+                COMPUTE_CONDITIONAL_STOP.to_string(),
+                COMPUTE_UPDATE_SANDBOX_CONFIGURATION.to_string(),
+            ],
+        );
+        // A remote driver can be upgraded separately. An older Gateway
+        // would settle an uncertain Start as a normal, retryable failure.
+        extension
+            .required_capabilities
+            .push(COMPUTE_RESTART_SETTLEMENT.to_owned());
         Ok(GetCapabilitiesResponse {
             resource_admission_policy: openshell_core::resource_admission::DriverAdmissionConfig {
                 allow_driver_config: self.config.allow_driver_config,
@@ -1574,15 +1605,7 @@ impl KubernetesComputeDriver {
             }),
             rootfs_tar_staging_dir: String::new(),
             rootfs_tar_max_bytes: 0,
-            extension: Some(openshell_core::extension_protocol::extension_metadata(
-                openshell_core::extension_protocol::ExtensionFamily::Compute,
-                "openshell/kubernetes",
-                openshell_core::VERSION,
-                [
-                    openshell_core::extension_protocol::COMPUTE_UPDATE_SANDBOX_CONFIGURATION
-                        .to_string(),
-                ],
-            )),
+            extension: Some(extension),
         })
     }
 
@@ -3153,10 +3176,7 @@ impl KubernetesComputeDriver {
             Err(error) => {
                 warn!(sandbox_id = %sandbox.id, %error, "sandbox-runtime provisioning failed; rolling back Sandbox CR");
                 self.remove_shared_instance(&placement);
-                let _ = agent_sandbox_api
-                    .api
-                    .delete(&kube_name, &DeleteParams::default())
-                    .await;
+                self.rollback_created(&agent_sandbox_api, &created).await;
                 return Err(error);
             }
         };
@@ -4293,12 +4313,25 @@ impl KubernetesComputeDriver {
             annotations[ANNOTATION_SANDBOX_RUNTIME_CONTROL_POLICY_GENERATION] =
                 policy.generation.to_string().into();
         }
-        patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
-            serde_json::json!({
-                "metadata": {"resourceVersion": version, "annotations": annotations.clone()}
+        patch_dynamic_object_if(&sandbox_api.api, cr_name, |current, version| {
+            // An old launch must not overwrite the workload binding of a
+            // newer generation or resurrect a bootstrap already being reaped.
+            (current.metadata.uid.as_deref() == Some(cr_uid)
+                && current.metadata.deletion_timestamp.is_none()
+                && !version.is_empty()
+                && sandbox_runtime_bootstrap_phase(current)
+                    == Some(SandboxRuntimeBootstrapPhase::Preparing)
+                && sandbox_runtime_generation(current)
+                    == sandbox_runtime_generation(&admission_object)
+                && restart::workload_uid(current).is_none_or(|bound| bound == workload_pod_uid))
+            .then(|| {
+                serde_json::json!({
+                    "metadata": {"resourceVersion": version, "annotations": annotations.clone()}
+                })
             })
         })
-        .await?;
+        .await?
+        .ok_or_else(stop_target::changed)?;
 
         let session_id = launch_authentication.supervisor.session_id;
         let tls = generate_sandbox_tls_material(session_id)
@@ -4432,7 +4465,12 @@ impl KubernetesComputeDriver {
         if matches!(generation.target, GenerationLaunchTarget::Shared { .. })
             && self.config.supervisor_topology == Some(SupervisorTopology::Node)
         {
-            release_bootstrap_gate(&pods, &generation.workload_pod_name).await?;
+            release_bootstrap_gate(
+                &pods,
+                &generation.workload_pod_name,
+                &generation.workload_pod_uid,
+            )
+            .await?;
             tokio::spawn(Box::pin(self.clone().launch_on_scheduled_node(generation)));
             return Ok(());
         }
@@ -4680,7 +4718,7 @@ impl KubernetesComputeDriver {
                 // it.
                 self.ensure_network_additional_ca_config_map(namespace)
                     .await?;
-                release_bootstrap_gate(&pods, &names.supervisor_pod).await?;
+                release_bootstrap_gate(&pods, &names.supervisor_pod, pod_uid).await?;
             }
             GenerationLaunchTarget::Shared { shared, route, .. } => {
                 let mut auth = launch_authentication.supervisor.clone();
@@ -4740,19 +4778,30 @@ impl KubernetesComputeDriver {
                     })?;
             }
         }
-        let released = |version: &str| {
-            sandbox_runtime_bootstrap_phase_patch(version, SandboxRuntimeBootstrapPhase::Released)
-        };
-        if node_member.is_none() {
-            release_bootstrap_gate(&pods, &workload_pod_name).await?;
-            patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, released)
-                .await?;
-        } else {
-            patch_dynamic_object_if(&sandbox_api.api, cr_name, |object, version| {
-                awaits_launch(object).then(|| released(version))
-            })
-            .await?
-            .ok_or_else(superseded)?;
+        // Only the workload release can make an immediate restart ambiguous.
+        // All earlier errors leave the command behind its scheduling gate.
+        let result = async {
+            if node_member.is_none() {
+                release_bootstrap_gate(&pods, &workload_pod_name, &workload_pod_uid).await?;
+            }
+            mark_generation_released(
+                &sandbox_api.api,
+                cr_name,
+                cr_uid,
+                &workload_pod_uid,
+                sandbox_runtime_generation(&admission_object),
+            )
+            .await
+        }
+        .await;
+        if let Err(error) = result {
+            if node_member.is_none()
+                && sandbox_runtime_bootstrap_operation(&admission_object) == Some("restart")
+            {
+                warn!(sandbox_id,%error,"checking whether workload release was committed");
+                return Err(KubernetesDriverError::RestartUnsettled);
+            }
+            return Err(error);
         }
         let control = match target {
             GenerationLaunchTarget::Dedicated { .. } => BootstrapControl::SupervisorPod {
@@ -4777,45 +4826,58 @@ impl KubernetesComputeDriver {
         Ok(())
     }
 
+    pub async fn stop_sandbox(&self, sandbox_id: &str) -> Result<(), KubernetesDriverError> {
+        self.stop_with_target(sandbox_id, None).await
+    }
+
     #[tracing::instrument(
         name = "kubernetes.stop_sandbox",
-        skip(self),
+        skip(self, target),
         fields(
             otel.name = "kubernetes.stop_sandbox",
             otel.status_code = tracing::field::Empty,
             sandbox.id = %sandbox_id,
         )
     )]
-    pub async fn stop_sandbox(&self, sandbox_id: &str) -> Result<(), KubernetesDriverError> {
+    pub(crate) async fn stop_with_target(
+        &self,
+        sandbox_id: &str,
+        target: Option<&StopRuntimeTarget>,
+    ) -> Result<(), KubernetesDriverError> {
         let span_status = openshell_otel::ErrorStatusGuard::current();
         let _guard = self.lifecycle_gates.gate_for(sandbox_id).lock_owned().await;
-        let result = Box::pin(self.stop_sandbox_inner(sandbox_id)).await;
+        let result = Box::pin(self.stop_inner_with_target(sandbox_id, target)).await;
         span_status.finish(result)
     }
 
-    async fn stop_sandbox_inner(&self, sandbox_id: &str) -> Result<(), KubernetesDriverError> {
-        let (agent_sandbox_api, kube_name, pod_name, namespace, stop_timeout, phase, placement) =
-            self.prepare_sandbox_stop(sandbox_id).await?;
+    async fn stop_inner_with_target(
+        &self,
+        sandbox_id: &str,
+        target: Option<&StopRuntimeTarget>,
+    ) -> Result<(), KubernetesDriverError> {
+        let (agent_sandbox_api, kube_name, pod_name, namespace, stop_timeout, phase) =
+            self.prepare_sandbox_stop(sandbox_id, target).await?;
         if phase != Some(SandboxRuntimeBootstrapPhase::Suspending) {
             let object = agent_sandbox_api
                 .api
                 .get(&kube_name)
                 .await
                 .map_err(KubernetesDriverError::from_kube)?;
-            self.release_generation_supervisor(
-                &warm_pool::physical_resource_id(&object, sandbox_id),
-                &namespace,
-                &placement,
-            )
-            .await?;
-            patch_dynamic_object_with_resource_version_retry(
-                &agent_sandbox_api.api,
-                &kube_name,
-                |version| {
+            if !stop_target::already_cleared(&object, target) {
+                stop_target::check(&object, target)?;
+                self.release_generation_supervisor(
+                    &agent_sandbox_api.api,
+                    &object,
+                    sandbox_id,
+                    &namespace,
+                    target,
+                )
+                .await?;
+                stop_target::patch(&agent_sandbox_api.api, &kube_name, target, |version| {
                     sandbox_runtime_suspension_patch(&agent_sandbox_api.resource.version, version)
-                },
-            )
-            .await?;
+                })
+                .await?;
+            }
         }
         let pod_api = Api::<Pod>::namespaced(self.client.clone(), &namespace);
 
@@ -4842,6 +4904,10 @@ impl KubernetesComputeDriver {
                 ))
             })?
             .map_err(KubernetesDriverError::from_kube)?;
+            let cleared = stop_target::already_cleared(&object, target);
+            if !cleared {
+                stop_target::check(&object, target)?;
+            }
             if let Some(error) = kubernetes_sandbox_stop_failure(&object) {
                 return Err(KubernetesDriverError::Message(error));
             }
@@ -4854,18 +4920,27 @@ impl KubernetesComputeDriver {
                 pod_is_gone,
             );
             if stop_is_complete {
-                self.delete_sandbox_runtime_supervisor(
-                    &warm_pool::physical_resource_id(&object, sandbox_id),
+                if cleared {
+                    return Ok(());
+                }
+                self.cleanup_stopped_generation(
+                    &agent_sandbox_api.api,
+                    &object,
+                    sandbox_id,
                     &namespace,
-                    sandbox_runtime_generation(&object).as_slice(),
+                    target,
                 )
                 .await?;
-                patch_dynamic_object_with_resource_version_retry(
+                let outcome = stop_target::patch(
                     &agent_sandbox_api.api,
                     &kube_name,
+                    target,
                     sandbox_runtime_suspension_completion_patch,
                 )
                 .await?;
+                if outcome == stop_target::PatchOutcome::ConfirmSuspended {
+                    continue;
+                }
                 return Ok(());
             }
             let now = tokio::time::Instant::now();
@@ -4917,11 +4992,14 @@ impl KubernetesComputeDriver {
         encoded_expected_runtime_identity: &str,
     ) -> Result<String, KubernetesDriverError> {
         let staged = self.read_staged_bootstrap_material().await?;
-        let generation = openshell_core::sandbox_generation::SandboxGenerationId::parse(
+        let gateway_generation = openshell_core::sandbox_generation::SandboxGenerationId::parse(
             encoded_generation.to_string(),
         )
         .map_err(|error| KubernetesDriverError::InvalidArgument(error.to_string()))?;
         let launch_authentication = decode_launch_authentication(encoded_authentication)?;
+        if launch_authentication.supervisor.runtime_generation != gateway_generation {
+            return Err(stop_target::changed());
+        }
         let expected_runtime_identity =
             parse_kubernetes_runtime_identity(encoded_expected_runtime_identity)?;
         let lookup_api = self
@@ -4935,72 +5013,12 @@ impl KubernetesComputeDriver {
             .await
             .map_err(KubernetesDriverError::from_kube)?
             .items;
-        let mut object = select_expected_sandbox_runtime(objects, &expected_runtime_identity)?;
+        let object = select_expected_sandbox_runtime(objects, &expected_runtime_identity)?;
         self.admit_stored_resources(&object)
             .await
             .map_err(admission_error)?;
-        if sandbox_runtime_bootstrap_in_progress(&object) {
-            let phase = sandbox_runtime_bootstrap_phase(&object);
-            if phase != Some(SandboxRuntimeBootstrapPhase::Suspending)
-                && sandbox_runtime_bootstrap_operation(&object) != Some("restart")
-            {
-                return Err(KubernetesDriverError::Precondition(
-                    "initial sandbox bootstrap has not completed; wait for reconciliation"
-                        .to_string(),
-                ));
-            }
-            if sandbox_runtime_generation(&object) == Some(generation.as_str())
-                && sandbox_runtime_bootstrap_phase(&object)
-                    == Some(SandboxRuntimeBootstrapPhase::Released)
-            {
-                let namespace = object
-                    .metadata
-                    .namespace
-                    .as_deref()
-                    .unwrap_or(&self.config.namespace);
-                if generation_control_availability(
-                    &self.client,
-                    self.shared_supervisor.as_ref(),
-                    namespace,
-                    sandbox_id,
-                    &object,
-                )
-                .await
-                    == SandboxRuntimeControlAvailability::Available
-                    && sandbox_runtime_bootstrap_is_ready_to_complete(&object)
-                {
-                    self.complete_sandbox_runtime_bootstrap(&lookup_api, &object)
-                        .await;
-                    let cr_uid = object.metadata.uid.as_deref().ok_or_else(|| {
-                        KubernetesDriverError::Message("sandbox resource has no UID".to_string())
-                    })?;
-                    let supervisor = match supervisor_placement(&object)? {
-                        SupervisorPlacement::Dedicated => required_sandbox_annotation(
-                            &object,
-                            ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID,
-                        )?,
-                        SupervisorPlacement::Shared { route } => route,
-                    };
-                    return Ok(kubernetes_runtime_identity(namespace, cr_uid, &supervisor));
-                }
-            }
-
-            // A retry adopts the durable generation identity, but reconstructs
-            // its resources from a clean suspended state. This is safe even
-            // after gateway replacement because launch credentials stay in
-            // memory and are supplied again by the caller.
-            self.stop_sandbox_inner(sandbox_id).await?;
-            let refreshed = lookup_api
-                .api
-                .list(&ListParams::default().labels(&selector))
-                .await
-                .map_err(KubernetesDriverError::from_kube)?
-                .items;
-            object = select_expected_sandbox_runtime(refreshed, &expected_runtime_identity)?;
-            self.admit_stored_resources(&object)
-                .await
-                .map_err(admission_error)?;
-        }
+        // Never run an unconditional stop as part of replaying Start. The
+        // reconciler owns incomplete bootstraps. Released runs can be adopted.
         let namespace = object
             .metadata
             .namespace
@@ -5018,18 +5036,31 @@ impl KubernetesComputeDriver {
             &namespace,
         );
         let pods = Api::<Pod>::namespaced(self.client.clone(), &namespace);
-        let workload_exists = pods
+        let workload = pods
             .get_opt(cr_name)
             .await
-            .map_err(KubernetesDriverError::from_kube)?
-            .is_some();
-        if workload_exists || sandbox_runtime_should_run(&object) {
+            .map_err(KubernetesDriverError::from_kube)?;
+        if workload.is_some()
+            || sandbox_runtime_should_run(&object)
+            || sandbox_runtime_bootstrap_in_progress(&object)
+        {
             if !encoded_authentication.is_empty() {
-                // Gateway restart creates a fresh in-memory launch session.
-                // Suspend the controller and recreate both Pods so neither
-                // side retains credentials for the replaced gateway. Suspend
-                // even if the old workload Pod disappeared before this call.
-                self.stop_sandbox_inner(sandbox_id).await?;
+                match restart::classify(
+                    &object,
+                    sandbox_id,
+                    encoded_generation,
+                    encoded_expected_runtime_identity,
+                    workload.as_ref(),
+                )? {
+                    restart::Decision::AlreadyRunning(identity) => {
+                        restart::confirm_supervisor(&pods, &object, sandbox_id).await?;
+                        return Ok(identity);
+                    }
+                    restart::Decision::Rotate(previous) => {
+                        self.stop_inner_with_target(sandbox_id, Some(&previous))
+                            .await?;
+                    }
+                }
                 return Box::pin(self.start_sandbox_runtime_generation(
                     sandbox_id,
                     encoded_generation,
@@ -5046,7 +5077,11 @@ impl KubernetesComputeDriver {
         let control_connection = KubernetesControlConnection::RuntimeInitiated;
         let placement = self.new_generation_placement();
         let affinity = self.node_supervisor_affinity().await?;
-        let names = SandboxRuntimeNames::for_generation(sandbox_id, generation.as_str());
+        // As on create, one physical attempt owns its bootstrap resources.
+        // A replay keeps the Gateway generation but a replacement gets fresh
+        // names so a delayed cleanup cannot delete its bootstrap Secrets.
+        let generation = random_sandbox_runtime_token()?;
+        let names = SandboxRuntimeNames::for_generation(sandbox_id, &generation);
         self.create_sandbox_runtime_fence(&namespace, &names)
             .await?;
         // Validate the current gateway generation before touching a stopped
@@ -5058,10 +5093,18 @@ impl KubernetesComputeDriver {
             self.ensure_network_additional_ca_config_map(&namespace)
                 .await?;
         }
-        let mut stale_generations = sandbox_runtime_generation(&object).as_slice().to_vec();
-        stale_generations.push(generation.as_str());
-        self.delete_sandbox_runtime_supervisor(sandbox_id, &namespace, &stale_generations)
-            .await?;
+        self.delete_sandbox_runtime_supervisor_pod(
+            sandbox_id,
+            &namespace,
+            stop_target::Supervisor::Unbound(&sandbox_api.api, &object),
+        )
+        .await?;
+        self.delete_sandbox_runtime_generation_secrets(
+            sandbox_id,
+            &namespace,
+            sandbox_runtime_generation(&object).as_slice(),
+        )
+        .await?;
         // The legacy Service keeps selecting the workload for old gateways.
         // Add the supervisor endpoint when upgrading a legacy sandbox. A
         // shared generation has no endpoint of its own, so a dedicated
@@ -5166,16 +5209,8 @@ impl KubernetesComputeDriver {
         sandbox_secret["secretName"] = serde_json::json!(names.sandbox_secret);
         let image_pull_secrets = self.restart_image_pull_secrets(&object, &names)?;
         let restart = async {
-            // Only the lease holder reconciles, and its lifecycle gate does
-            // not cover requests served by other replicas. Mark the Sandbox
-            // Preparing before creating the supervisor Pod so reconciliation
-            // that refreshed the stopped Sandbox cannot delete the new Pod.
-            // TODO(#6108): this retry reclaims the Sandbox even if another
-            // replica moved it to Suspending or Releasing after the read.
-            patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
-                sandbox_runtime_restart_begin_patch(version, generation.as_str())
-            })
-            .await?;
+            // A lost claim reply may still leave this exact attempt Preparing.
+            restart::claim(&sandbox_api.api, cr_name, &object, &generation).await?;
             let supervisor = match &placement {
                 SupervisorPlacement::Dedicated => GenerationSupervisor::Dedicated {
                     pod_uid: self
@@ -5208,7 +5243,8 @@ impl KubernetesComputeDriver {
                 &sandbox_api.api,
                 cr_name,
                 self.config.trusted_sidecar.as_ref(),
-                |version| {
+                |current, version| {
+                    if !restart::preparing(current, cr_uid, generation.as_str()) { return None; }
                     let mut running_patch =
                         sandbox_operating_state_patch(&sandbox_api.resource.version, version, true);
                     let (supervisor_uid, topology, instance_route) = match &supervisor {
@@ -5242,7 +5278,7 @@ impl KubernetesComputeDriver {
                     // cold generation uses the logical Sandbox's new fences.
                     running_patch["spec"]["podTemplate"]["metadata"]["labels"][BOUNDARY_PAIR_LABEL] =
                         crate::sandbox_runtime::pair_label_value(sandbox_id).into();
-                    running_patch
+                    Some(running_patch)
                 },
             )
             .await?;
@@ -5270,12 +5306,34 @@ impl KubernetesComputeDriver {
         let supervisor = match restart {
             Ok(supervisor) => supervisor,
             Err(error) => {
-                // The restart patch may not have recorded the sandbox instance yet.
-                self.remove_shared_instance(&placement);
-                if let Err(rollback_error) = self.stop_sandbox_inner(sandbox_id).await {
-                    return Err(KubernetesDriverError::Message(format!(
-                        "restart failed: {error}; rollback remains pending: {rollback_error}"
-                    )));
+                let uncertain = matches!(error, KubernetesDriverError::RestartUnsettled);
+                if !uncertain {
+                    self.remove_shared_instance(&placement);
+                }
+                match self
+                    .resolve_restart(
+                        &sandbox_api,
+                        &object,
+                        sandbox_id,
+                        &generation,
+                        encoded_generation,
+                        &error,
+                    )
+                    .await
+                {
+                    Ok(Some(identity)) => return Ok(identity),
+                    Ok(None) => {
+                        let message = if uncertain {
+                            self.remove_shared_instance(&placement);
+                            "restart rolled back before workload release".into()
+                        } else {
+                            error.to_string()
+                        };
+                        return Err(KubernetesDriverError::RestartRolledBack(message));
+                    }
+                    Err(failure) => {
+                        warn!(sandbox_id, %failure, "could not confirm restart outcome");
+                    }
                 }
                 return Err(error);
             }
@@ -5290,6 +5348,7 @@ impl KubernetesComputeDriver {
     async fn prepare_sandbox_stop(
         &self,
         sandbox_id: &str,
+        target: Option<&StopRuntimeTarget>,
     ) -> Result<
         (
             AgentSandboxApi,
@@ -5298,7 +5357,6 @@ impl KubernetesComputeDriver {
             String,
             Duration,
             Option<SandboxRuntimeBootstrapPhase>,
-            SupervisorPlacement,
         ),
         KubernetesDriverError,
     > {
@@ -5321,13 +5379,26 @@ impl KubernetesComputeDriver {
             ))
         })?
         .map_err(KubernetesDriverError::from_kube)?;
+        // A duplicate label match is not proof that the selected run was
+        // replaced. Avoid both mutating the first match and retiring the
+        // Gateway's claim with a definitive target-changed response.
+        if target.is_some() && list.items.len() > 1 {
+            return Err(KubernetesDriverError::Precondition(
+                "conditional stop matched multiple sandbox resources".into(),
+            ));
+        }
         let object = list
             .items
             .into_iter()
             .next()
             .ok_or(KubernetesDriverError::NotFound)?;
-        let phase = sandbox_runtime_bootstrap_phase(&object);
-        let placement = placement_for_release(&object, sandbox_id);
+        let phase = if stop_target::already_cleared(&object, target) {
+            // Observe completion without re-opening the stop transition.
+            Some(SandboxRuntimeBootstrapPhase::Suspending)
+        } else {
+            stop_target::admit(&object, target)?;
+            sandbox_runtime_bootstrap_phase(&object)
+        };
         let namespace = object
             .metadata
             .namespace
@@ -5355,9 +5426,10 @@ impl KubernetesComputeDriver {
                 SandboxRuntimeBootstrapPhase::Releasing | SandboxRuntimeBootstrapPhase::Suspending
             )
         ) {
-            patch_dynamic_object_with_resource_version_retry(
+            stop_target::patch(
                 &agent_sandbox_api.api,
                 &kube_name,
+                target,
                 sandbox_runtime_stop_begin_patch,
             )
             .await?;
@@ -5375,7 +5447,6 @@ impl KubernetesComputeDriver {
             namespace,
             stop_timeout,
             phase,
-            placement,
         ))
     }
 
@@ -5387,26 +5458,53 @@ impl KubernetesComputeDriver {
     /// reachable.
     async fn release_generation_supervisor(
         &self,
+        api: &Api<DynamicObject>,
+        object: &DynamicObject,
         sandbox_id: &str,
         namespace: &str,
-        placement: &SupervisorPlacement,
+        target: Option<&StopRuntimeTarget>,
     ) -> Result<(), KubernetesDriverError> {
-        match placement {
+        // Resolve placement and identity from the same observed resource version.
+        match &placement_for_release(object, sandbox_id) {
             SupervisorPlacement::Dedicated => {
-                self.delete_sandbox_runtime_supervisor_pod(sandbox_id, namespace)
-                    .await
+                self.delete_sandbox_runtime_supervisor_pod(
+                    &warm_pool::physical_resource_id(object, sandbox_id),
+                    namespace,
+                    stop_target::Supervisor::select(api, object, target)?,
+                )
+                .await
             }
-            SupervisorPlacement::Shared { .. } => {
+            placement @ SupervisorPlacement::Shared { .. } => {
                 self.remove_shared_instance(placement);
                 Ok(())
             }
         }
     }
 
+    async fn cleanup_stopped_generation(
+        &self,
+        api: &Api<DynamicObject>,
+        object: &DynamicObject,
+        sandbox_id: &str,
+        namespace: &str,
+        target: Option<&StopRuntimeTarget>,
+    ) -> Result<(), KubernetesDriverError> {
+        let id = warm_pool::physical_resource_id(object, sandbox_id);
+        self.release_generation_supervisor(api, object, sandbox_id, namespace, target)
+            .await?;
+        self.delete_sandbox_runtime_generation_secrets(
+            &id,
+            namespace,
+            sandbox_runtime_generation(object).as_slice(),
+        )
+        .await
+    }
+
     async fn delete_sandbox_runtime_supervisor_pod(
         &self,
         sandbox_id: &str,
         namespace: &str,
+        supervisor: stop_target::Supervisor<'_>,
     ) -> Result<(), KubernetesDriverError> {
         let names = SandboxRuntimeNames::new(sandbox_id);
         let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
@@ -5415,21 +5513,12 @@ impl KubernetesComputeDriver {
             .await
             .map_err(KubernetesDriverError::from_kube)?
         {
+            if !supervisor.may_delete(pod.metadata.uid.as_deref()).await? {
+                return Ok(());
+            }
             delete_supervisor_pod_and_wait(&pods, pod).await?;
         }
         Ok(())
-    }
-
-    async fn delete_sandbox_runtime_supervisor(
-        &self,
-        sandbox_id: &str,
-        namespace: &str,
-        generations: &[&str],
-    ) -> Result<(), KubernetesDriverError> {
-        self.delete_sandbox_runtime_supervisor_pod(sandbox_id, namespace)
-            .await?;
-        self.delete_sandbox_runtime_generation_secrets(sandbox_id, namespace, generations)
-            .await
     }
 
     /// Delete the bootstrap Secrets of the given runtime generations by exact
@@ -5637,6 +5726,11 @@ impl KubernetesComputeDriver {
     /// intentionally not read by the gateway, so this pass only repairs state
     /// that can be proven from the Sandbox CR and named companion objects.
     async fn reconcile_sandbox_runtime_resources(&self) {
+        // Keep one scan off the watch and periodic reconciliation futures.
+        Box::pin(self.reconcile_sandbox_runtime_pass()).await;
+    }
+
+    async fn reconcile_sandbox_runtime_pass(&self) {
         let lookup_api = match self
             .supported_sandbox_api_for_lookup(self.client.clone())
             .await
@@ -6102,16 +6196,10 @@ impl KubernetesComputeDriver {
                 return;
             }
         }
-        // Completion forgets the placement, so withdraw a shared sandbox instance now.
-        if let Ok(placement) = supervisor_placement(object) {
-            self.remove_shared_instance(&placement);
-        }
+        let api =
+            Self::agent_sandbox_api(self.client.clone(), &lookup_api.resource.version, namespace);
         if let Err(error) = self
-            .delete_sandbox_runtime_supervisor(
-                &warm_pool::physical_resource_id(object, sandbox_id),
-                namespace,
-                sandbox_runtime_generation(object).as_slice(),
-            )
+            .cleanup_stopped_generation(&api.api, object, sandbox_id, namespace, None)
             .await
         {
             warn!(sandbox_id, %error, "could not finish sandbox-runtime suspension cleanup");
@@ -6120,8 +6208,6 @@ impl KubernetesComputeDriver {
         let Some(resource_version) = object.metadata.resource_version.as_deref() else {
             return;
         };
-        let api =
-            Self::agent_sandbox_api(self.client.clone(), &lookup_api.resource.version, namespace);
         let patch = sandbox_runtime_suspension_completion_patch(resource_version);
         match tokio::time::timeout(
             KUBE_API_TIMEOUT,
@@ -6151,13 +6237,10 @@ impl KubernetesComputeDriver {
         namespace: &str,
         cr_name: &str,
     ) {
-        let placement = placement_for_release(object, sandbox_id);
+        let api =
+            Self::agent_sandbox_api(self.client.clone(), &lookup_api.resource.version, namespace);
         if let Err(error) = self
-            .release_generation_supervisor(
-                &warm_pool::physical_resource_id(object, sandbox_id),
-                namespace,
-                &placement,
-            )
+            .release_generation_supervisor(&api.api, object, sandbox_id, namespace, None)
             .await
         {
             warn!(sandbox_id, %error, "could not release sandbox-runtime control; reconciliation will retry");
@@ -6166,8 +6249,6 @@ impl KubernetesComputeDriver {
         let Some(resource_version) = object.metadata.resource_version.as_deref() else {
             return;
         };
-        let api =
-            Self::agent_sandbox_api(self.client.clone(), &lookup_api.resource.version, namespace);
         let patch =
             sandbox_runtime_suspension_patch(&lookup_api.resource.version, resource_version);
         match tokio::time::timeout(
@@ -6364,6 +6445,24 @@ impl KubernetesComputeDriver {
         }
         self.roll_back_sandbox_runtime_bootstrap(lookup_api, object)
             .await;
+    }
+
+    /// A failed release can mean the caller no longer owns this name.
+    /// Reuse the reconciler's UID and revision-guarded rollback, and leave
+    /// released or replaced generations alone.
+    async fn rollback_created(&self, api: &AgentSandboxApi, created: &DynamicObject) {
+        let Some(name) = created.metadata.name.as_deref() else {
+            return;
+        };
+        if let Ok(Ok(current)) = tokio::time::timeout(KUBE_API_TIMEOUT, api.api.get(name)).await
+            && created.metadata.uid.is_some()
+            && current.metadata.uid == created.metadata.uid
+            && sandbox_runtime_generation(&current) == sandbox_runtime_generation(created)
+            && sandbox_runtime_bootstrap_is_unreleased_create(&current)
+        {
+            self.roll_back_sandbox_runtime_bootstrap(api, &current)
+                .await;
+        }
     }
 
     /// Delete a failed create that never released its workload. Suspend a
@@ -8684,22 +8783,53 @@ const SANDBOX_PROXY_CA_VOLUME_NAME: &str = "openshell-run";
 const SANDBOX_PROXY_CA_MOUNT_PATH: &str = "/run";
 const SANDBOX_BOOTSTRAP_SCHEDULING_GATE: &str = "openshell.ai/bootstrap";
 
-fn bootstrap_gate_release_patch() -> serde_json::Value {
-    serde_json::json!({"spec": {"schedulingGates": [
+fn bootstrap_gate_release_patch(uid: &str) -> serde_json::Value {
+    serde_json::json!({"metadata":{"uid":uid},"spec": {"schedulingGates": [
         {"name": SANDBOX_BOOTSTRAP_SCHEDULING_GATE, "$patch": "delete"}
     ]}})
 }
 
 /// Releases only the bootstrap gate, leaving gates other controllers own, such as Kueue's.
-async fn release_bootstrap_gate(pods: &Api<Pod>, name: &str) -> Result<(), KubernetesDriverError> {
-    pods.patch(
-        name,
-        &PatchParams::default(),
-        &Patch::Strategic(&bootstrap_gate_release_patch()),
+async fn release_bootstrap_gate(
+    pods: &Api<Pod>,
+    name: &str,
+    uid: &str,
+) -> Result<(), KubernetesDriverError> {
+    if uid.is_empty() {
+        return Err(stop_target::changed());
+    }
+    let Err(error) = pods
+        .patch(
+            name,
+            &PatchParams::default(),
+            &Patch::Strategic(&bootstrap_gate_release_patch(uid)),
+        )
+        .await
+    else {
+        return Ok(());
+    };
+    // A lost response after the gate was removed is a successful release.
+    // Continue the original path, including scheduling the node launch.
+    if let Ok(Ok(pod)) = tokio::time::timeout(KUBE_API_TIMEOUT, pods.get(name)).await
+        && pod.metadata.uid.as_deref() == Some(uid)
+        && pod.metadata.deletion_timestamp.is_none()
+        && bootstrap_gate_present(&pod) == Some(false)
+    {
+        return Ok(());
+    }
+    Err(KubernetesDriverError::from_kube(error))
+}
+
+fn bootstrap_gate_present(pod: &Pod) -> Option<bool> {
+    Some(
+        pod.spec
+            .as_ref()?
+            .scheduling_gates
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|gate| gate.name == SANDBOX_BOOTSTRAP_SCHEDULING_GATE),
     )
-    .await
-    .map(drop)
-    .map_err(KubernetesDriverError::from_kube)
 }
 
 /// Whether workload Pod `uid` is bound to a node, or was deleted or replaced,
@@ -8712,6 +8842,33 @@ fn workload_pod_scheduled_or_replaced(pod: Option<&Pod>, uid: &str) -> bool {
                 .as_ref()
                 .and_then(|spec| spec.node_name.as_deref())
                 .is_some_and(|node| !node.is_empty())
+    })
+}
+
+async fn mark_generation_released(
+    api: &Api<DynamicObject>,
+    name: &str,
+    resource_uid: &str,
+    workload_uid: &str,
+    generation: Option<&str>,
+) -> Result<(), KubernetesDriverError> {
+    // Even an immediate launch can outlive the bootstrap grace period.
+    // Recheck ownership after every conflict so a late release cannot undo
+    // a suspension, deletion or replacement by a second replica.
+    patch_dynamic_object_if(api, name, |object, version| {
+        (!version.is_empty()
+            && sandbox_runtime_generation(object) == generation
+            && sandbox_runtime_awaits_launch(object, resource_uid, workload_uid))
+        .then(|| {
+            sandbox_runtime_bootstrap_phase_patch(version, SandboxRuntimeBootstrapPhase::Released)
+        })
+    })
+    .await?
+    .map(drop)
+    .ok_or_else(|| {
+        KubernetesDriverError::Precondition(
+            "the sandbox was stopped or replaced before its launch completed".to_string(),
+        )
     })
 }
 
@@ -10746,6 +10903,8 @@ fn spawn_namespace_file_watcher(
 
 #[cfg(test)]
 mod tests {
+    mod stop_targets;
+
     use super::*;
 
     /// Serve Pod GETs over one reusable HTTP/1 connection per client,
@@ -11190,7 +11349,7 @@ mod tests {
             )),
         );
         let config = trusted_sidecar_test_config();
-        patch_sandbox_restart(&api,"mesh",config.trusted_sidecar.as_ref(),|version|serde_json::json!({"metadata":{"resourceVersion":version},"spec":{"podTemplate":{"metadata":{"labels":{"pair":"stable"}}}}})).await.unwrap();
+        patch_sandbox_restart(&api,"mesh",config.trusted_sidecar.as_ref(),|_,version|Some(serde_json::json!({"metadata":{"resourceVersion":version},"spec":{"podTemplate":{"metadata":{"labels":{"pair":"stable"}}}}}))).await.unwrap();
         let patches = patches.lock().unwrap();
         assert_eq!(patches.len(), 2);
         for (patch, host) in patches.iter().zip(["first.example", "latest.example"]) {
@@ -13857,6 +14016,7 @@ mod tests {
                 "name": "sandbox-cr",
                 "namespace": "openshell",
                 "resourceVersion": "42",
+                "uid": "sandbox-resource",
                 "annotations": {
                     SANDBOX_POD_NAME_ANNOTATION: "workload-pod",
                     ANNOTATION_SANDBOX_RUNTIME_GENERATION: "gen-7",
@@ -13910,6 +14070,13 @@ mod tests {
                         "spec": {"containers": []}
                     }),
                 ),
+            ),
+            // No supervisor UID was recorded. Re-read the Sandbox after
+            // observing the Pod to rule out a concurrent restart.
+            (
+                http::Method::GET,
+                sandbox_path,
+                kube_test_response(http::StatusCode::OK, sandbox.clone()),
             ),
             (http::Method::DELETE, supervisor_path, success()),
             (
@@ -16754,8 +16921,8 @@ mod tests {
     #[test]
     fn bootstrap_gate_release_deletes_only_its_own_gate() {
         assert_eq!(
-            bootstrap_gate_release_patch(),
-            serde_json::json!({"spec": {"schedulingGates": [
+            bootstrap_gate_release_patch("expected-pod"),
+            serde_json::json!({"metadata":{"uid":"expected-pod"},"spec": {"schedulingGates": [
                 {"name": "openshell.ai/bootstrap", "$patch": "delete"}
             ]}})
         );

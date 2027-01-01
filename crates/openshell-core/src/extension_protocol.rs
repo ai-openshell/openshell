@@ -43,6 +43,13 @@ pub const COMPUTE_ISOLATION_BACKEND: &str = "openshell.compute.isolation-backend
 /// Driver implements `SuspendSandbox` and resuming through `StartSandbox`.
 pub const COMPUTE_SUSPEND_RESUME: &str = "openshell.compute.suspend-resume";
 
+/// The driver checks the requested generation and runtime identity before each stop mutation.
+pub const COMPUTE_CONDITIONAL_STOP: &str = "openshell.compute.conditional-stop";
+
+/// The Gateway retains a submitted operation when a driver cannot establish
+/// whether a restart committed. Older Gateways would retry an unconfirmed start.
+pub const COMPUTE_RESTART_SETTLEMENT: &str = "openshell.compute.restart-settlement";
+
 /// Optional stopped-state workload configuration updates retaining the resource and storage.
 pub const COMPUTE_UPDATE_SANDBOX_CONFIGURATION: &str =
     "openshell.compute.update-sandbox-configuration";
@@ -159,6 +166,8 @@ pub fn gateway_metadata(family: ExtensionFamily) -> PeerMetadata {
         ExtensionFamily::Compute => {
             supported_capabilities.push(COMPUTE_LAUNCH_AUTHENTICATION.to_string());
             supported_capabilities.push(COMPUTE_ISOLATION_BACKEND.to_string());
+            supported_capabilities.push(COMPUTE_CONDITIONAL_STOP.to_string());
+            supported_capabilities.push(COMPUTE_RESTART_SETTLEMENT.to_string());
             supported_capabilities.push(COMPUTE_UPDATE_SANDBOX_CONFIGURATION.to_string());
         }
         ExtensionFamily::SupervisorMiddleware => {
@@ -458,8 +467,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compute_gateway_advertises_both_optional_extensions() {
+    fn compute_gateway_advertises_optional_extensions() {
         let gateway = gateway_metadata(ExtensionFamily::Compute);
+        assert!(has_capability(
+            &gateway.supported_capabilities,
+            COMPUTE_CONDITIONAL_STOP
+        ));
+        assert!(!has_capability(
+            &gateway.required_capabilities,
+            COMPUTE_CONDITIONAL_STOP
+        ));
         assert!(
             gateway
                 .supported_capabilities

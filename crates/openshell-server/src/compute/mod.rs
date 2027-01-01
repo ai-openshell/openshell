@@ -3,6 +3,7 @@
 
 //! Gateway-owned compute orchestration over a pluggable compute backend.
 
+mod conditional_stop;
 pub mod driver_config;
 mod image_update;
 pub mod lease;
@@ -24,10 +25,9 @@ use crate::persistence::{
 use crate::record_forwarder::SandboxRecordForwarder;
 use crate::sandbox_index::SandboxIndex;
 use crate::sandbox_watch::SandboxWatchBus;
-#[cfg(test)]
-use crate::supervisor_owner::SUPERVISOR_INSTANCE_ANNOTATION;
 use crate::supervisor_owner::{
-    OWNER_TTL, SupervisorOwnerIndex, copy_sandbox_fence, only_sandbox_fence_changed,
+    OWNER_TTL, SUPERVISOR_INSTANCE_ANNOTATION, SupervisorOwnerIndex, copy_sandbox_fence,
+    only_sandbox_fence_changed,
 };
 use crate::supervisor_session::SupervisorSessionRegistry;
 use futures::{Stream, StreamExt};
@@ -1383,6 +1383,7 @@ impl fmt::Debug for ComputeRuntime {
 enum SupervisorSessionStateUpdate<'a> {
     Connected {
         instance_id: &'a str,
+        auth_epoch: Option<openshell_core::jwt::CredentialEpoch>,
         admission: Option<&'a openshell_core::proto::SandboxConfigurationAdmission>,
         /// The session's workload runs. Without this, only the admission is
         /// recorded.
@@ -2594,8 +2595,23 @@ impl ComputeRuntime {
         workspace: &str,
         name: &str,
     ) -> Result<Sandbox, Status> {
-        self.quiesce_sandbox(QuiesceOperation::Stop, workspace, name)
+        self.quiesce_sandbox(QuiesceOperation::Stop, workspace, name, None)
             .await
+    }
+
+    pub(crate) async fn stop_if_current(
+        &self,
+        workspace: &str,
+        target: &openshell_core::proto::StopSandboxTarget,
+    ) -> Result<Sandbox, Status> {
+        self.require_conditional_stop()?;
+        self.quiesce_sandbox(
+            QuiesceOperation::Stop,
+            workspace,
+            &target.name,
+            Some(target),
+        )
+        .await
     }
 
     /// Whether the configured compute driver retains sandbox memory state
@@ -2621,7 +2637,7 @@ impl ComputeRuntime {
         name: &str,
     ) -> Result<Sandbox, Status> {
         self.require_suspend_resume()?;
-        self.quiesce_sandbox(QuiesceOperation::Suspend, workspace, name)
+        self.quiesce_sandbox(QuiesceOperation::Suspend, workspace, name, None)
             .await
     }
 
@@ -2630,6 +2646,7 @@ impl ComputeRuntime {
         operation: QuiesceOperation,
         workspace: &str,
         name: &str,
+        target: Option<&openshell_core::proto::StopSandboxTarget>,
     ) -> Result<Sandbox, Status> {
         let verb = operation.verb();
         let candidate = self
@@ -2638,6 +2655,9 @@ impl ComputeRuntime {
             .await
             .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
             .ok_or_else(|| Status::not_found("sandbox not found"))?;
+        let intent = target
+            .map(|target| conditional_stop::Intent::capture(&candidate, target))
+            .transpose()?;
         let sandbox_id = candidate.object_id().to_string();
         let sandbox_name = candidate.object_name().to_string();
         let lifecycle_guard = self.lifecycle_gates.lock_for(&sandbox_id).await;
@@ -2656,6 +2676,12 @@ impl ComputeRuntime {
 
         let mut attempt = 1;
         let (previous, transition) = loop {
+            if let Some(intent) = &intent {
+                intent.admit(&current)?;
+            }
+            if operation == QuiesceOperation::Stop && conditional_stop::resumable(&current) {
+                break (current.clone(), current);
+            }
             provisioning_operation::ensure_operation_settled(&current)?;
             match operation.admit(&current)? {
                 QuiesceAdmission::Settled => {
@@ -2671,6 +2697,12 @@ impl ComputeRuntime {
                 QuiesceAdmission::Begin => {}
             }
 
+            if intent.is_some() {
+                self.store
+                    .ensure_conditional_stop_deployment_compatible()
+                    .await
+                    .map_err(|err| Status::failed_precondition(err.to_string()))?;
+            }
             let reclaimed_timeout = operation == QuiesceOperation::Stop
                 && current.phase() == SandboxPhase::Error as i32
                 && provisioning_deadline::timed_out(&current);
@@ -2685,7 +2717,7 @@ impl ComputeRuntime {
                 (operation.in_flight_phase(), reason, message)
             };
             match self
-                .write_lifecycle_phase(&current, next_phase, reason, message)
+                .write_quiesce_phase(&current, next_phase, reason, message, intent.as_ref())
                 .await
             {
                 Ok(transition) => {
@@ -2740,7 +2772,6 @@ impl ComputeRuntime {
                 Box::pin(runtime.complete_sandbox_quiesce(
                     operation,
                     sandbox_id,
-                    sandbox_name,
                     previous,
                     transition,
                     lifecycle_guard,
@@ -2761,25 +2792,26 @@ impl ComputeRuntime {
         &self,
         operation: QuiesceOperation,
         sandbox_id: String,
-        sandbox_name: String,
         previous: Sandbox,
         transition: Sandbox,
         lifecycle_guard: SandboxLifecycleGuard,
     ) -> Result<Sandbox, Status> {
-        match self
-            .call_quiesce_driver(operation, &sandbox_id, &sandbox_name)
-            .await
-        {
+        match self.call_quiesce_driver(operation, &transition).await {
             Ok(()) => {
                 let _sandbox_guard = self.lock_sandbox_for_lifecycle(&lifecycle_guard).await;
-                let settled = self.commit_sandbox_quiesced(operation, &sandbox_id).await?;
-                self.cleanup_stopped_sandbox_sessions(&settled)
-                    .await
-                    .map_err(Status::internal)?;
+                let settled = self.commit_sandbox_quiesced(operation, &transition).await?;
+                if !conditional_stop::pending(&transition) {
+                    self.cleanup_stopped_sandbox_sessions(&settled)
+                        .await
+                        .map_err(Status::internal)?;
+                }
                 self.sandbox_index.update_from_sandbox(&settled);
                 self.sandbox_watch_bus.notify(&sandbox_id);
                 Ok(settled)
             }
+            // A failed conditional call has no proof of termination. Keep
+            // the original intent for a retry, even if a stale GET says stopped.
+            Err(err) if conditional_stop::pending(&transition) => Err(err),
             Err(err) => {
                 if let Some(terminal) = Box::pin(self.recover_failed_lifecycle(
                     &lifecycle_guard,
@@ -2804,28 +2836,38 @@ impl ComputeRuntime {
     async fn call_quiesce_driver(
         &self,
         operation: QuiesceOperation,
-        sandbox_id: &str,
-        sandbox_name: &str,
+        transition: &Sandbox,
     ) -> Result<(), Status> {
+        let sandbox_id = transition.object_id();
         let request_id = sandbox_id.to_string();
-        let name = sandbox_name.to_string();
         match operation {
-            QuiesceOperation::Stop => self
-                .driver
-                .call(
-                    openshell_otel::rpc::STOP_SANDBOX,
-                    Some(sandbox_id),
-                    move |driver| async move {
-                        driver
-                            .stop_sandbox(Request::new(StopSandboxRequest {
-                                sandbox_id: request_id,
-                                name,
-                            }))
-                            .await
-                    },
-                )
-                .await
-                .map(drop),
+            QuiesceOperation::Stop => {
+                let request = conditional_stop::driver_request(transition)?;
+                // A different replica may recover a stop after a driver upgrade or rollback.
+                if request.target.is_some() {
+                    self.require_conditional_stop()?;
+                }
+                let result =
+                    self.driver
+                        .call(
+                            openshell_otel::rpc::STOP_SANDBOX,
+                            Some(sandbox_id),
+                            move |driver| async move {
+                                driver.stop_sandbox(Request::new(request)).await
+                            },
+                        )
+                        .await;
+                if let Err(status) = &result
+                    && conditional_stop::pending(transition)
+                    && openshell_core::rpc_error::has_precondition_reason(
+                        status,
+                        openshell_core::rpc_error::SANDBOX_STOP_TARGET_CHANGED,
+                    )
+                {
+                    self.record_stop_rejection(transition).await;
+                }
+                result.map(drop)
+            }
             QuiesceOperation::Suspend => self
                 .driver
                 .call(
@@ -3026,6 +3068,17 @@ impl ComputeRuntime {
                     .await
                     .map_err(|_| Status::unavailable("reload sandbox SSH identity failed"))?
                     .ok_or_else(|| Status::not_found("sandbox was deleted"))?;
+                // Reloading launch material must not adopt another replica's
+                // Ready runtime, newer operation, or a different generation.
+                provisioning_operation::ensure_current_result(&refreshed, &current)?;
+                if refreshed.phase() != SandboxPhase::Starting as i32
+                    || sandbox_runtime_generation(&refreshed)
+                        != sandbox_runtime_generation(&current)
+                    || sandbox_compute_runtime_identity(&refreshed)
+                        != sandbox_compute_runtime_identity(&current)
+                {
+                    return Err(Status::aborted("sandbox changed during start retry"));
+                }
                 break (refreshed.clone(), refreshed, authentication);
             }
 
@@ -3167,37 +3220,45 @@ impl ComputeRuntime {
             self.driver_start_request(&starting, launch_authentication, expected_runtime_identity)?;
         let driver = self.driver.clone();
         let operation_id = sandbox_id.clone();
-        let result = Box::pin(self.await_provisioning_operation(&starting, async move {
-            let response = driver
-                .call_owned(
-                    openshell_otel::rpc::START_SANDBOX,
-                    Some(&operation_id),
-                    move |driver| async move { driver.start_sandbox(Request::new(request)).await },
-                )
-                .await;
-            match (response, recreate) {
-                (Err(error), Some(driver_sandbox)) if error.code() == Code::NotFound => {
+        let claimed = self.claim_provisioning_operation(&starting).await?;
+        let result = Box::pin(self.await_claimed_provisioning_operation(
+            &claimed,
+            Some(&previous),
+            async move {
+                let response =
                     driver
                         .call_owned(
-                            openshell_otel::rpc::CREATE_SANDBOX,
+                            openshell_otel::rpc::START_SANDBOX,
                             Some(&operation_id),
                             move |driver| async move {
-                                use openshell_core::proto::compute::v1::StartSandboxResponse;
-                                let response = driver
-                                    .create_sandbox(Request::new(CreateSandboxRequest {
-                                        sandbox: Some(driver_sandbox),
-                                    }))
-                                    .await?;
-                                Ok(tonic::Response::new(StartSandboxResponse {
-                                    runtime_identity: response.into_inner().runtime_identity,
-                                }))
+                                driver.start_sandbox(Request::new(request)).await
                             },
                         )
-                        .await
+                        .await;
+                match (response, recreate) {
+                    (Err(error), Some(driver_sandbox)) if error.code() == Code::NotFound => {
+                        driver
+                            .call_owned(
+                                openshell_otel::rpc::CREATE_SANDBOX,
+                                Some(&operation_id),
+                                move |driver| async move {
+                                    use openshell_core::proto::compute::v1::StartSandboxResponse;
+                                    let response = driver
+                                        .create_sandbox(Request::new(CreateSandboxRequest {
+                                            sandbox: Some(driver_sandbox),
+                                        }))
+                                        .await?;
+                                    Ok(tonic::Response::new(StartSandboxResponse {
+                                        runtime_identity: response.into_inner().runtime_identity,
+                                    }))
+                                },
+                            )
+                            .await
+                    }
+                    (response, _) => response,
                 }
-                (response, _) => response,
-            }
-        }))
+            },
+        ))
         .await;
 
         match result {
@@ -3268,13 +3329,17 @@ impl ComputeRuntime {
                 settled,
             }) => {
                 provisioning_operation::ensure_current_result(&settled, &settled)?;
-                let _ = Box::pin(self.recover_failed_lifecycle(
-                    &lifecycle_guard,
-                    &settled,
-                    &previous,
-                    false,
-                ))
-                .await;
+                if !self.supports_conditional_stop()
+                    || !provisioning_operation::confirmed_rollback(&err)
+                {
+                    let _ = Box::pin(self.recover_failed_lifecycle(
+                        &lifecycle_guard,
+                        &settled,
+                        &previous,
+                        false,
+                    ))
+                    .await;
+                }
                 Err(Status::new(
                     err.code(),
                     format!("start sandbox failed: {}", err.message()),
@@ -3294,27 +3359,32 @@ impl ComputeRuntime {
         provisioning_operation::ensure_current_result(starting, starting)
             .map_err(|error| error.to_string())?;
         let expected_generation = sandbox_runtime_generation(starting)?;
+        // Tracked launches on conditional-stop drivers carry the binding in
+        // their settlement CAS. Do not write it again after releasing the claim.
+        if self.supports_conditional_stop()
+            && !runtime_identity.is_empty()
+            && starting.metadata.as_ref().is_some_and(|m| {
+                m.annotations
+                    .get(COMPUTE_DRIVER_ANNOTATION)
+                    .map(String::as_str)
+                    == Some(driver_name)
+                    && m.annotations
+                        .get(COMPUTE_RUNTIME_IDENTITY_ANNOTATION)
+                        .map(String::as_str)
+                        == Some(runtime_identity)
+            })
+        {
+            return Ok(starting.clone());
+        }
         let mut expected_resource_version = sandbox_resource_version(starting);
 
         for attempt in 1..=START_PHASE_CAS_RETRY_LIMIT {
-            let driver_name = driver_name.to_string();
-            let runtime_identity = runtime_identity.to_string();
             match self
                 .store
                 .update_message_cas::<Sandbox, _>(
                     sandbox_id,
                     expected_resource_version,
-                    move |sandbox| {
-                        if let Some(metadata) = sandbox.metadata.as_mut() {
-                            metadata
-                                .annotations
-                                .insert(COMPUTE_DRIVER_ANNOTATION.to_string(), driver_name.clone());
-                            metadata.annotations.insert(
-                                COMPUTE_RUNTIME_IDENTITY_ANNOTATION.to_string(),
-                                runtime_identity.clone(),
-                            );
-                        }
-                    },
+                    |sandbox| write_runtime_binding(sandbox, driver_name, runtime_identity),
                 )
                 .await
             {
@@ -3454,6 +3524,7 @@ impl ComputeRuntime {
                         async move {
                             driver
                                 .stop_sandbox(Request::new(StopSandboxRequest {
+                                    target: None,
                                     sandbox_id,
                                     name: sandbox_name,
                                 }))
@@ -3696,6 +3767,18 @@ impl ComputeRuntime {
         reason: &str,
         message: &str,
     ) -> Result<Sandbox, crate::persistence::PersistenceError> {
+        self.write_quiesce_phase(sandbox, phase, reason, message, None)
+            .await
+    }
+
+    async fn write_quiesce_phase(
+        &self,
+        sandbox: &Sandbox,
+        phase: SandboxPhase,
+        reason: &str,
+        message: &str,
+        intent: Option<&conditional_stop::Intent>,
+    ) -> Result<Sandbox, crate::persistence::PersistenceError> {
         let sandbox_id = sandbox.object_id().to_string();
         let expected_resource_version = sandbox_resource_version(sandbox);
         let reason = reason.to_string();
@@ -3714,6 +3797,9 @@ impl ComputeRuntime {
                         self.image_preparation_timeout_seconds,
                         self.provisioning_repair_window_ms,
                     );
+                    if let Some(intent) = intent {
+                        intent.record(sandbox, self.provisioning_repair_window_ms);
+                    }
                 },
             )
             .await?;
@@ -3730,8 +3816,10 @@ impl ComputeRuntime {
     async fn commit_sandbox_quiesced(
         &self,
         operation: QuiesceOperation,
-        sandbox_id: &str,
+        transition: &Sandbox,
     ) -> Result<Sandbox, Status> {
+        let sandbox_id = transition.object_id();
+        let intent = conditional_stop::Intent::load(transition)?;
         let mut attempt = 1;
         loop {
             let latest = self
@@ -3741,14 +3829,38 @@ impl ComputeRuntime {
                 .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
                 .ok_or_else(|| Status::not_found("sandbox not found"))?;
             let phase = SandboxPhase::try_from(latest.phase()).unwrap_or(SandboxPhase::Unknown);
-            if phase == operation.settled_phase() {
+            let pending = conditional_stop::pending(&latest);
+            // A changed target is a failed caller precondition. A changed
+            // operation on the same target is a competing transition.
+            if let Some(intent) = &intent {
+                intent.admit(&latest)?;
+            }
+            if sandbox_runtime_generation(&latest).ok()
+                != sandbox_runtime_generation(transition).ok()
+                || ((phase == operation.in_flight_phase() || pending)
+                    && (conditional_stop::Intent::load(&latest)? != intent
+                        || (intent.is_some()
+                            && !provisioning_operation::same_operation(&latest, transition))))
+            {
+                return Err(Status::aborted(
+                    "sandbox stop target changed during completion",
+                ));
+            }
+            if !pending && phase == operation.settled_phase() {
                 return Ok(latest);
             }
-            if phase != operation.in_flight_phase() {
+            if !pending && phase != operation.in_flight_phase() {
                 return Err(Status::aborted(format!(
                     "sandbox lifecycle changed while {} completed",
                     operation.verb()
                 )));
+            }
+            // Finish the old session cleanup before exposing Stopped to a
+            // concurrent Start. A crash or failure leaves a retryable intent.
+            if intent.is_some() {
+                self.cleanup_stopped_sandbox_sessions(&latest)
+                    .await
+                    .map_err(Status::internal)?;
             }
             let (reason, message) = operation.settled_condition();
             match self
@@ -4763,6 +4875,7 @@ impl ComputeRuntime {
                             async move {
                                 driver
                                     .stop_sandbox(Request::new(StopSandboxRequest {
+                                        target: None,
                                         sandbox_id,
                                         name: sandbox_name,
                                     }))
@@ -5163,6 +5276,11 @@ impl ComputeRuntime {
                     continue;
                 }
             };
+            if conditional_stop::resumable(&sandbox) {
+                self.recover_quiesce_transition(QuiesceOperation::Stop, &sandbox, &lifecycle_guard)
+                    .await;
+                continue;
+            }
             if self
                 .pending_driver_operation_blocks_cleanup(&sandbox)
                 .await?
@@ -5201,6 +5319,9 @@ impl ComputeRuntime {
                     )
                     .await;
                 }
+                // The automatic restart controller owns the backoff, stop
+                // of the predecessor, and allocation of a fresh generation.
+                SandboxPhase::Starting if is_automatic_restart_transition(&sandbox) => {}
                 SandboxPhase::Starting => {
                     if let Err(error) = self.validate_isolation_backend_binding(&sandbox) {
                         warn!(%error, "Rejected pending isolation backend selection");
@@ -5222,7 +5343,23 @@ impl ComputeRuntime {
                     }
                     let sandbox_id = sandbox.object_id().to_string();
                     let expected_runtime_identity = sandbox_compute_runtime_identity(&sandbox);
-                    let launch_authentication = if self.isolation_backend.is_some() {
+                    // Older Kubernetes drivers rotate a Released workload on
+                    // authenticated replay. Keep their original read-only retry.
+                    let recover_binding =
+                        self.supports_conditional_stop() && self.supports_sandbox_authentication();
+                    // With atomic binding publication, a settled START has
+                    // already received a response. It may be a rejection
+                    // whose owner is still reconciling the driver snapshot.
+                    // Only recover the gap before the first dispatch.
+                    if recover_binding
+                        && provisioning_operation::operation_id(&sandbox)
+                            .is_some_and(|id| !id.is_empty())
+                    {
+                        continue;
+                    }
+                    let launch_authentication = if self.isolation_backend.is_some()
+                        || recover_binding
+                    {
                         let authority = self.restart_authority.get().and_then(Option::as_deref);
                         match self
                             .encode_persisted_launch_authentication(authority, &sandbox)
@@ -5265,8 +5402,42 @@ impl ComputeRuntime {
                     )
                     .await
                     {
-                        Ok((_, settled)) => {
-                            let updated = self.clear_resume_intent(*settled).await;
+                        Ok((response, settled)) => {
+                            // An authenticated retry can change supervisor UID. Persist
+                            // that binding before a later stop can target this runtime.
+                            let recovered = if recover_binding {
+                                let identity = response.into_inner().runtime_identity;
+                                if identity.is_empty() {
+                                    warn!(
+                                        sandbox_id,
+                                        "Recovered start returned no runtime identity"
+                                    );
+                                    continue;
+                                }
+                                match self
+                                    .persist_runtime_binding(
+                                        &sandbox_id,
+                                        &settled,
+                                        self.configured_driver_name(),
+                                        &identity,
+                                        &[
+                                            SandboxPhase::Starting,
+                                            SandboxPhase::Provisioning,
+                                            SandboxPhase::Ready,
+                                        ],
+                                    )
+                                    .await
+                                {
+                                    Ok(updated) => updated,
+                                    Err(error) => {
+                                        warn!(sandbox_id, %error, "Failed to bind recovered start");
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                *settled
+                            };
+                            let updated = self.clear_resume_intent(recovered).await;
                             self.sandbox_index.update_from_sandbox(&updated);
                         }
                         Err(err) => {
@@ -5300,11 +5471,9 @@ impl ComputeRuntime {
         lifecycle_guard: &SandboxLifecycleGuard,
     ) {
         let sandbox_id = sandbox.object_id();
-        if let Err(err) = self
-            .call_quiesce_driver(operation, sandbox_id, sandbox.object_name())
-            .await
-        {
-            if terminal_stop_exit_code(sandbox).is_some()
+        if let Err(err) = self.call_quiesce_driver(operation, sandbox).await {
+            if !conditional_stop::pending(sandbox)
+                && terminal_stop_exit_code(sandbox).is_some()
                 && Box::pin(self.recover_failed_lifecycle(lifecycle_guard, sandbox, sandbox, true))
                     .await
                     .is_some()
@@ -5314,11 +5483,13 @@ impl ComputeRuntime {
             warn!(sandbox_id, operation = operation.verb(), error = %err, "Failed to recover sandbox lifecycle transition");
             return;
         }
-        match self.commit_sandbox_quiesced(operation, sandbox_id).await {
+        match self.commit_sandbox_quiesced(operation, sandbox).await {
             Ok(updated) => {
                 self.sandbox_index.update_from_sandbox(&updated);
                 self.sandbox_watch_bus.notify(updated.object_id());
-                if let Err(err) = self.cleanup_stopped_sandbox_sessions(&updated).await {
+                if !conditional_stop::pending(sandbox)
+                    && let Err(err) = self.cleanup_stopped_sandbox_sessions(&updated).await
+                {
                     warn!(sandbox_id, error = %err, "Failed to complete recovered sandbox session cleanup");
                 }
             }
@@ -5682,6 +5853,15 @@ impl ComputeRuntime {
             DriverError(&'static str, Status),
         }
 
+        impl provisioning_operation::ProvisioningResult for RestartOutcome {
+            fn runtime_binding(&self) -> Option<&str> {
+                match self {
+                    Self::Started(response) => Some(&response.runtime_identity),
+                    Self::Superseded | Self::DriverError(..) => None,
+                }
+            }
+        }
+
         let lifecycle_guard = self.lifecycle_gates.lock_for(sandbox_id).await;
         let sandbox_guard = self.lock_sandbox_for_lifecycle(&lifecycle_guard).await;
         let Some(current) = self
@@ -5720,7 +5900,10 @@ impl ComputeRuntime {
         } else {
             Some(next_runtime_identity(&current).map_err(|status| status.to_string())?)
         };
-        let claimed = if already_claimed && sandbox_provisioning_attempt_id(&current).is_none() {
+        let claimed = if already_claimed
+            && sandbox_provisioning_attempt_id(&current).is_none()
+            && !self.needs_start_record(&current)
+        {
             current.clone()
         } else {
             // Claim the restart schedule and driver ownership in one CAS. A
@@ -5736,7 +5919,7 @@ impl ComputeRuntime {
                         {
                             identity.write(&mut metadata.annotations);
                         }
-                        provisioning_operation::claim_record(sandbox);
+                        self.claim_launch(sandbox);
                         let status = sandbox.status.get_or_insert_with(Default::default);
                         set_next_restart_at_ms(status, 0);
                         upsert_ready_condition(
@@ -5772,50 +5955,51 @@ impl ComputeRuntime {
         // One detached worker owns STOP and START. Caller cancellation cannot
         // strand a raw START, and the monitor may release the local gate while
         // the durable pending flag still protects the unresolved operation.
-        let result = Box::pin(
-            self.await_claimed_provisioning_operation(&claimed, async move {
-                let request_id = operation_id.clone();
-                let request_name = operation_name.clone();
-                let stop = runtime
-                    .driver
-                    .call_owned(
-                        openshell_otel::rpc::STOP_SANDBOX,
-                        Some(&operation_id),
-                        move |driver| async move {
-                            driver
-                                .stop_sandbox(Request::new(StopSandboxRequest {
-                                    sandbox_id: request_id,
-                                    name: request_name,
-                                }))
-                                .await
-                        },
-                    )
-                    .await;
-                if let Err(status) = stop {
-                    return Ok(RestartOutcome::DriverError("stop", status));
-                }
-                runtime
-                    .cleanup_stopped_sandbox_sessions(&owned)
-                    .await
-                    .map_err(Status::internal)?;
-                let Some(armed) = runtime
-                    .arm_restart_readiness_watchdog(&owned)
-                    .await
-                    .map_err(Status::internal)?
-                else {
-                    return Ok(RestartOutcome::Superseded);
-                };
-                let authority = runtime.restart_authority.get().and_then(Option::as_deref);
-                let launch_authentication = runtime
-                    .encode_persisted_launch_authentication(authority, &armed)
-                    .await?;
-                let request = runtime.driver_start_request(
-                    &armed,
-                    launch_authentication,
-                    expected_runtime_identity,
-                )?;
-                let start =
+        let result =
+            Box::pin(
+                self.await_claimed_provisioning_operation(&claimed, None, async move {
+                    let request_id = operation_id.clone();
+                    let request_name = operation_name.clone();
+                    let stop = runtime
+                        .driver
+                        .call_owned(
+                            openshell_otel::rpc::STOP_SANDBOX,
+                            Some(&operation_id),
+                            move |driver| async move {
+                                driver
+                                    .stop_sandbox(Request::new(StopSandboxRequest {
+                                        target: None,
+                                        sandbox_id: request_id,
+                                        name: request_name,
+                                    }))
+                                    .await
+                            },
+                        )
+                        .await;
+                    if let Err(status) = stop {
+                        return Ok(RestartOutcome::DriverError("stop", status));
+                    }
                     runtime
+                        .cleanup_stopped_sandbox_sessions(&owned)
+                        .await
+                        .map_err(Status::internal)?;
+                    let Some(armed) = runtime
+                        .arm_restart_readiness_watchdog(&owned)
+                        .await
+                        .map_err(Status::internal)?
+                    else {
+                        return Ok(RestartOutcome::Superseded);
+                    };
+                    let authority = runtime.restart_authority.get().and_then(Option::as_deref);
+                    let launch_authentication = runtime
+                        .encode_persisted_launch_authentication(authority, &armed)
+                        .await?;
+                    let request = runtime.driver_start_request(
+                        &armed,
+                        launch_authentication,
+                        expected_runtime_identity,
+                    )?;
+                    let start = runtime
                         .driver
                         .call_owned(
                             openshell_otel::rpc::START_SANDBOX,
@@ -5825,14 +6009,17 @@ impl ComputeRuntime {
                             },
                         )
                         .await;
-                Ok(match start {
-                    Ok(response) => RestartOutcome::Started(response.into_inner()),
-                    Err(status) => RestartOutcome::DriverError("start", status),
-                })
-            }),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+                    Ok(match start {
+                        Ok(response) => RestartOutcome::Started(response.into_inner()),
+                        Err(status) if provisioning_operation::unknown_restart(&status) => {
+                            return Err(status);
+                        }
+                        Err(status) => RestartOutcome::DriverError("start", status),
+                    })
+                }),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
 
         let (outcome, settled) = result;
         let response = match outcome {
@@ -5844,7 +6031,7 @@ impl ComputeRuntime {
                     .await;
             }
         };
-        if self.supports_sandbox_authentication() {
+        let armed = if self.supports_sandbox_authentication() {
             if response.runtime_identity.is_empty() {
                 return Err(
                     "compute driver returned an empty runtime identity after restart".into(),
@@ -5857,9 +6044,11 @@ impl ComputeRuntime {
                 &response.runtime_identity,
                 &[SandboxPhase::Starting, SandboxPhase::Ready],
             )
-            .await?;
-        }
-        self.enforce_lifecycle_after_restart_start(&settled).await?;
+            .await?
+        } else {
+            *settled
+        };
+        self.enforce_lifecycle_after_restart_start(&armed).await?;
         info!(
             sandbox_id,
             sandbox_name, "Sandbox runtime restarted; waiting for replacement supervisor"
@@ -5985,22 +6174,23 @@ impl ComputeRuntime {
                 }
             }
             Some(SandboxPhase::Stopping | SandboxPhase::Stopped) => {
+                let request = if self.supports_conditional_stop() {
+                    conditional_stop::bound_request(armed).map_err(|err| err.to_string())?
+                } else {
+                    StopSandboxRequest {
+                        sandbox_id: sandbox_id.clone(),
+                        name: sandbox_name,
+                        target: None,
+                    }
+                };
                 let result = self
                     .driver
                     .call(
                         openshell_otel::rpc::STOP_SANDBOX,
                         Some(&sandbox_id),
                         |driver| {
-                            let sandbox_id = sandbox_id.clone();
-                            let sandbox_name = sandbox_name.clone();
-                            async move {
-                                driver
-                                    .stop_sandbox(Request::new(StopSandboxRequest {
-                                        sandbox_id,
-                                        name: sandbox_name,
-                                    }))
-                                    .await
-                            }
+                            let request = request.clone();
+                            async move { driver.stop_sandbox(Request::new(request)).await }
                         },
                     )
                     .await;
@@ -6365,14 +6555,29 @@ impl ComputeRuntime {
         } else {
             self.lifecycle_gates.lock_for(&incoming.id).await
         };
+        // Keep the store revision from before the driver read. Another
+        // Gateway can finish a stop and launch a new process during this RPC.
+        // Legacy upserts can replace the payload without incrementing the
+        // version. Compare the stored bytes too, only on this slow read path.
+        let before = existing;
         let observed = self.get_driver_sandbox(&incoming.id, &existing_name).await;
         let _guard = self.lock_sandbox_local(&incoming.id).await;
-        let previous_version = existing.as_ref().map(|record| record.resource_version);
         existing = self
             .store
             .get(Sandbox::object_type(), &incoming.id)
             .await
             .map_err(|e| SandboxUpdateError::Other(e.to_string()))?;
+        if before.as_ref().map(|r| (r.resource_version, &r.payload))
+            != existing.as_ref().map(|r| (r.resource_version, &r.payload))
+        {
+            if workspace_failure {
+                // Never replay an init failure onto the replacement.
+                return Ok(());
+            }
+            return Err(SandboxUpdateError::Conflict {
+                current_resource_version: existing.as_ref().map(|r| r.resource_version),
+            });
+        }
         let current_sandbox = existing
             .as_ref()
             .map(decode_sandbox_record)
@@ -6413,7 +6618,6 @@ impl ComputeRuntime {
         // A remote start can also own the previous pod before replacing it.
         if (workspace_failure || driver_snapshot_reports_workspace_failure(incoming))
             && (existing_phase != current_phase
-                || previous_version != existing.as_ref().map(|record| record.resource_version)
                 || (current_phase == SandboxPhase::Starting
                     && current_sandbox
                         .as_ref()
@@ -6453,6 +6657,11 @@ impl ComputeRuntime {
 
         let existing_phase =
             SandboxPhase::try_from(existing.phase()).unwrap_or(SandboxPhase::Unknown);
+        // An unversioned watch event cannot settle a conditional stop.
+        // Only the guarded driver operation (including recovery) can do so.
+        if conditional_stop::pending(&existing) {
+            return Ok(());
+        }
         self.update_sandbox_record(incoming, existing_record.resource_version, existing_phase)
             .await
     }
@@ -6539,10 +6748,21 @@ impl ComputeRuntime {
         sandbox_id: &str,
         instance_id: &str,
     ) -> Result<(), String> {
+        self.supervisor_session_connected_at_epoch(sandbox_id, instance_id, None)
+            .await
+    }
+
+    pub(crate) async fn supervisor_session_connected_at_epoch(
+        &self,
+        sandbox_id: &str,
+        instance_id: &str,
+        auth_epoch: Option<openshell_core::jwt::CredentialEpoch>,
+    ) -> Result<(), String> {
         self.set_supervisor_session_state(
             sandbox_id,
             SupervisorSessionStateUpdate::Connected {
                 instance_id,
+                auth_epoch,
                 admission: None,
                 runtime_ready: true,
             },
@@ -6562,9 +6782,9 @@ impl ComputeRuntime {
         // itself, so its disconnect, queued behind this guard, keeps the
         // sandbox out of Ready. Checking before the lock could restore Ready
         // after that disconnect.
-        let runtime_ready = self
+        let (runtime_ready, auth_epoch) = self
             .supervisor_sessions
-            .is_current_session(sandbox_id, session_id);
+            .current_registration(sandbox_id, session_id);
         let existing = self
             .store
             .get_message::<Sandbox>(sandbox_id)
@@ -6574,6 +6794,7 @@ impl ComputeRuntime {
             sandbox_id,
             SupervisorSessionStateUpdate::Connected {
                 instance_id,
+                auth_epoch,
                 admission: Some(admission),
                 runtime_ready,
             },
@@ -6620,10 +6841,7 @@ impl ComputeRuntime {
         // Ownership can move while the CAS above is in flight. Restore Ready
         // from the new owner's supervisor instance before releasing the local
         // synchronization boundary.
-        if let Some(instance_id) = self
-            .supervisor_session_owner_instance_id(sandbox_id)
-            .await?
-        {
+        if let Some(owner) = self.supervisor_session_owner(sandbox_id).await? {
             let existing = self
                 .store
                 .get_message::<Sandbox>(sandbox_id)
@@ -6632,7 +6850,8 @@ impl ComputeRuntime {
             Box::pin(self.set_supervisor_session_state_from_snapshot(
                 sandbox_id,
                 SupervisorSessionStateUpdate::Connected {
-                    instance_id: &instance_id,
+                    instance_id: &owner.supervisor_instance_id,
+                    auth_epoch: owner.auth_epoch,
                     admission: None,
                     runtime_ready: true,
                 },
@@ -6647,16 +6866,13 @@ impl ComputeRuntime {
         if self.supervisor_sessions.has_session(sandbox_id) {
             return Ok(true);
         }
-        Ok(self
-            .supervisor_session_owner_instance_id(sandbox_id)
-            .await?
-            .is_some())
+        Ok(self.supervisor_session_owner(sandbox_id).await?.is_some())
     }
 
-    async fn supervisor_session_owner_instance_id(
+    async fn supervisor_session_owner(
         &self,
         sandbox_id: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<crate::supervisor_owner::OwnerRecord>, String> {
         let owner_index = SupervisorOwnerIndex::new(self.store.clone(), OWNER_TTL);
         let Some(owner) = owner_index
             .read(sandbox_id)
@@ -6665,9 +6881,7 @@ impl ComputeRuntime {
         else {
             return Ok(None);
         };
-        Ok(owner
-            .is_fresh(OWNER_TTL)
-            .then_some(owner.supervisor_instance_id))
+        Ok(owner.is_fresh(OWNER_TTL).then_some(owner))
     }
 
     async fn set_supervisor_session_state(
@@ -6697,18 +6911,24 @@ impl ComputeRuntime {
                     instance_id,
                     admission,
                     runtime_ready,
+                    ..
                 } => (true, Some(instance_id), admission, false, runtime_ready),
                 SupervisorSessionStateUpdate::Disconnected {
                     terminal_delivery_finalized,
                 } => (false, None, None, terminal_delivery_finalized, false),
             };
-        if runtime_ready {
-            self.forget_runtime_termination(sandbox_id);
-        }
         for attempt in 1..=SUPERVISOR_SESSION_CAS_RETRY_LIMIT {
             let Some(current) = existing else {
                 return Ok(());
             };
+            if let SupervisorSessionStateUpdate::Connected { auth_epoch, .. } = update
+                && crate::supervisor_owner::superseded_registration(&current, auth_epoch)
+            {
+                return Err("supervisor registration belongs to a previous launch".into());
+            }
+            if runtime_ready && attempt == 1 {
+                self.forget_runtime_termination(sandbox_id);
+            }
             let current_phase =
                 SandboxPhase::try_from(current.phase()).unwrap_or(SandboxPhase::Unknown);
             if connected
@@ -7326,7 +7546,7 @@ impl ComputeRuntime {
         self.cleanup_ssh_identity(sandbox)
             .await
             .map_err(|error| error.to_string())?;
-        self.cleanup_sandbox_ssh_sessions(sandbox.object_id(), sandbox.object_workspace())
+        self.cleanup_sandbox_ssh_sessions(sandbox.object_id(), sandbox.object_workspace(), None)
             .await?;
         self.cleanup_sandbox_service_endpoints(sandbox.object_id(), sandbox.object_workspace())
             .await?;
@@ -7434,6 +7654,7 @@ impl ComputeRuntime {
         &self,
         sandbox_id: &str,
         workspace: &str,
+        stopped: Option<&Sandbox>,
     ) -> Result<(), String> {
         let started = Instant::now();
         let mut cursor = None;
@@ -7471,6 +7692,12 @@ impl ComputeRuntime {
             }
         }
 
+        if !session_ids.is_empty()
+            && let Some(snapshot) = stopped
+            && !self.still_stopped(snapshot).await?
+        {
+            return Ok(());
+        }
         let matched = session_ids.len();
         let deleted = self
             .store
@@ -7499,8 +7726,22 @@ impl ComputeRuntime {
         // sandbox reachable through an existing supervisor stream. Both
         // operations are idempotent and are retried for durable Stopped
         // records during explicit stop requests and startup recovery.
-        self.supervisor_sessions.disconnect(sandbox.object_id());
-        self.cleanup_sandbox_ssh_sessions(sandbox.object_id(), sandbox.object_workspace())
+        let id = sandbox.object_id();
+        let stopped = (sandbox.phase() == SandboxPhase::Stopped as i32
+            || conditional_stop::pending(sandbox))
+        .then_some(sandbox);
+        if let Some(snapshot) = stopped {
+            if let Some(session_id) = self.supervisor_sessions.current_session_id(id) {
+                if !self.still_stopped(snapshot).await? {
+                    return Ok(());
+                }
+                self.supervisor_sessions.close_if_current(id, &session_id);
+                self.supervisor_sessions.remove_if_current(id, &session_id);
+            }
+        } else {
+            self.supervisor_sessions.disconnect(id);
+        }
+        self.cleanup_sandbox_ssh_sessions(id, sandbox.object_workspace(), stopped)
             .await
     }
 
@@ -8740,6 +8981,17 @@ fn committed_warm_binding(sandbox: &Sandbox) -> Option<&str> {
         .filter(|identity| !identity.is_empty())
 }
 
+fn write_runtime_binding(sandbox: &mut Sandbox, driver_name: &str, identity: &str) {
+    if let Some(metadata) = sandbox.metadata.as_mut() {
+        metadata
+            .annotations
+            .insert(COMPUTE_DRIVER_ANNOTATION.into(), driver_name.into());
+        metadata
+            .annotations
+            .insert(COMPUTE_RUNTIME_IDENTITY_ANNOTATION.into(), identity.into());
+    }
+}
+
 fn sandbox_compute_runtime_identity(sandbox: &Sandbox) -> String {
     sandbox
         .metadata
@@ -9731,6 +9983,7 @@ fn apply_lifecycle_phase(
     let preserve_exit_code = phase == SandboxPhase::Stopping
         && (sandbox.phase() == SandboxPhase::Completed as i32
             || is_failed_main_process_result(sandbox));
+    conditional_stop::clear(sandbox);
     sandbox.set_phase(phase as i32);
     // Every explicit lifecycle write ends the previous transition's resume
     // intent. A resuming start records a new one after this write.
@@ -10417,6 +10670,7 @@ mod sandbox_update_conflict_hook {
 
 #[cfg(test)]
 mod tests {
+    mod conditional_stops;
     mod error_recovery;
     mod stale_snapshots;
     mod suspend_resume;
@@ -11627,6 +11881,7 @@ mod tests {
         Ok,
         NotFound,
         Error(&'static str),
+        Precondition(&'static str),
     }
 
     struct ControlledDriver {
@@ -11652,7 +11907,7 @@ mod tests {
         stop_release: Semaphore,
         stop_blocked: AtomicBool,
         stop_calls: AtomicUsize,
-        stop_requests: TestMutex<Vec<(String, String)>>,
+        stop_requests: TestMutex<Vec<StopSandboxRequest>>,
         stop_outcome: TestMutex<ControlledLifecycleOutcome>,
         start_started: Notify,
         start_finished: Notify,
@@ -11848,7 +12103,9 @@ mod tests {
             self.stop_requests
                 .lock()
                 .expect("stop requests lock poisoned")
-                .clone()
+                .iter()
+                .map(|r| (r.sandbox_id.clone(), r.name.clone()))
+                .collect()
         }
 
         fn start_calls(&self) -> usize {
@@ -12028,7 +12285,7 @@ mod tests {
             self.stop_requests
                 .lock()
                 .expect("stop requests lock poisoned")
-                .push((request.sandbox_id, request.name));
+                .push(request);
             self.stop_calls.fetch_add(1, Ordering::SeqCst);
             // Observe backend absence before the barrier, as a STOP may do
             // before a concurrently submitted CREATE materializes compute.
@@ -12058,6 +12315,12 @@ mod tests {
                 ControlledLifecycleOutcome::Ok => Ok(tonic::Response::new(StopSandboxResponse {})),
                 ControlledLifecycleOutcome::NotFound => Err(Status::not_found("sandbox not found")),
                 ControlledLifecycleOutcome::Error(message) => Err(Status::internal(message)),
+                ControlledLifecycleOutcome::Precondition(reason) => {
+                    Err(openshell_core::rpc_error::failed_precondition(
+                        reason,
+                        "driver rejected the request",
+                    ))
+                }
             }
         }
 
@@ -12111,6 +12374,12 @@ mod tests {
                 })),
                 ControlledLifecycleOutcome::NotFound => Err(Status::not_found("sandbox not found")),
                 ControlledLifecycleOutcome::Error(message) => Err(Status::internal(message)),
+                ControlledLifecycleOutcome::Precondition(reason) => {
+                    Err(openshell_core::rpc_error::failed_precondition(
+                        reason,
+                        "driver rejected the request",
+                    ))
+                }
             }
         }
 
@@ -12134,6 +12403,12 @@ mod tests {
                 }
                 ControlledLifecycleOutcome::NotFound => Err(Status::not_found("sandbox not found")),
                 ControlledLifecycleOutcome::Error(message) => Err(Status::internal(message)),
+                ControlledLifecycleOutcome::Precondition(reason) => {
+                    Err(openshell_core::rpc_error::failed_precondition(
+                        reason,
+                        "driver rejected the request",
+                    ))
+                }
             }
         }
 
@@ -16433,6 +16708,7 @@ mod tests {
         let stop = tokio::spawn(async move {
             service
                 .stop_sandbox(authed_request(openshell_core::proto::StopSandboxRequest {
+                    target: None,
                     name: "demo".into(),
                     workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
                     ..Default::default()
@@ -18263,7 +18539,7 @@ mod tests {
         }
 
         runtime
-            .cleanup_sandbox_ssh_sessions("sb-owned", "default")
+            .cleanup_sandbox_ssh_sessions("sb-owned", "default", None)
             .await
             .unwrap();
 
@@ -19856,6 +20132,7 @@ mod tests {
                 "sb-1",
                 SupervisorSessionStateUpdate::Connected {
                     instance_id: "test-generation",
+                    auth_epoch: None,
                     admission: None,
                     runtime_ready: true,
                 },
@@ -21753,6 +22030,7 @@ mod tests {
                 .unwrap();
             remote
                 .stop_sandbox(Request::new(StopSandboxRequest {
+                    target: None,
                     sandbox_id: sandbox.id.clone(),
                     name: String::new(),
                 }))

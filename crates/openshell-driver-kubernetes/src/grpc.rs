@@ -32,6 +32,21 @@ pub struct ComputeDriverService {
     rpc_tracer: openshell_otel::InProcessRpcTracer,
 }
 
+fn lifecycle_error(error: crate::KubernetesDriverError) -> Status {
+    use openshell_core::rpc_error;
+    let reason = match error {
+        crate::KubernetesDriverError::StopTargetChanged => rpc_error::SANDBOX_STOP_TARGET_CHANGED,
+        crate::KubernetesDriverError::RestartRolledBack(_) => {
+            rpc_error::SANDBOX_RESTART_ROLLED_BACK
+        }
+        crate::KubernetesDriverError::RestartUnsettled => {
+            rpc_error::SANDBOX_RESTART_OUTCOME_UNKNOWN
+        }
+        other => return Status::from(openshell_core::ComputeDriverError::from(other)),
+    };
+    rpc_error::failed_precondition(reason, error.to_string())
+}
+
 impl ComputeDriverService {
     #[must_use]
     pub fn new(driver: KubernetesComputeDriver) -> Self {
@@ -189,15 +204,22 @@ impl ComputeDriver for ComputeDriverService {
         self.rpc_tracer
             .trace(openshell_otel::rpc::STOP_SANDBOX, async {
                 let request = request.into_inner();
-                if request.sandbox_id.is_empty() {
-                    return Err(Status::invalid_argument("sandbox_id is required"));
-                }
+                let id = match &request.target {
+                    Some(t)
+                        if request.sandbox_id.is_empty()
+                            && !t.sandbox_id.is_empty()
+                            && !t.generation.is_empty()
+                            && !t.runtime_identity.is_empty() =>
+                    {
+                        &t.sandbox_id
+                    }
+                    None if !request.sandbox_id.is_empty() => &request.sandbox_id,
+                    _ => return Err(Status::invalid_argument("invalid stop target")),
+                };
                 self.driver
-                    .stop_sandbox(&request.sandbox_id)
+                    .stop_with_target(id, request.target.as_ref())
                     .await
-                    .map_err(|error| {
-                        Status::from(openshell_core::ComputeDriverError::from(error))
-                    })?;
+                    .map_err(lifecycle_error)?;
                 Ok(Response::new(StopSandboxResponse {}))
             })
             .await
@@ -221,9 +243,7 @@ impl ComputeDriver for ComputeDriverService {
                         &request.expected_runtime_identity,
                     ))
                     .await
-                    .map_err(|error| {
-                        Status::from(openshell_core::ComputeDriverError::from(error))
-                    })?;
+                    .map_err(lifecycle_error)?;
                     Ok(Response::new(StartSandboxResponse { runtime_identity }))
                 }),
         )
@@ -612,6 +632,32 @@ mod tests {
                 .all(|attribute| attribute.key.as_str() != "rpc.response.status_code")
         );
         in_memory.provider().shutdown().unwrap();
+    }
+
+    #[test]
+    fn conditional_stop_only_classifies_a_definitive_rejection_before_mutation() {
+        use openshell_core::rpc_error::{self, has_precondition_reason};
+        let reason = rpc_error::SANDBOX_STOP_TARGET_CHANGED;
+        let err = super::lifecycle_error(KubernetesDriverError::StopTargetChanged);
+        assert!(has_precondition_reason(&err, reason));
+        let partial = super::lifecycle_error(KubernetesDriverError::Precondition(reason.into()));
+        assert!(!has_precondition_reason(&partial, reason));
+        let restored =
+            super::lifecycle_error(KubernetesDriverError::RestartRolledBack("rejected".into()));
+        assert!(has_precondition_reason(
+            &restored,
+            rpc_error::SANDBOX_RESTART_ROLLED_BACK
+        ));
+        assert!(!has_precondition_reason(
+            &restored,
+            rpc_error::SANDBOX_RESTART_OUTCOME_UNKNOWN
+        ));
+        let unknown = super::lifecycle_error(KubernetesDriverError::RestartUnsettled);
+        assert!(has_precondition_reason(
+            &unknown,
+            rpc_error::SANDBOX_RESTART_OUTCOME_UNKNOWN
+        ));
+        assert!(!has_precondition_reason(&unknown, reason));
     }
 
     #[test]

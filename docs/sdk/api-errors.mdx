@@ -263,6 +263,47 @@ from this feature. Sandbox principals cannot opt into `UpdateConfig` admission.
 Check gateway compatibility
 before relying on IDs; older protobuf servers can silently ignore unknown fields.
 
+### Stop the observed main process
+
+If you queue a stop for a Kubernetes sandbox, keep the `Ready` snapshot that
+triggered the decision. Use the Rust SDK to stop that process later, even if
+another gateway handles the call.
+
+```rust
+let workspace = client.workspace("default");
+let observed = workspace.get_sandbox("worker").await?;
+// Keep this snapshot with the pending stop.
+workspace.stop_sandbox_if_current(&observed).await?;
+```
+
+For raw `StopSandbox` requests, set `workspace_scope` and copy the sandbox's
+name, ID and `status.main_process_instance_id` into `target`. Leave the top-level
+`name` empty. A name-only request still stops the current sandbox.
+
+Upgrade all gateway replicas and the Kubernetes driver before you use this
+option. A missing driver capability, a different sandbox under the same name
+or a new main process returns `FAILED_PRECONDITION`. If the sandbox is gone,
+you can receive `NOT_FOUND`. Recheck whether the work still needs to stop.
+Keep the original target on retries. Replacing it with a fresh snapshot or
+retrying by name could stop a new process.
+
+The gateway checks the capabilities of live members before accepting a new
+target. Finish pending stops before rolling back. A gateway that understands
+the pending driver operation but lacks targeted stops leaves the operation
+pending. Restore an upgraded gateway to resume it.
+
+If the driver observes a different live runtime before it makes any changes,
+the call fails with `SANDBOX_STOP_TARGET_CHANGED`. Check the binding of the
+sandbox in `Error` before deciding how to proceed. If the result is uncertain,
+the original stop stays in `Stopping`. A later stop can resume only that target.
+If the Kubernetes driver confirms a rollback, the gateway that received the
+start request restores the previous terminal result, including an exit code
+retained by a stop. A replica that takes over before dispatch has no copy
+of the previous result and can only record the stopped state. After correcting
+the cause, explicitly start the sandbox again. If the driver cannot confirm a restart,
+`SANDBOX_RESTART_OUTCOME_UNKNOWN` keeps the driver operation pending. Check the
+live workload before intervening.
+
 ### Sandbox image update recovery
 
 `SandboxUpdates.UpdateSandbox` conditionally updates image, command, environment overrides, labels, and annotations for stopped

@@ -50,7 +50,9 @@ pub use reconciler::WarmPoolReport;
 mod claim;
 #[path = "warm_pool/dedicated.rs"]
 mod dedicated;
-pub(super) use claim::{claim_pending, physical_resource_id, requires_gateway_recovery};
+pub(super) use claim::{
+    claim_pending, claimed_gateway_generation, physical_resource_id, requires_gateway_recovery,
+};
 pub(super) use dedicated::{
     claimed_supervisor_pair, configure_dedicated_pod, validate_claimed_supervisor,
     validate_dedicated_pod, validate_restarted_supervisor,
