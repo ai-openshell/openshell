@@ -233,3 +233,17 @@ evidence alongside the coordinator's verdict, and
 delivers the token into the Secret the supervisor Pod mounts. The supervisor
 (`openshell-supervisor`) consumes only the registration and status types; it
 owns admission, per-instance runtime, routing, and cleanup.
+
+## Repeated instance warnings
+
+`instance_warnings` bounds diagnostics for launch-material load/read failures and
+missing shared-host observations. Each gateway process logs a condition's first
+occurrence and a changed error. Successful observations or authoritative inventory
+removal reset that condition. Coordinator clones share the same tracking state.
+While failures continue, at most once a minute the next observation emits
+`shared supervisor instance warning summary`, with `warning_state`,
+`tracked_instances`, `suppressed_warnings`, and `untracked_occurrences` fields.
+Counts describe recent observations on this process, not cluster-wide totals.
+Tracking is capped at the pool instance ceiling; entries unseen for two minutes
+expire during later observations. At capacity, additional occurrences are counted
+in summaries without evicting active entries and restarting their warnings.

@@ -29,6 +29,7 @@
 pub mod controller;
 pub mod coordinator;
 pub mod credential;
+pub mod instance_warnings;
 pub mod pool_limits;
 pub mod pool_timing;
 pub mod registration;

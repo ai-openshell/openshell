@@ -55,6 +55,7 @@ use openshell_core::proto::{Sandbox, SandboxPhase};
 use openshell_core::time::now_ms;
 use openshell_core::{ObjectId as _, ObjectWorkspace as _};
 use openshell_credential_issuer::SecretOwner;
+use openshell_supervisor_control::instance_warnings::{InstanceWarning, InstanceWarnings};
 use openshell_supervisor_control::pool_timing::RECORD_WRITE_BOUND;
 use openshell_supervisor_control::proto::{
     SandboxInstanceAssignment, SandboxInstancePhase, SandboxInstanceStatus, SandboxInstanceTakeover,
@@ -479,6 +480,7 @@ pub struct SupervisorPool {
     /// Launch material of desired generations loaded here. Retained across
     /// host reconnects; assignments still require their current owner.
     materials: Mutex<HashMap<String, SandboxInstanceAssignment>>,
+    material_warnings: InstanceWarnings,
     /// The last report this replica recorded of each route.
     /// When each owner record of an instance that is no longer desired was
     /// first seen.
@@ -989,6 +991,7 @@ impl SupervisorPool {
             owner_gone_since: Mutex::new(HashMap::new()),
             minted: Mutex::new(HashMap::new()),
             materials: Mutex::new(HashMap::new()),
+            material_warnings: InstanceWarnings::default(),
             withdrawn_since: Mutex::new(HashMap::new()),
             sweep_from: Mutex::new(0),
             candidate_grace: MATERIAL_CANDIDATE_GRACE,
@@ -3070,6 +3073,10 @@ impl SupervisorPool {
                 })
             })
             .collect::<BTreeMap<_, _>>();
+        self.material_warnings
+            .retain(InstanceWarning::LaunchMaterialLoad, |route| {
+                desired.contains_key(route)
+            });
         let missing = {
             let mut materials = lock(&self.materials);
             materials.retain(|route, assignment| {
@@ -3089,6 +3096,8 @@ impl SupervisorPool {
         for record in missing {
             match self.load_material(&record.payload).await {
                 Ok(launch_material) => {
+                    self.material_warnings
+                        .clear(InstanceWarning::LaunchMaterialLoad, &record.payload.route);
                     lock(&self.materials).insert(
                         record.payload.route.clone(),
                         SandboxInstanceAssignment {
@@ -3102,7 +3111,12 @@ impl SupervisorPool {
                     );
                 }
                 Err(error) => {
-                    warn!(route = %record.payload.route, %error, "could not load a supervisor pool instance's launch material; retrying");
+                    self.material_warnings.warn(
+                        InstanceWarning::LaunchMaterialLoad,
+                        &record.payload.route,
+                        &record.payload.sandbox_id,
+                        &error,
+                    );
                 }
             }
         }

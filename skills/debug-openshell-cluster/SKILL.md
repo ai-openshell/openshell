@@ -1859,7 +1859,13 @@ instances move. Every gateway replica
 serves the pool from these records, so a sandbox launched through one replica
 reaches a member connected to another. `could not load a supervisor pool
 instance's launch material` points at the credential store instead. Check the
-database. To read the records on PostgreSQL without changing them:
+database. Repeated launch-material failures and missing-host observations log
+once per instance and changed error. While they continue, each gateway emits
+`shared supervisor instance warning summary` at most once per minute. Inspect
+`warning_state`, `tracked_instances`, `suppressed_warnings`, and
+`untracked_occurrences`; these are recent observations on that replica, not
+cluster-wide totals. A quiet per-instance log does not prove recovery succeeded.
+To read the records on PostgreSQL without changing them:
 
 ```sql
 SELECT object_type, id,
