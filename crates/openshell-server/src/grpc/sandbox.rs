@@ -2104,8 +2104,10 @@ fn template_gpu_requirements(resources: &SandboxResources) -> Option<ResourceReq
 
 fn template_resource_struct(resources: &SandboxResources) -> Option<Struct> {
     let section = |cpu: &str, memory: &str| {
+        // Warm-pool matching compares these with the Pod's normalized quantities.
         let fields: std::collections::BTreeMap<_, _> = [("cpu", cpu), ("memory", memory)]
             .into_iter()
+            .map(|(name, quantity)| (name, quantity.trim()))
             .filter(|(_, quantity)| !quantity.is_empty())
             .map(|(name, quantity)| {
                 (
@@ -6925,6 +6927,26 @@ mod tests {
             Some(Kind::StringValue(value)) => Some(value.as_str()),
             _ => None,
         }
+    }
+
+    #[test]
+    fn template_resources_are_trimmed_for_pods() {
+        let resources = template_resource_struct(&SandboxResources {
+            cpu: " 1 ".to_string(),
+            memory_request: " 512Mi ".to_string(),
+            ..Default::default()
+        })
+        .expect("resources");
+        let quantity = |section: &str, name: &str| match resources.fields[section].kind.as_ref() {
+            Some(Kind::StructValue(value)) => value
+                .fields
+                .get(name)
+                .and_then(proto_string_value)
+                .map(str::to_string),
+            _ => None,
+        };
+        assert_eq!(quantity("limits", "cpu").as_deref(), Some("1"));
+        assert_eq!(quantity("requests", "memory").as_deref(), Some("512Mi"));
     }
 
     #[test]
