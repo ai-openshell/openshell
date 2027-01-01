@@ -131,6 +131,99 @@ async fn policy_binding_rest_body_keeps_placeholder_without_rewrite(
     expect_placeholder_body(&server).await
 }
 
+/// The same marker text forwards unchanged when
+/// `request_body_credential_rewrite` is omitted entirely, so the endpoint's
+/// default behavior (no rewriting) matches the explicit `false` above: the
+/// fix must hold without the option being set.
+#[testkit::test]
+async fn policy_binding_rest_body_forwards_reserved_marker_text_without_rewrite_option(
+    cx: &mut Context,
+) -> testkit::Result {
+    let server = HttpRecorder::start("ok").await?;
+    let provider = install_gating_provider(cx, None).await?;
+
+    let mut policy = policy::base();
+    allow_host(&mut policy, "credential_gating", server.port)
+        .rest(Access::Full)
+        .credential_binding(&provider);
+    let sandbox = create_sandbox(cx, "body", policy, &[&provider]).await?;
+    let body = format!(
+        "tool output mentions a placeholder like {PLACEHOLDER_PREFIX} and a stale form like \
+         {PLACEHOLDER_PREFIX}v999_{TOKEN_ENV}"
+    );
+    let reply = http(
+        &sandbox,
+        TEST_HOST,
+        server.port,
+        &clients::Request::new("POST", "/token")
+            .header("Content-Type", "text/plain")
+            .body(body.clone()),
+    )
+    .await?;
+    testkit::ensure!(
+        reply.status() == Some(200),
+        "expected 200; got {:?}",
+        reply.status()
+    );
+    let request = one_request(&server).await?;
+    testkit::ensure!(
+        request.body == body
+            && !request.head.contains(TEST_SECRET)
+            && !request.body.contains(TEST_SECRET),
+        "expected the marker text upstream unchanged and no secret; got {}",
+        redact(&request)
+    );
+    Ok(())
+}
+
+/// A policy binding to a REST endpoint without body rewriting forwards a
+/// body containing reserved marker text — a bare placeholder prefix and a
+/// stale revision of the provider's own key — unchanged instead of failing
+/// the whole session with `403 credential_placeholder_in_request_body`
+/// (issue #5832). Neither marker resolves when the endpoint does not
+/// rewrite request bodies, and the secret never appears upstream.
+#[testkit::test]
+async fn policy_binding_rest_body_forwards_reserved_marker_text(
+    cx: &mut Context,
+) -> testkit::Result {
+    let server = HttpRecorder::start("ok").await?;
+    let provider = install_gating_provider(cx, None).await?;
+
+    let mut policy = policy::base();
+    allow_host(&mut policy, "credential_gating", server.port)
+        .rest(Access::Full)
+        .request_body_credential_rewrite(false)
+        .credential_binding(&provider);
+    let sandbox = create_sandbox(cx, "body", policy, &[&provider]).await?;
+    let body = format!(
+        "tool output mentions a placeholder like {PLACEHOLDER_PREFIX} and a stale form like \
+         {PLACEHOLDER_PREFIX}v999_{TOKEN_ENV}"
+    );
+    let reply = http(
+        &sandbox,
+        TEST_HOST,
+        server.port,
+        &clients::Request::new("POST", "/token")
+            .header("Content-Type", "text/plain")
+            .body(body.clone()),
+    )
+    .await?;
+    testkit::ensure!(
+        reply.status() == Some(200),
+        "expected 200; got {:?}",
+        reply.status()
+    );
+    let request = one_request(&server).await?;
+    testkit::ensure!(
+        request.body == body
+            && !request.head.contains(TEST_SECRET)
+            && !request.body.contains(TEST_SECRET),
+        "expected the marker text upstream unchanged and no secret; got {}",
+        redact(&request)
+    );
+    Ok(())
+}
+
 /// A policy binding with `request_body_credential_rewrite: true` replaces
 /// the placeholder in the REST body with the secret upstream.
 #[testkit::test]

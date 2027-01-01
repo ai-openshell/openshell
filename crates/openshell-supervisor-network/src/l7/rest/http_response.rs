@@ -293,7 +293,7 @@ where
             }
             let remaining = len.saturating_sub(overflow_len);
             if remaining > 0 {
-                relay_fixed(upstream, client, remaining, None).await?;
+                relay_fixed(upstream, client, remaining, BodyGenerationGuards::default()).await?;
             }
         }
         BodyLength::Chunked => {
@@ -301,8 +301,9 @@ where
                 upstream,
                 client,
                 overflow,
-                None,
+                BodyGenerationGuards::default(),
                 options.correlation.is_some(),
+                ChunkFraming::Preserve,
             )
             .await?;
         }
@@ -1272,7 +1273,7 @@ where
             }
             let remaining = length.saturating_sub(overflow.len() as u64);
             if remaining > 0 {
-                relay_fixed(upstream, client, remaining, None).await?;
+                relay_fixed(upstream, client, remaining, BodyGenerationGuards::default()).await?;
             }
         }
         BodyLength::Chunked => {
@@ -1280,8 +1281,9 @@ where
                 upstream,
                 client,
                 overflow,
-                None,
+                BodyGenerationGuards::default(),
                 response_correlation.is_some(),
+                ChunkFraming::Preserve,
             )
             .await?;
         }
