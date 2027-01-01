@@ -28,8 +28,13 @@ pub(in crate::driver) fn requires_gateway_recovery(object: &DynamicObject) -> bo
 }
 
 pub(in crate::driver) fn claim_pending(object: &DynamicObject) -> bool {
+    annotation(object, CLAIM_COMPLETE) != Some("true") && runs_claimed_generation(object)
+}
+
+/// Whether the Sandbox still runs the spare it claimed when it was created.
+/// A restart replaces it.
+pub(in crate::driver) fn runs_claimed_generation(object: &DynamicObject) -> bool {
     annotation(object, CLAIM).is_some()
-        && annotation(object, CLAIM_COMPLETE) != Some("true")
         && annotation(object, RECORD)
             .and_then(|value| serde_json::from_str::<Record>(value).ok())
             .is_some_and(|record| {
@@ -352,7 +357,7 @@ impl KubernetesComputeDriver {
             .map_err(KubernetesDriverError::from_kube)?;
         validate_pod(&pod, object, record)?;
         let (_, control) = self
-            .claim_policies(record, &resource.namespace, descriptor)
+            .claim_policies(api, record, resource, descriptor)
             .await?;
         if self.shared_supervisor.is_none() {
             let uid = claims
@@ -378,11 +383,12 @@ impl KubernetesComputeDriver {
 
     async fn reserved_claim_policies(
         &self,
+        api: &AgentSandboxApi,
         record: &Record,
-        namespace: &str,
+        resource: &WarmRuntimeResource,
         descriptor: &SandboxRuntimeDescriptor,
     ) -> Result<(NetworkPolicy, NetworkPolicy), KubernetesDriverError> {
-        let result = self.claim_policies(record, namespace, descriptor).await;
+        let result = self.claim_policies(api, record, resource, descriptor).await;
         if matches!(
             result,
             Err(KubernetesDriverError::StalePreparation | KubernetesDriverError::NotFound)
@@ -395,17 +401,55 @@ impl KubernetesComputeDriver {
         result
     }
 
+    /// Restore or validate the policies behind a spare's egress check. The spare
+    /// decides whether it checks, not the current setting, which can have changed
+    /// since it was prepared. Without the check it needs no policy, so its claim
+    /// can still be cancelled or completed.
+    async fn claim_probe_policies(
+        &self,
+        api: &AgentSandboxApi,
+        record: &Record,
+        resource: &WarmRuntimeResource,
+    ) -> Result<(), KubernetesDriverError> {
+        let names = record.names();
+        let supervisor = Api::<Pod>::namespaced(self.client.clone(), &resource.namespace)
+            .get_opt(&names.supervisor_pod)
+            .await
+            .map_err(KubernetesDriverError::from_kube)?;
+        if !supervisor.as_ref().is_some_and(checks_workload_egress) {
+            return Ok(());
+        }
+        let owner = sandbox_runtime_sandbox_owner_reference(
+            &resource.name,
+            &resource.uid,
+            &api.resource.api_version,
+            false,
+        );
+        let policies = Api::namespaced(self.client.clone(), &resource.namespace);
+        for policy in
+            egress_probe_policies(&resource.namespace, &names, &record.physical_id(), owner)
+        {
+            create_or_validate_sandbox_runtime_fence(&policies, &policy).await?;
+        }
+        Ok(())
+    }
+
     async fn claim_policies(
         &self,
+        api: &AgentSandboxApi,
         record: &Record,
-        namespace: &str,
+        resource: &WarmRuntimeResource,
         descriptor: &SandboxRuntimeDescriptor,
     ) -> Result<(NetworkPolicy, NetworkPolicy), KubernetesDriverError> {
+        let namespace = resource.namespace.as_str();
         let names = record.names();
         let policies = Api::<NetworkPolicy>::namespaced(self.client.clone(), namespace);
         let [expected_workload, expected_supervisor] =
             self.sandbox_runtime_fences(namespace, &names);
         let control_name = record.control_policy_name(self.shared_supervisor.is_none());
+        if self.shared_supervisor.is_none() {
+            Box::pin(self.claim_probe_policies(api, record, resource)).await?;
+        }
         let (workload, supervisor, control) = Box::pin(async {
             tokio::try_join!(
                 policies.get(&names.workload_policy),
@@ -801,8 +845,9 @@ impl KubernetesComputeDriver {
         let intent_name = record.route();
         let (fence, control) = self
             .reserved_claim_policies(
+                api,
                 record,
-                &resource.namespace,
+                &resource,
                 &intent.registration.runtime_descriptor,
             )
             .await?;
@@ -978,8 +1023,9 @@ impl KubernetesComputeDriver {
             .await
             .map_err(admission_error)?;
         self.reserved_claim_policies(
+            api,
             &record,
-            &resource.namespace,
+            &resource,
             &intent.registration.runtime_descriptor,
         )
         .await?;

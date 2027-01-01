@@ -1054,6 +1054,7 @@ impl SharedHost {
                 .recovery_timeout_secs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
+            egress_probe_ip: None,
             // The shared host has no per-instance collector endpoint yet, so
             // hosted instances do not relay agent traces.
             otlp_agent_endpoint: None,

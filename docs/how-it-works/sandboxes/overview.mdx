@@ -1310,6 +1310,8 @@ temporarily while its supervisor reconnects. Wait for the phase to return to
 
 On Kubernetes, `Ready=False` with reason `WorkspaceInitFailed` means the init container failed before the agent started. Check the condition message for the failing path or exit code. For permission errors, check the [image's workspace permissions](/how-it-works/sandboxes/runtimes).
 
+`Ready=False` with reason `NetworkPolicyNotEnforced` or `NetworkPolicyUnverified` means the agent didn't start because OpenShell saw no proof that the cluster enforces the workload Pod's `NetworkPolicy`. Refer to [NetworkPolicy enforcement](/kubernetes/setup#networkpolicy-enforcement).
+
 The gateway records a successful canonical main-process exit as `Ready=False`
 with reason `MainProcessCompleted`. Nonzero and signal-normalized results use
 `MainProcessFailed` and the `Error` phase. It also sets `status.exit_code`;

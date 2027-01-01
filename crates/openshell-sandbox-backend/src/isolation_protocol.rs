@@ -23,6 +23,8 @@ pub const SUPERVISOR_TAKEOVER_CAPABILITY: &str = "openshell.sandbox.supervisor-t
 /// Optional: the runtime serves `ReadProcessEvents`.
 pub const PROCESS_EVENTS_CAPABILITY: &str = "openshell.sandbox.process-events";
 pub const LOG_MIRROR_CAPABILITY: &str = "openshell.sandbox.log-mirror";
+/// Optional: the runtime serves `ObserveEgress`.
+pub const EGRESS_OBSERVATION_CAPABILITY: &str = "openshell.sandbox.egress-observation";
 const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 1 };
 
 /// The built-in runtime supports fresh launches and supervisor takeover;
@@ -39,6 +41,7 @@ pub fn metadata(implementation: &str) -> PeerMetadata {
             SUPERVISOR_TAKEOVER_CAPABILITY.to_string(),
             PROCESS_EVENTS_CAPABILITY.to_string(),
             LOG_MIRROR_CAPABILITY.to_string(),
+            EGRESS_OBSERVATION_CAPABILITY.to_string(),
         ],
         required_capabilities: required,
     }

@@ -25,6 +25,11 @@ name = "kubernetes-image-update"
 path = "tests/image_update.rs"
 harness = false
 
+[[test]]
+name = "kubernetes-network-policy-enforcement"
+path = "tests/network_policy_enforcement.rs"
+harness = false
+
 [dependencies]
 kube-support = { path = "../../../../support/kube" }
 openshell-testkit = { path = "../../../../testkit/testkit" }

@@ -13,6 +13,7 @@
 mod audit;
 pub mod boundary_protocol;
 pub mod delegated;
+pub mod egress_probe;
 pub mod isolation_protocol;
 pub mod mediation;
 pub mod protobuf;

@@ -34,6 +34,10 @@ struct State {
     /// Lose the response after committing a write to this collection/resource.
     lose_response: Option<String>,
     fail_read: Option<(String, u16)>,
+    /// Merge this change into a resource once it was read this often.
+    change_after_reads: Option<(String, u8, Value)>,
+    /// Fail one read of this resource, after this many others.
+    fail_one_read: Option<(String, u8)>,
     replace_pod_on_prepare: bool,
     mutate_pod_on_prepare: bool,
     other_gate: bool,
@@ -151,6 +155,10 @@ impl InstancePlacement for Placement {
             state.retired.insert(route, retirement);
         }
         Box::pin(async move { Ok(!activated) })
+    }
+
+    fn dedicated_claim_started(&self, _: String, _: SandboxSessionId) -> PlacementFuture<bool> {
+        Box::pin(async { Ok(false) })
     }
 
     fn reserve_warm_claim(
@@ -595,7 +603,9 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
                     let Some(object) = state.objects.get(&path) else {
                         return Ok(error(404));
                     };
-                    if !path.starts_with(SECRETS) {
+                    // Only the reaper deletes a claimed Sandbox, as it does a cold one.
+                    let claimed = object["metadata"]["annotations"][claim::CLAIM].is_string();
+                    if !path.starts_with(SECRETS) && !claimed {
                         assert_eq!(body["propagationPolicy"], "Foreground");
                     }
                     if body["preconditions"]
@@ -633,6 +643,13 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
                     {
                         return Ok::<_, std::convert::Infallible>(error(*code));
                     }
+                    if let Some((failed, reads)) = state.fail_one_read.take_if(|(p, _)| *p == path)
+                    {
+                        let Some(reads) = reads.checked_sub(1) else {
+                            return Ok(error(503));
+                        };
+                        state.fail_one_read = Some((failed, reads));
+                    }
                     if path == SANDBOXES
                         || path == SANDBOXES.replace("/openshell/", "/replacement/")
                     {
@@ -659,8 +676,16 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
                             200,
                             json!({"apiVersion":"agents.x-k8s.io/v1beta1","kind":"SandboxList","metadata":{},"items":items}),
                         )
-                    } else if let Some(object) = state.objects.get(&path) {
-                        response(200, object.clone())
+                    } else if let Some(object) = state.objects.get(&path).cloned() {
+                        if let Some((changed, reads, change)) = state.change_after_reads.take() {
+                            let reads = reads - u8::from(changed == path);
+                            if reads == 0 {
+                                merge(state.objects.get_mut(&changed).unwrap(), &change);
+                            } else {
+                                state.change_after_reads = Some((changed, reads, change));
+                            }
+                        }
+                        response(200, object)
                     } else {
                         error(404)
                     }
@@ -3212,6 +3237,262 @@ async fn dedicated_warm_claim_persists_credentials_without_projecting_or_replaci
             .unwrap()
             .ends_with(before["metadata"]["uid"].as_str().unwrap())
     );
+}
+
+/// A claim restores a missing policy before it activates, both when it is new
+/// and when a gateway resumes it, even with the check turned off since. It never
+/// activates with a changed one.
+#[tokio::test]
+async fn dedicated_warm_claim_needs_the_egress_probe_policies() {
+    let mut cases = Vec::new();
+    for probe in [0, 1] {
+        for changed in [false, true] {
+            cases.extend(
+                [(false, false), (true, false), (true, true)]
+                    .map(|(resumed, turned_off)| (probe, changed, resumed, turned_off)),
+            );
+        }
+    }
+    for case in cases {
+        let (probe, changed, resumed, turned_off) = case;
+        let state = Arc::new(Mutex::new(State::default()));
+        let mut driver = dedicated_fixture(state.clone());
+        driver.config.sandbox_runtime.boundary_port = 5502;
+        let request = request();
+        let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+        let (api, object, record) = claim_object(&driver, &prepared.resource).await;
+        let sandbox = claiming_sandbox(&request, "logical-dedicated");
+        if resumed {
+            state.lock().unwrap().lose_activation_response = true;
+            driver
+                .claim_warm_object(
+                    &sandbox,
+                    &api,
+                    &object,
+                    &record,
+                    prepared.registration.clone(),
+                )
+                .await
+                .unwrap_err();
+            state.lock().unwrap().activated.clear();
+        }
+        let policies = egress_probe_policies(
+            "openshell",
+            &record.names(),
+            &record.physical_id(),
+            OwnerReference::default(),
+        );
+        let name = policies[probe].metadata.name.as_deref().unwrap();
+        let path =
+            format!("/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/{name}");
+        let original = state.lock().unwrap().objects[&path].clone();
+        if changed {
+            let mut state = state.lock().unwrap();
+            state.objects.get_mut(&path).unwrap()["spec"]["policyTypes"] = json!([]);
+        } else {
+            state.lock().unwrap().objects.remove(&path).unwrap();
+        }
+        driver.config.verify_network_policy = !turned_off;
+        let claimed = if resumed {
+            let (_, pending, _) = claim_object(&driver, &prepared.resource).await;
+            driver.finish_warm_claim(&api, &pending).await
+        } else {
+            driver
+                .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
+                .await
+                .map(|claimed| assert!(claimed))
+        };
+        assert_eq!(claimed.is_err(), changed, "{case:?}: {claimed:?}");
+        let state = state.lock().unwrap();
+        assert_eq!(state.activated.is_empty(), changed, "{case:?}");
+        if !changed {
+            let restored = &state.objects[&path];
+            assert_eq!(restored["spec"], original["spec"], "{case:?}");
+            let owners = &restored["metadata"]["ownerReferences"];
+            assert_eq!(owners, &original["metadata"]["ownerReferences"]);
+            if probe == 1 {
+                assert_eq!(owners[0]["uid"], prepared.resource.uid);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn turning_the_egress_check_off_removes_it_from_spares() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut driver = dedicated_fixture(state.clone());
+    let request = request();
+    let pool = pool_config();
+    let checked = driver
+        .warm_pool_fingerprint(&pool, &request.trust)
+        .await
+        .unwrap();
+    driver.config.verify_network_policy = false;
+    // Spares that would still check are replaced.
+    assert_ne!(
+        driver
+            .warm_pool_fingerprint(&pool, &request.trust)
+            .await
+            .unwrap(),
+        checked
+    );
+
+    let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+    let (api, object, record) = claim_object(&driver, &prepared.resource).await;
+    let sandbox = claiming_sandbox(&request, "logical-dedicated");
+    assert!(
+        driver
+            .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
+            .await
+            .unwrap()
+    );
+    let state = state.lock().unwrap();
+    assert!(!state.objects.keys().any(|path| path.contains("probe")));
+    let supervisor = &state.objects[&format!("{PODS}/{}", record.names().supervisor_pod)];
+    assert!(!supervisor.to_string().contains("probe-ip"));
+    assert!(!supervisor.to_string().contains("egress-probe"));
+}
+
+/// A claim whose spare was prepared while the check was off, or by an older
+/// gateway, is cancelled once the check is on. If it is already activated, its
+/// supervisor starts the workload, and only completion remains.
+#[tokio::test]
+async fn a_claim_without_the_egress_check_completes_only_once_activated() {
+    for activated in [false, true] {
+        let state = Arc::new(Mutex::new(State::default()));
+        let mut driver = dedicated_fixture(state.clone());
+        driver.config.verify_network_policy = false;
+        let request = request();
+        let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+        let (api, object, record) = claim_object(&driver, &prepared.resource).await;
+        let route = prepared.registration.route.clone();
+        let sandbox = claiming_sandbox(&request, "logical-one");
+        state.lock().unwrap().lose_activation_response = true;
+        driver
+            .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
+            .await
+            .unwrap_err();
+        if !activated {
+            state.lock().unwrap().activated.clear();
+        }
+
+        driver.config.verify_network_policy = true;
+        let (_, pending, _) = claim_object(&driver, &prepared.resource).await;
+        let finished = driver.finish_warm_claim(&api, &pending).await;
+        let (_, claimed, _) = claim_object(&driver, &prepared.resource).await;
+        assert_eq!(finished.is_ok(), activated, "{finished:?}");
+        assert_eq!(claim_pending(&claimed), !activated);
+        let state = state.lock().unwrap();
+        assert_eq!(state.retired.contains_key(&route), !activated);
+        assert!(!state.objects.keys().any(|path| path.contains("probe")));
+    }
+}
+
+#[tokio::test]
+async fn dedicated_warm_claim_refuses_a_spare_that_predates_the_egress_check() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let driver = dedicated_fixture(state.clone());
+    let request = request();
+    let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+    let (api, object, record) = claim_object(&driver, &prepared.resource).await;
+    let route = prepared.registration.route.clone();
+    let supervisor = format!("{PODS}/{}", record.names().supervisor_pod);
+    state.lock().unwrap().objects.get_mut(&supervisor).unwrap()["spec"]["containers"][0]["command"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|argument| argument != EGRESS_PROBE_ARGUMENT);
+    let sandbox = claiming_sandbox(&request, "logical-dedicated");
+    assert!(
+        driver
+            .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
+            .await
+            .is_err()
+    );
+    let state = state.lock().unwrap();
+    assert!(state.activated.is_empty());
+    assert!(state.retired.contains_key(&route));
+}
+
+/// A claim with a rejected configuration ends its bootstrap while it waits for
+/// the repair. If the supervisor then refuses the repaired launch, whenever a
+/// reconciliation notices it and whichever read fails, the sandbox shows why
+/// for as long as any create that fails, and is removed.
+#[tokio::test]
+async fn a_launch_refused_after_a_configuration_repair_is_cleaned_up_like_a_failed_create() {
+    use openshell_core::driver_utils::NetworkPolicyRefusal;
+    let mut cases = Vec::new();
+    for refusal in NetworkPolicyRefusal::ALL {
+        for ends_after in 1..=4 {
+            cases.extend((0..=5).map(|fails_after| (refusal, ends_after, fails_after)));
+        }
+    }
+    for case in cases {
+        let (refusal, ends_after, fails_after) = case;
+        let state = Arc::new(Mutex::new(State::default()));
+        let driver = dedicated_fixture(state.clone());
+        let request = request();
+        let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+        let (api, object, record) = claim_object(&driver, &prepared.resource).await;
+        let sandbox = claiming_sandbox(&request, "logical-dedicated");
+        driver
+            .claim_warm_object(&sandbox, &api, &object, &record, prepared.registration)
+            .await
+            .unwrap();
+        let (_, claimed, _) = claim_object(&driver, &prepared.resource).await;
+        driver
+            .patch_sandbox_runtime_bootstrap(
+                &api,
+                &claimed,
+                sandbox_runtime_bootstrap_completion_patch,
+            )
+            .await;
+        let supervisor = format!("{PODS}/{}", record.names().supervisor_pod);
+        let ready = |status: &str| json!([{"type": "Ready", "status": status}]);
+        let running = json!({"phase": "Running", "conditions": ready("True")});
+        let ended = json!({"status": {
+            "phase": "Failed",
+            "conditions": ready("False"),
+            "containerStatuses": [{
+                "name": "supervisor", "image": "i", "imageID": "", "ready": false,
+                "restartCount": 0,
+                "state": {"terminated": {"exitCode": refusal.exit_status()}}
+            }]
+        }});
+        {
+            let mut state = state.lock().unwrap();
+            state.objects.get_mut(&supervisor).unwrap()["status"] = running;
+            state.change_after_reads = Some((supervisor.clone(), ends_after, ended));
+            state.fail_one_read = Some((supervisor, fails_after));
+        }
+
+        for _ in 0..4 {
+            driver.reconcile_sandbox_runtime_resources().await;
+        }
+        state.lock().unwrap().fail_one_read = None;
+        let (_, refused, _) = claim_object(&driver, &prepared.resource).await;
+        assert!(sandbox_runtime_should_run(&refused), "{case:?}");
+        assert_eq!(
+            sandbox_runtime_bootstrap_operation(&refused),
+            Some("create")
+        );
+        let (_, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            refused,
+        )
+        .await
+        .unwrap();
+        let conditions = snapshot.status.unwrap().conditions;
+        let ready = conditions.iter().find(|c| c.r#type == "Ready").unwrap();
+        assert_eq!(ready.reason, refusal.reason());
+
+        let path = format!("{SANDBOXES}/{}", prepared.resource.name);
+        state.lock().unwrap().objects.get_mut(&path).unwrap()["metadata"]["annotations"]
+            [ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_STARTED_AT] = json!("0");
+        driver.reconcile_sandbox_runtime_resources().await;
+        assert!(!state.lock().unwrap().objects.contains_key(&path));
+    }
 }
 
 #[tokio::test]

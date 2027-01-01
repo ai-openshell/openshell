@@ -51,7 +51,7 @@ use std::time::Duration;
 
 use openshell_core::jwt::{SandboxId, SupervisorTakeover};
 use openshell_core::proto::datamodel::v1::CredentialHandle;
-use openshell_core::proto::{Sandbox, SandboxPhase};
+use openshell_core::proto::{ConfigurationAdmissionState, Sandbox, SandboxPhase};
 use openshell_core::time::now_ms;
 use openshell_core::{ObjectId as _, ObjectWorkspace as _};
 use openshell_credential_issuer::SecretOwner;
@@ -3650,11 +3650,13 @@ impl InstancePlacement for PoolPlacement {
                 .prepared_runtime
                 .is_some_and(|binding| binding.session_id() == session)
                 && sandbox.status.is_some_and(|status| {
-                    // An admission report can precede main-process startup.
+                    // A supervisor that accepted its configuration can still
+                    // refuse to start the workload. One that rejected it waits
+                    // for a repair, which has no deadline here.
                     !status.main_process_instance_id.is_empty()
-                        || status
-                            .configuration_admission
-                            .is_some_and(|report| !report.instance_id.is_empty())
+                        || status.configuration_admission.is_some_and(|report| {
+                            report.state() == ConfigurationAdmissionState::Rejected
+                        })
                 }))
         })
     }

@@ -2570,6 +2570,13 @@ impl ComputeDriverConfigContext<'_> {
             .unwrap_or_default()
     }
 
+    /// The metrics port that the gateway gives dedicated supervisors.
+    #[must_use]
+    pub fn supervisor_metrics_port(&self) -> Option<u16> {
+        let file = self.driver_startup.file?;
+        file.openshell.supervisor.metrics.as_ref()?.listener_port()
+    }
+
     #[must_use]
     pub fn driver_name(&self) -> &str {
         self.driver_name

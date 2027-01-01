@@ -84,6 +84,8 @@ before configuring sidecar mode:
 - [Istio CNI](https://istio.io/latest/docs/setup/additional-setup/cni/) and the
   sidecar injector installed, with CNI paths matched to your Kubernetes distribution.
 - A cluster CNI that enforces ingress and egress `NetworkPolicy` in every sandbox namespace.
+- Node firewalls that allow UDP ports 5504 and 5505 between nodes. In a mesh,
+  OpenShell uses them to [check that enforcement](/kubernetes/setup#networkpolicy-enforcement).
 - An IPv4 cluster address for Istiod (`trusted_sidecar.host_aliases` accepts unicast IPv4 addresses).
 - Dedicated supervisors, or shared supervisors in `gateway` or `node` topology.
 - Matching OpenShell versions for the gateway, supervisor, and sandbox runtime.

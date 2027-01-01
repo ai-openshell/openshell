@@ -3058,8 +3058,10 @@ mod linux {
                     .require_attached(principal)
                     .map(|()| true)
                     .map_err(|error| error.to_string()),
-                // Waiting reads status and may block for the process lifetime.
-                Request::Wait { .. } | Request::ReadProcessEvents { .. } => self
+                // These read state and may block, some for the process lifetime.
+                Request::Wait { .. }
+                | Request::ReadProcessEvents { .. }
+                | Request::ObserveEgress { .. } => self
                     .connections
                     .require_active(principal)
                     .map(|()| true)
@@ -3603,6 +3605,11 @@ mod linux {
                     );
                     Response::ProcessEvents { events, lost }
                 }
+                Request::ObserveEgress { supervisor_ip } => Response::EgressObserved {
+                    observation: self.process_runtime.block_on(
+                        openshell_sandbox_backend::egress_probe::observe(supervisor_ip),
+                    ),
+                },
                 Request::Signal { process_id, signal } => self.signal(&process_id, signal),
                 Request::Terminate { process_id } => self.terminate(&process_id),
                 Request::Resize {

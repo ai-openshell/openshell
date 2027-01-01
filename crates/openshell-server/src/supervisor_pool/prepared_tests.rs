@@ -1364,18 +1364,28 @@ async fn dedicated_registration_is_pending_until_commit_and_recovers_the_same_la
         .await
         .unwrap()
         .unwrap();
-    sandbox.status.as_mut().unwrap().configuration_admission =
-        Some(openshell_core::proto::SandboxConfigurationAdmission {
-            instance_id: "connected-instance".into(),
-            ..Default::default()
-        });
-    pool.store.put_message(&sandbox).await.unwrap();
-    assert!(
-        placement
-            .dedicated_claim_started("sandbox-a".into(), session)
-            .await
-            .unwrap()
-    );
+    // The supervisor may still refuse to start a workload whose configuration
+    // it accepted, but it waits for the repair of one that it rejected.
+    for (state, started) in [
+        (ConfigurationAdmissionState::Accepted, false),
+        (ConfigurationAdmissionState::Rejected, true),
+    ] {
+        sandbox.status.as_mut().unwrap().configuration_admission =
+            Some(openshell_core::proto::SandboxConfigurationAdmission {
+                instance_id: "connected-instance".into(),
+                state: state as i32,
+                ..Default::default()
+            });
+        pool.store.put_message(&sandbox).await.unwrap();
+        assert_eq!(
+            placement
+                .dedicated_claim_started("sandbox-a".into(), session)
+                .await
+                .unwrap(),
+            started,
+            "{state:?}"
+        );
+    }
     assert!(
         !placement
             .dedicated_claim_started("sandbox-a".into(), openshell_core::SandboxSessionId::new())

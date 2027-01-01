@@ -27,6 +27,7 @@ use openshell_sandbox_backend::boundary_protocol::{
     BoundaryConfig, BoundaryListener, GatewayVerificationKey, SandboxRuntimeDescriptor,
     SandboxTlsClientConfig, SandboxTlsServerConfig, SandboxTransport,
 };
+use openshell_sandbox_backend::egress_probe::{ALLOWED_PORT, FORBIDDEN_PORT};
 use serde::Serialize;
 
 use crate::config::KubernetesControlConnection;
@@ -105,6 +106,10 @@ pub const BOUNDARY_PAIR_LABEL: &str = "openshell.ai/boundary-pair";
 
 /// Label distinguishing the two pods in a sandbox generation.
 pub const BOUNDARY_ROLE_LABEL: &str = "openshell.ai/boundary-role";
+
+/// Label on supervisor Pods that run the egress check. The check's policies
+/// select it, so they change nothing for supervisors from an older gateway.
+pub const EGRESS_PROBE_LABEL: &str = "openshell.ai/egress-probe";
 
 const WORKLOAD_ROLE: &str = "workload";
 const SUPERVISOR_ROLE: &str = "supervisor";
@@ -283,6 +288,92 @@ pub fn runtime_control_policy(namespace: &str, name: &str, pair: &str, port: u16
             }]),
         }),
     }
+}
+
+/// Admits the egress check ([`openshell_sandbox_backend::egress_probe`]) at the
+/// supervisors that run it, for the whole namespace.
+///
+/// It names both probe ports in one rule, so a supervisor that answers on the
+/// allowed port would also answer on the forbidden one. The workload's own
+/// egress policy is then all that can block the other.
+#[must_use]
+pub fn egress_probe_ingress_policy(namespace: &str, name: &str) -> NetworkPolicy {
+    let mut supervisors = role_labels(SUPERVISOR_ROLE);
+    supervisors.insert(EGRESS_PROBE_LABEL.to_string(), "true".to_string());
+    egress_probe_policy(
+        namespace,
+        name,
+        NetworkPolicySpec {
+            pod_selector: Some(select(supervisors)),
+            policy_types: Some(vec!["Ingress".to_string()]),
+            ingress: Some(vec![NetworkPolicyIngressRule {
+                from: Some(vec![peer(role_labels(WORKLOAD_ROLE))]),
+                ports: Some(probe_ports(&[ALLOWED_PORT, FORBIDDEN_PORT])),
+            }]),
+            ..Default::default()
+        },
+    )
+}
+
+/// Lets one pair's workload reach the allowed probe port of its own supervisor.
+///
+/// It must stay apart from [`egress_probe_ingress_policy`]. kube-router, the k3s
+/// default, applies every rule of a policy to each Pod the policy selects,
+/// whatever the direction, so one policy selecting both Pods would open the
+/// forbidden port.
+#[must_use]
+pub fn egress_probe_egress_policy(namespace: &str, name: &str, pair: &str) -> NetworkPolicy {
+    egress_probe_policy(
+        namespace,
+        name,
+        NetworkPolicySpec {
+            pod_selector: Some(select(pair_role_labels(pair, WORKLOAD_ROLE))),
+            policy_types: Some(vec!["Egress".to_string()]),
+            egress: Some(vec![NetworkPolicyEgressRule {
+                to: Some(vec![peer(pair_role_labels(pair, SUPERVISOR_ROLE))]),
+                ports: Some(probe_ports(&[ALLOWED_PORT])),
+            }]),
+            ..Default::default()
+        },
+    )
+}
+
+fn egress_probe_policy(namespace: &str, name: &str, spec: NetworkPolicySpec) -> NetworkPolicy {
+    NetworkPolicy {
+        metadata: ObjectMeta {
+            name: Some(name.to_string()),
+            namespace: Some(namespace.to_string()),
+            ..Default::default()
+        },
+        spec: Some(spec),
+    }
+}
+
+fn select(labels: BTreeMap<String, String>) -> LabelSelector {
+    LabelSelector {
+        match_labels: Some(labels),
+        ..Default::default()
+    }
+}
+
+fn peer(labels: BTreeMap<String, String>) -> NetworkPolicyPeer {
+    NetworkPolicyPeer {
+        pod_selector: Some(select(labels)),
+        ..Default::default()
+    }
+}
+
+fn probe_ports(ports: &[u16]) -> Vec<NetworkPolicyPort> {
+    ports
+        .iter()
+        .flat_map(|port| {
+            ["TCP", "UDP"].map(|protocol| NetworkPolicyPort {
+                port: Some(IntOrString::Int(i32::from(*port))),
+                protocol: Some(protocol.to_string()),
+                ..Default::default()
+            })
+        })
+        .collect()
 }
 
 /// Per-sandbox allowance for runtime-initiated control to a shared supervisor.
@@ -851,6 +942,49 @@ mod tests {
             .expect("rule has one port");
         assert_eq!(port.protocol.as_deref(), Some("TCP"));
         assert_eq!(port.port, Some(IntOrString::Int(5500)));
+    }
+
+    #[test]
+    fn only_the_workloads_egress_blocks_the_forbidden_probe_port() {
+        let numbers = |ports: &Option<Vec<NetworkPolicyPort>>| {
+            let ports = ports.as_ref().expect("named ports").iter();
+            ports
+                .map(|port| (port.port.clone(), port.protocol.clone().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let both = |port: u16| {
+            ["TCP", "UDP"]
+                .map(|protocol| (Some(IntOrString::Int(port.into())), protocol.to_string()))
+        };
+        let ingress = egress_probe_ingress_policy("openshell", "in");
+        let egress = egress_probe_egress_policy("openshell", "out", "one");
+        // One policy selecting both roles would open the forbidden port under
+        // kube-router.
+        let selected = |policy: &NetworkPolicy| {
+            let selector = policy.spec.clone().unwrap().pod_selector.unwrap();
+            selector.match_labels.unwrap()
+        };
+        let mut supervisors = role_labels(SUPERVISOR_ROLE);
+        supervisors.insert(EGRESS_PROBE_LABEL.to_string(), "true".to_string());
+        assert_eq!(selected(&ingress), supervisors);
+        assert_eq!(selected(&egress), pair_role_labels("one", WORKLOAD_ROLE));
+
+        let ingress = ingress.spec.unwrap();
+        assert_eq!(ingress.policy_types, Some(vec!["Ingress".to_string()]));
+        let [rule] = <[_; 1]>::try_from(ingress.ingress.unwrap()).expect("one rule");
+        assert_eq!(
+            numbers(&rule.ports),
+            [both(ALLOWED_PORT), both(FORBIDDEN_PORT)].concat()
+        );
+        let egress = egress.spec.unwrap();
+        assert_eq!(egress.policy_types, Some(vec!["Egress".to_string()]));
+        let [rule] = <[_; 1]>::try_from(egress.egress.unwrap()).expect("one rule");
+        assert_eq!(numbers(&rule.ports), both(ALLOWED_PORT));
+        // Not the supervisor of another sandbox.
+        assert_eq!(
+            rule.to,
+            Some(vec![peer(pair_role_labels("one", SUPERVISOR_ROLE))])
+        );
     }
 
     #[test]

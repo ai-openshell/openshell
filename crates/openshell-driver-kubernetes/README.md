@@ -121,7 +121,64 @@ supervisor Pod identities. Supervisors have normal egress for gateway, DNS,
 and policy-approved upstream connections unless an operator policy restricts
 them. The cluster CNI must enforce ingress and egress `NetworkPolicy` for every
 sandbox namespace. Kubernetes accepts policy objects without confirming
-enforcement, so operators must verify CNI support before running sandboxes.
+enforcement, so a dedicated supervisor checks it before each launch.
+
+### Egress check
+
+The driver passes the supervisor Pod's own IP as `--egress-probe-ip`. After
+boundary confirmation, and for a warm runtime after its claim, the supervisor
+opens ports 5504 and 5505 there, over TCP and UDP. The sandbox runtime, which
+shares the workload's Pod network, then tries both ports until the supervisor
+has an answer. Two policies set up the check:
+
+- `openshell-sandbox-egress-probe` admits both ports at the namespace's
+  supervisors in one rule. An answer from 5504 therefore shows that this policy
+  does not block 5505 either. It selects only supervisors with the label
+  `openshell.ai/egress-probe`, so it changes nothing for supervisors that do not
+  run the check.
+- `os-egress-probe-<sandbox-id>` lets one sandbox's workload reach only 5504,
+  and only on its own supervisor. Its egress policy is then all that can block
+  5505. The Sandbox resource owns this policy.
+
+They are two policies because kube-router, the k3s default, applies every rule
+of a policy to each Pod it selects, whatever the direction. One policy that
+selected both Pods would open 5505.
+
+The supervisor starts the workload only if 5504 answers and 5505 does not over
+at least one protocol, and neither protocol still looks open. A refused packet
+is proof. Silence must repeat, because a lost packet looks the same. A service
+mesh captures TCP inside the Pod, so UDP decides there. A node firewall that
+passes only TCP leaves the decision to TCP.
+
+After 30 seconds without that proof, the supervisor exits and the driver
+publishes `Ready=False` with one of these reasons. The time covers CNIs that
+apply policies after a Pod starts.
+
+| Reason | Exit status | Cause |
+| --- | --- | --- |
+| `NetworkPolicyNotEnforced` | 79 | Port 5505 answered. |
+| `NetworkPolicyUnverified` | 80 | Neither protocol gave a clear answer, or the sandbox runtime predates the check. |
+
+A supervisor image that predates the check rejects the argument and exits, so
+the workload does not start either. A warm spare that an older gateway prepared
+is not claimed.
+
+A pass is evidence for the tested path. It does not show that no other policy
+opens egress to addresses outside the cluster, and it is wrong if something else,
+such as a node firewall, blocks 5505 but not 5504. The driver restores or
+validates both policies right before it releases the Pods or activates a warm
+claim, but it does not watch them. Whoever can edit them can also open workload
+egress after the check, which does not repeat.
+
+With `verify_network_policy = false`, the driver creates neither policy and
+starts supervisors without the argument. It logs a warning when it starts, and
+the sandboxes carry the condition `NetworkPolicyVerified=False`. The setting
+applies from the next start of each sandbox, and changes the warm pool
+fingerprint, so spares are replaced.
+
+The check covers the Pod's primary IP family and not workload ingress. Shared
+supervisors do not run it, so their sandboxes carry the condition
+`NetworkPolicyVerified=Unknown`.
 
 ### Control connection direction
 
@@ -193,11 +250,12 @@ container again from gateway config, so a sandbox created by an older gateway
 starts with the current sandbox runtime image. The shared network fence
 remains for the lifetime of the namespace.
 
-Kubernetes policies are additive, and the API does not attest that the CNI
-enforces them. Keep sandbox namespaces administrative: untrusted principals
-must not create permissive policies, create Pods, read bootstrap Secrets, or
-spoof the OpenShell role labels. Exact supervisor-to-sandbox authorization is
-still enforced by TLS, JWT claims, session generation, and recorded Pod UIDs.
+Kubernetes policies are additive, and the egress check notices a permissive one
+only at launch and only if it opens egress to the supervisor.
+Keep sandbox namespaces administrative: untrusted principals must not create
+permissive policies, create Pods, read bootstrap Secrets, or spoof the OpenShell
+role labels. Exact supervisor-to-sandbox authorization is still enforced by TLS,
+JWT claims, session generation, and recorded Pod UIDs.
 
 ### Prepared runtime bootstrap
 

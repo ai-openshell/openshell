@@ -138,6 +138,12 @@ pub struct OwnerRecord {
     pub resource_version: u64,
 }
 
+/// Whether a session of ownership term `term` can serve a launch whose first
+/// term is `launch`. An unknown term, as in records of older gateways, can.
+pub fn serves_launch(term: Option<CredentialEpoch>, launch: Option<CredentialEpoch>) -> bool {
+    term.zip(launch).is_none_or(|(term, launch)| term >= launch)
+}
+
 impl OwnerRecord {
     /// True while the record's last update is within `ttl`.
     pub fn is_fresh(&self, ttl: Duration) -> bool {

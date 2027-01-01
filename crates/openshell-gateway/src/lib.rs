@@ -281,6 +281,7 @@ fn kubernetes_config(
         )
         .map_err(openshell_core::Error::config)?;
     config.sandbox_runtime.app_listener.common = context.app_listener_config();
+    config.sandbox_runtime.supervisor_metrics_port = context.supervisor_metrics_port();
     config.sandbox_runtime_image = prefer_environment(
         config.sandbox_runtime_image,
         std::env::var(openshell_core::config::SANDBOX_RUNTIME_IMAGE_ENV).ok(),

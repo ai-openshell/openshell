@@ -107,33 +107,41 @@ mod lifecycle_reconciliation {
 
     // Availability reads run concurrently. Match pending responses by path
     // rather than assuming tokio::join! polls its branches in a fixed order.
-    fn read_only_driver(steps: Vec<KubeTestStep>) -> ScriptedDriver {
+    fn path_matched_driver(steps: Vec<KubeTestStep>) -> ScriptedDriver {
+        use http_body_util::BodyExt as _;
         let steps = Arc::new(std::sync::Mutex::new(VecDeque::from(steps)));
-        let pending = steps.clone();
+        let bodies = Arc::<std::sync::Mutex<Vec<_>>>::default();
+        let (pending, sent) = (steps.clone(), bodies.clone());
         let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
-            let pending = pending.clone();
+            let (pending, sent) = (pending.clone(), sent.clone());
             async move {
-                assert_eq!(
-                    request.method(),
-                    http::Method::GET,
-                    "reconciliation must preserve the replacement"
-                );
+                let (request, body) = request.into_parts();
+                let body = body.collect().await.unwrap().to_bytes();
+                if !body.is_empty() {
+                    let body = serde_json::from_slice(&body).unwrap();
+                    sent.lock().unwrap().push(body);
+                }
                 let mut pending = pending.lock().unwrap();
                 let index = pending
                     .iter()
                     .position(|(method, path, _)| {
-                        request.method() == method && request.uri().path() == *path
+                        request.method == method && request.uri.path() == *path
                     })
-                    .unwrap_or_else(|| panic!("unexpected read {}", request.uri().path()));
+                    .unwrap_or_else(|| {
+                        panic!("unexpected {} {}", request.method, request.uri.path())
+                    });
                 let (_, _, response) = pending.remove(index).unwrap();
                 Ok::<_, std::convert::Infallible>(response)
             }
         });
-        (
-            test_driver(Client::new(service, "openshell")),
-            steps,
-            Arc::default(),
-        )
+        let driver = test_driver(Client::new(service, "openshell"));
+        (driver, steps, bodies)
+    }
+
+    /// Reconciliation must preserve a replacement, so any write fails.
+    fn read_only_driver(steps: Vec<KubeTestStep>) -> ScriptedDriver {
+        assert!(steps.iter().all(|(method, ..)| method == http::Method::GET));
+        path_matched_driver(steps)
     }
 
     fn test_driver(client: Client) -> KubernetesComputeDriver {
@@ -649,6 +657,65 @@ mod lifecycle_reconciliation {
                 driver.reconcile_sandbox_runtime_resources().await;
                 assert!(steps.lock().unwrap().is_empty());
             }
+        }
+    }
+
+    // The bootstrap of a restart can end before its supervisor refuses it. The
+    // sandbox then keeps the reason, and is suspended later, never deleted.
+    #[tokio::test]
+    async fn a_refused_restart_goes_back_to_its_bootstrap() {
+        const SUPERVISOR: &str = "/api/v1/namespaces/openshell/pods/os-supervisor-sandbox-1";
+        const SANDBOX: &str =
+            "/apis/agents.x-k8s.io/v1beta1/namespaces/openshell/sandboxes/sandbox-cr";
+        let version = SANDBOX_VERSION_V1BETA1;
+        // A service mesh proxy can keep the supervisor Pod running.
+        for pod_phase in ["Failed", "Running"] {
+            let mut object = restarted_snapshot(version);
+            let annotations = object["metadata"]["annotations"].as_object_mut().unwrap();
+            annotations.remove(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING);
+            for (key, uid) in [
+                (ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID, "workload-uid"),
+                (ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID, "supervisor-uid"),
+            ] {
+                annotations.insert(key.to_string(), serde_json::json!(uid));
+            }
+            let found = |body| kube_test_response(http::StatusCode::OK, body);
+            let mut supervisor = ended_supervisor_pod_json(EGRESS_PROBE_ARGUMENT, 79);
+            supervisor["status"]["phase"] = serde_json::json!(pod_phase);
+            let mut dependencies = released_restart_dependencies();
+            // The availability reads the fence and the boundary Service again.
+            let availability = dependencies.split_off(5);
+            dependencies.truncate(4);
+            let patched = found(object.clone());
+            let mut steps = vec![listed(version, object.clone()), refreshed(version, object)];
+            steps.extend(dependencies);
+            steps.push((
+                http::Method::GET,
+                "/api/v1/namespaces/openshell/pods/sandbox-cr",
+                found(serde_json::json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "sandbox-cr", "uid": "workload-uid"}
+                })),
+            ));
+            // Its generation, its presence, its availability, and its refusal.
+            for _ in 0..4 {
+                steps.push((http::Method::GET, SUPERVISOR, found(supervisor.clone())));
+            }
+            steps.extend(availability);
+            steps.push((http::Method::PATCH, SANDBOX, patched));
+            let (driver, steps, bodies) = path_matched_driver(steps);
+            driver.sandbox_api_version.set(version).unwrap();
+            driver.reconcile_sandbox_runtime_resources().await;
+            assert!(steps.lock().unwrap().is_empty());
+            let annotations = &bodies.lock().unwrap()[0]["metadata"]["annotations"];
+            assert_eq!(
+                annotations[ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING],
+                "true"
+            );
+            assert_eq!(
+                annotations[ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION],
+                "restart"
+            );
         }
     }
 

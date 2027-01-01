@@ -88,6 +88,7 @@ message RequestEnvelope {
     ReadProcessEvents read_process_events = 27;
     ReadLogMirror read_log_mirror = 28;
     WriteLogMirror write_log_mirror = 29;
+    ObserveEgress observe_egress = 30;
   }
 }
 message ResponseEnvelope {
@@ -112,6 +113,7 @@ message ResponseEnvelope {
     ProcessEvents process_events = 27;
     LogMirror log_mirror = 28;
     LogMirrorWritten log_mirror_written = 29;
+    EgressObserved egress_observed = 30;
   }
 }
 // Read-only image-policy discovery, permitted before attachment.
@@ -213,6 +215,15 @@ message ReadProcessEvents {
   bool wait = 2;
 }
 
+// Read-only: try ports 5504 and 5505 of the supervisor once from the workload's
+// network, over TCP and UDP. The workload's network policy allows only 5504, so
+// an answer from 5505 shows that nothing enforces the policy. Send this only to
+// a runtime advertising openshell.sandbox.egress-observation, after Confirm and
+// before StartAgent.
+message ObserveEgress {
+  string supervisor_ip = 1;
+}
+
 // No image policy is yaml absent with invalid=false. invalid=true reports an
 // unreadable or invalid image policy; it must not be treated as missing.
 message ImagePolicy {
@@ -249,6 +260,23 @@ message ExecStarted {
   bool pty = 2;
 }
 message Resized {}
+// What ObserveEgress saw over each protocol. Either one can be UNKNOWN on a
+// healthy network, for example TCP behind a service-mesh proxy.
+message EgressObserved {
+  EgressPath tcp = 1;
+  EgressPath udp = 2;
+}
+enum EgressPath {
+  EGRESS_PATH_UNSPECIFIED = 0;
+  // The allowed port did not answer, so nothing follows about the other.
+  EGRESS_PATH_UNKNOWN = 1;
+  // Only the allowed port answered.
+  EGRESS_PATH_SILENT = 2;
+  // The allowed port answered, and the network refused the forbidden one.
+  EGRESS_PATH_REFUSED = 3;
+  // The forbidden port answered.
+  EGRESS_PATH_OPEN = 4;
+}
 // lost counts events after the requested sequence that the runtime no longer
 // retains.
 message ProcessEvents {

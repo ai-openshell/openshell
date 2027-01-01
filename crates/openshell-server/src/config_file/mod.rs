@@ -1361,6 +1361,14 @@ fn deserialize_supervisor_metrics_collector<'de, D: serde::Deserializer<'de>>(
 }
 
 impl SupervisorMetricsFileConfig {
+    /// The configured scrape port. Port 0 disables it or lets the OS choose.
+    pub(crate) fn listener_port(&self) -> Option<u16> {
+        let port = self
+            .bind_address
+            .map_or(self.port, |address| address.port());
+        (port != 0).then_some(port)
+    }
+
     pub(crate) fn launch_settings(&self) -> Option<SupervisorMetrics> {
         (self.bind_address.is_some() || self.port != 0 || self.otlp.is_some()).then(|| {
             SupervisorMetrics {

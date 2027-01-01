@@ -41,6 +41,7 @@ use crate::boundary_protocol::{
     SandboxRuntimeDescriptor, SandboxTlsClientConfig, SandboxTransport, SignalWire, decode_frame,
     encode_frame, read_stream_frame, validate_resource_claims, write_stream_frame,
 };
+use crate::egress_probe::EgressObservation;
 use crate::mediation::{self, DnsQueryWire, MediationFrame, MediationFrameKind};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1765,6 +1766,7 @@ struct BoundaryClient {
     backend_supports_suspend: AtomicBool,
     backend_supports_process_events: AtomicBool,
     backend_supports_log_mirror: AtomicBool,
+    backend_supports_egress_observation: AtomicBool,
     supervisor_instance_id: crate::boundary_protocol::SupervisorInstanceId,
     sandbox_bearer: openshell_core::jwt::SessionBearerTokenSlot,
     attach_request_timeout: Duration,
@@ -1974,6 +1976,7 @@ impl BoundaryClient {
             backend_supports_suspend: AtomicBool::new(false),
             backend_supports_process_events: AtomicBool::new(false),
             backend_supports_log_mirror: AtomicBool::new(false),
+            backend_supports_egress_observation: AtomicBool::new(false),
             supervisor_instance_id: crate::boundary_protocol::SupervisorInstanceId::new(),
             sandbox_bearer,
             attach_request_timeout: ATTACH_REQUEST_TIMEOUT,
@@ -2818,20 +2821,47 @@ impl BoundaryClient {
         }
         self.backend_supports_suspend
             .store(supports_suspend, Ordering::Release);
-        self.backend_supports_log_mirror.store(
+        let advertises = |name: &str| {
             backend
                 .supported_capabilities
                 .iter()
-                .any(|capability| capability == crate::isolation_protocol::LOG_MIRROR_CAPABILITY),
+                .any(|capability| capability == name)
+        };
+        self.backend_supports_log_mirror.store(
+            advertises(crate::isolation_protocol::LOG_MIRROR_CAPABILITY),
             Ordering::Release,
         );
         self.backend_supports_process_events.store(
-            backend.supported_capabilities.iter().any(|capability| {
-                capability == crate::isolation_protocol::PROCESS_EVENTS_CAPABILITY
-            }),
+            advertises(crate::isolation_protocol::PROCESS_EVENTS_CAPABILITY),
+            Ordering::Release,
+        );
+        self.backend_supports_egress_observation.store(
+            advertises(crate::isolation_protocol::EGRESS_OBSERVATION_CAPABILITY),
             Ordering::Release,
         );
         Ok(())
+    }
+
+    async fn observe_egress(
+        &self,
+        supervisor_ip: std::net::IpAddr,
+    ) -> Result<EgressObservation, BackendError> {
+        if !self
+            .backend_supports_egress_observation
+            .load(Ordering::Acquire)
+        {
+            return Err(BackendError::Unsupported(format!(
+                "sandbox runtime does not advertise {}",
+                crate::isolation_protocol::EGRESS_OBSERVATION_CAPABILITY
+            )));
+        }
+        let response = self
+            .call_idempotent(Request::ObserveEgress { supervisor_ip })
+            .await?;
+        let Response::EgressObserved { observation } = response else {
+            return Err(unexpected_response("egress_observed", &response));
+        };
+        Ok(observation)
     }
 
     /// Ask the backend to freeze and fence this generation. A single attempt:
@@ -3213,6 +3243,20 @@ impl ConfirmedBoundary {
     /// Return the record carried by this confirmed state.
     pub fn confirmation(&self) -> &BoundaryConfirmation {
         &self.confirmation
+    }
+
+    /// Try the supervisor's egress probe ports once from the workload's
+    /// network.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Unsupported`] when the runtime predates the
+    /// request.
+    pub async fn observe_egress(
+        &self,
+        supervisor_ip: std::net::IpAddr,
+    ) -> Result<EgressObservation, BackendError> {
+        self.boundary.client.observe_egress(supervisor_ip).await
     }
 
     /// Consume confirmation and advance to the sole launch-capable state.
@@ -3622,6 +3666,50 @@ mod tests {
         server.abort();
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn egress_is_observed_only_through_a_runtime_that_serves_it() {
+        let supervisor_ip = std::net::IpAddr::from([127, 69, 17, 20]);
+        let _listener = crate::egress_probe::EgressProbeListener::open(supervisor_ip)
+            .await
+            .unwrap();
+        let certificate = test_certificate();
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = BoundaryClient::new(
+            tls_runtime_descriptor(control.local_addr().unwrap(), certificate.client_tls),
+            test_bearer(&"a".repeat(32)),
+        );
+        let server = tokio::spawn(async move {
+            let (stream, _) = control.accept().await.unwrap();
+            let stream = tokio_rustls::TlsAcceptor::from(certificate.server_config)
+                .accept(stream)
+                .await
+                .unwrap();
+            serve_test_grpc(Box::new(stream), "a".repeat(32)).await;
+        });
+        client.grpc_channel().await.unwrap();
+        let observation = client.observe_egress(supervisor_ip).await.unwrap();
+        assert_eq!(observation.udp, crate::egress_probe::EgressPath::Open);
+        server.abort();
+
+        let mut legacy = crate::isolation_protocol::metadata("legacy/runtime");
+        legacy.supported_capabilities.retain(|capability| {
+            capability != crate::isolation_protocol::EGRESS_OBSERVATION_CAPABILITY
+        });
+        let backend = TestIsolationBackend {
+            metadata: Some(legacy),
+            ..TestIsolationBackend::default()
+        };
+        let (client, server) = isolation_control_client(backend, None).await;
+        client.grpc_channel().await.unwrap();
+        let result = client.observe_egress(supervisor_ip).await;
+        assert!(
+            matches!(result, Err(BackendError::Unsupported(_))),
+            "{result:?}"
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn process_events_are_read_only_from_a_runtime_that_serves_them() {
         let (client, server) =
@@ -3987,6 +4075,9 @@ mod tests {
                             Request::AcceptNetwork => Response::Error {
                                 kind: crate::boundary_protocol::BoundaryErrorKind::Unavailable,
                                 message: "no pending network request".to_string(),
+                            },
+                            Request::ObserveEgress { supervisor_ip } => Response::EgressObserved {
+                                observation: crate::egress_probe::observe(supervisor_ip).await,
                             },
                             Request::ReadProcessEvents { .. } => Response::ProcessEvents {
                                 events: Vec::new(),

@@ -13,7 +13,8 @@ Your cluster MUST use a CNI that enforces Kubernetes `NetworkPolicy` for both
 ingress and egress in every sandbox namespace. OpenShell creates the policies,
 but Kubernetes accepts them even when no CNI enforces them. Without enforcement,
 sandbox workloads may reach the network directly and bypass supervisor policy.
-Verify CNI support before installing OpenShell.
+Verify CNI support before installing OpenShell. See
+[NetworkPolicy enforcement](#networkpolicy-enforcement).
 </Warning>
 
 ![OpenShell on Kubernetes: the gateway provisions a Sandbox resource, separate supervisor and workload Pods, a boundary Service, NetworkPolicy, and a workspace PVC.](../images/openshell-kubernetes-runtime.svg)
@@ -39,11 +40,86 @@ Make sure the following are in place before you install.
 | Prerequisite | Required | Notes |
 |---|---|---|
 | Kubernetes cluster with RBAC enabled | Yes | Minimum tested version is 1.33. Older cluster versions are untested. |
-| CNI that enforces ingress and egress `NetworkPolicy` in sandbox namespaces | Yes | Verify enforcement on your cluster. |
+| CNI that enforces ingress and egress `NetworkPolicy` in sandbox namespaces | Yes | Some managed clusters, including Amazon EKS, don't enforce it by default. Refer to [NetworkPolicy enforcement](#networkpolicy-enforcement). |
 | Helm 3.x | Yes | No additional notes. |
 | Agent Sandbox controller and CRDs | Yes | Install before the OpenShell chart. Refer to [Install Agent Sandbox](#install-agent-sandbox). |
 | cert-manager | No | Refer to [Managing Certificates](/kubernetes/managing-certificates). Use cert-manager only if you prefer it over the built-in PKI job. |
 | Kubernetes Gateway API | No | Refer to [Ingress](/kubernetes/ingress). Use it only for external access without port-forwarding. |
+
+### NetworkPolicy enforcement
+
+A dedicated supervisor, the default, checks enforcement before it starts an
+agent. It opens ports 5504 and 5505 for the time of the check. The workload
+Pod's `NetworkPolicy` allows only 5504, so the Pod must reach 5504 and must not
+reach 5505. Otherwise the agent doesn't start, and the sandbox reports
+`Ready=False` with one of these reasons:
+
+| Reason | Meaning | Fix |
+|---|---|---|
+| `NetworkPolicyNotEnforced` | The Pod still reached port 5505 after 30 seconds. | Enable enforcement in your CNI, or remove a `NetworkPolicy` that allows this egress. |
+| `NetworkPolicyUnverified` | The check had no clear result. | Read the supervisor Pod's log. Allow ports 5504 and 5505 between nodes, and use gateway, supervisor, and sandbox images from the same release. |
+
+After the fix, create the sandbox again, or stop and start an existing one.
+OpenShell removes a new sandbox that fails this way after
+`runtime_bootstrap_grace_seconds`, 300 seconds by default. The gateway log keeps
+the reason.
+
+The check uses TCP and UDP, and either is enough. In a service mesh such as
+Istio, only UDP gives a result, so node firewalls must allow it.
+
+<Warning>
+If a node firewall filters traffic between nodes, allow both ports. If it allows
+5504 and blocks 5505, the check passes even when the CNI enforces nothing.
+</Warning>
+
+The check has limits:
+
+- It runs once per start, so it doesn't notice a later change to the cluster.
+- It covers egress over the Pod's primary IP family. It doesn't cover ingress
+  or the second family of a dual-stack cluster.
+- It shows that the CNI enforces policies, not that no other `NetworkPolicy`
+  opens egress to addresses outside the cluster.
+- Shared supervisors don't run it. Their sandboxes report the condition
+  `NetworkPolicyVerified=Unknown`. Verify enforcement yourself.
+
+#### Turn off the check
+
+If you can't enable enforcement yet, set `verify_network_policy` to `false` in
+the Helm values:
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    verify_network_policy: false
+```
+
+<Warning>
+Without enforcement, an agent can bypass its supervisor and reach any network
+address. OpenShell network policies then don't protect you.
+</Warning>
+
+The setting applies the next time each sandbox starts. The gateway logs a
+warning at startup, and each sandbox that starts without the check reports the
+condition `NetworkPolicyVerified=False`.
+
+#### Amazon EKS
+
+The Amazon VPC CNI doesn't enforce `NetworkPolicy` until you
+[enable it](https://docs.aws.amazon.com/eks/latest/userguide/cni-network-policy-configure.html).
+For the managed add-on, set this configuration value:
+
+```json
+{ "enableNetworkPolicy": "true" }
+```
+
+EKS Auto Mode uses
+[different settings](https://docs.aws.amazon.com/eks/latest/userguide/auto-net-pol.html).
+
+By default, a new Pod's traffic is allowed until its policies are applied. To
+start Pods with all traffic denied instead, set
+`NETWORK_POLICY_ENFORCING_MODE=strict` in the `aws-node` container. Strict mode
+applies to every Pod in the cluster that uses the VPC CNI, so each of them,
+including CoreDNS, then needs policies for the traffic it depends on.
 
 ## Install Agent Sandbox
 

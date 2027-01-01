@@ -22,6 +22,7 @@ pub mod app_listener;
 pub mod backend_setup;
 mod config_runtime;
 mod denial_aggregator;
+pub mod egress_policy;
 mod endpoint_status;
 mod mechanistic_mapper;
 pub mod metrics;
@@ -971,6 +972,10 @@ pub struct SandboxInstanceConfig {
     /// attach: how long it keeps the workload frozen after losing this
     /// supervisor. `None` leaves the runtime default.
     pub supervisor_recovery_timeout_secs: Option<u32>,
+    /// This Pod's own IP, when a compute driver relies on the cluster network
+    /// to enforce the workload's egress policy. The workload then starts only
+    /// if the runtime cannot reach a port that the policy must block.
+    pub egress_probe_ip: Option<std::net::IpAddr>,
     /// OTLP collector for relayed agent traces; `None` keeps the relay
     /// inactive.
     pub otlp_agent_endpoint: Option<String>,
@@ -1145,6 +1150,7 @@ pub async fn run_sandbox_instance(
         proxy_tls,
         takeover,
         supervisor_recovery_timeout_secs,
+        egress_probe_ip,
         otlp_agent_endpoint,
         otlp_agent_protocol,
     } = config;
@@ -1498,6 +1504,10 @@ pub async fn run_sandbox_instance(
             .instrument(tracing::info_span!(parent: &startup, "supervisor.boundary.confirm"))
             .await
             .map_err(|error| miette::miette!(error.to_string()))?;
+        // A replacement that adopts a running workload is not launching one.
+        if let Some(pod_ip) = egress_probe_ip.filter(|_| !adopts_running_agent) {
+            egress_policy::require_enforced(pod_ip, || ready.observe_egress(pod_ip)).await?;
+        }
         info!(backend = %backend_name, "Isolation boundary enforcement confirmed");
         Ok::<_, miette::Report>(ready)
     });
@@ -4974,6 +4984,7 @@ mod tests {
             proxy_tls: openshell_supervisor_network::run::ProxyTlsFiles::default(),
             takeover: None,
             supervisor_recovery_timeout_secs: None,
+            egress_probe_ip: None,
             otlp_agent_endpoint: None,
             otlp_agent_protocol: openshell_core::sandbox_env::OtlpProtocol::Grpc,
         };

@@ -41,7 +41,8 @@ use crate::grpc::provider_readiness::ProviderReadinessEvidence;
 use crate::persistence::{ObjectId, ObjectWorkspace};
 use crate::supervisor_drain::{RelayStream, TrackedRelay};
 use crate::supervisor_owner::{
-    OWNER_TTL, OwnerError, OwnerGuard, SupervisorOwnerIndex, can_supersede, term_order,
+    OWNER_TTL, OwnerError, OwnerGuard, SupervisorOwnerIndex, can_supersede, serves_launch,
+    term_order,
 };
 
 const HEARTBEAT_INTERVAL_SECS: u32 = 15;
@@ -751,7 +752,21 @@ impl SupervisorSessionRegistry {
     }
 
     pub fn has_session(&self, sandbox_id: &str) -> bool {
-        self.sessions.lock().unwrap().contains_key(sandbox_id)
+        self.has_session_for_launch(sandbox_id, None)
+    }
+
+    /// Whether a session here can serve a launch whose first ownership term is
+    /// `launch`.
+    pub fn has_session_for_launch(
+        &self,
+        sandbox_id: &str,
+        launch: Option<CredentialEpoch>,
+    ) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(sandbox_id)
+            .is_some_and(|session| serves_launch(session.auth_epoch, launch))
     }
 
     pub fn terminal_delivery_finalized(&self, sandbox_id: &str) -> bool {

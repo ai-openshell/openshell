@@ -9,10 +9,10 @@ use std::path::Path;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::{
     CSIVolumeSource, Capabilities, ConfigMapVolumeSource, Container, EmptyDirVolumeSource, EnvVar,
-    KeyToPath, LocalObjectReference, Pod, PodSchedulingGate, PodSecurityContext, PodSpec, Probe,
-    ProjectedVolumeSource, Secret, SecretVolumeSource, SecurityContext, Service,
-    ServiceAccountTokenProjection, ServicePort, ServiceSpec, TCPSocketAction, Volume, VolumeMount,
-    VolumeProjection,
+    EnvVarSource, KeyToPath, LocalObjectReference, ObjectFieldSelector, Pod, PodSchedulingGate,
+    PodSecurityContext, PodSpec, Probe, ProjectedVolumeSource, Secret, SecretVolumeSource,
+    SecurityContext, Service, ServiceAccountTokenProjection, ServicePort, ServiceSpec,
+    TCPSocketAction, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
@@ -25,8 +25,8 @@ use crate::config::KubernetesControlConnection;
 #[cfg(test)]
 use crate::isolation::BOUNDARY_ROLE_LABEL;
 use crate::isolation::{
-    KubernetesSandboxRuntimeNetworkFence, KubernetesSandboxRuntimeNetworkFenceSpec,
-    boundary_service_role, runtime_control_policy,
+    EGRESS_PROBE_LABEL, KubernetesSandboxRuntimeNetworkFence,
+    KubernetesSandboxRuntimeNetworkFenceSpec, boundary_service_role, runtime_control_policy,
 };
 
 pub const SANDBOX_SECRET_COMPONENT: &str = "sandbox-bootstrap";
@@ -75,6 +75,16 @@ pub const ADDITIONAL_CA_MOUNT_PATH: &str = openshell_core::driver_utils::ADDITIO
 const ADDITIONAL_CA_KEY: &str = "ca.crt";
 pub const NAMESPACE_WORKLOAD_POLICY_NAME: &str = "openshell-sandbox-workloads";
 pub const NAMESPACE_SUPERVISOR_EGRESS_POLICY_NAME: &str = "openshell-sandbox-supervisors";
+pub const NAMESPACE_EGRESS_PROBE_POLICY_NAME: &str = "openshell-sandbox-egress-probe";
+/// Supervisor ports that the egress check opens for a moment at each launch.
+pub const EGRESS_PROBE_PORTS: [u16; 2] = [
+    openshell_sandbox_backend::egress_probe::ALLOWED_PORT,
+    openshell_sandbox_backend::egress_probe::FORBIDDEN_PORT,
+];
+/// Makes a dedicated supervisor check workload egress before it starts the
+/// workload. An argument, not a variable, so that a supervisor too old to check
+/// exits instead of ignoring it.
+pub const EGRESS_PROBE_ARGUMENT: &str = "--egress-probe-ip=$(OPENSHELL_EGRESS_PROBE_IP)";
 pub const SUPERVISOR_TERMINATION_GRACE_PERIOD_SECONDS: i64 = 30;
 
 /// Gateway CA material staged into the supervisor bootstrap Secret.
@@ -130,6 +140,8 @@ pub struct SandboxRuntimeNames {
     pub control_policy: String,
     /// Per-sandbox egress allowance to the gateway's shared supervisor.
     pub shared_control_policy: String,
+    /// Per-sandbox egress allowance used only by the egress check.
+    pub egress_probe_policy: String,
     pub supervisor_pod: String,
     pub workload_policy: String,
     pub supervisor_policy: String,
@@ -147,6 +159,7 @@ impl SandboxRuntimeNames {
             supervisor_service: format!("os-supervisor-{suffix}"),
             control_policy: format!("os-control-{suffix}"),
             shared_control_policy: format!("os-shared-control-{suffix}"),
+            egress_probe_policy: format!("os-egress-probe-{suffix}"),
             supervisor_pod: format!("os-supervisor-{suffix}"),
             workload_policy: NAMESPACE_WORKLOAD_POLICY_NAME.to_string(),
             supervisor_policy: NAMESPACE_SUPERVISOR_EGRESS_POLICY_NAME.to_string(),
@@ -301,6 +314,37 @@ pub fn control_policy(
     policy
 }
 
+/// The policies behind this sandbox's egress check: one for all supervisors in
+/// the namespace, and one owned by the Sandbox resource.
+#[must_use]
+pub fn egress_probe_policies(
+    namespace: &str,
+    names: &SandboxRuntimeNames,
+    sandbox_id: &str,
+    owner: OwnerReference,
+) -> [NetworkPolicy; 2] {
+    const COMPONENT: &str = "sandbox-egress-probe";
+    let mut ingress = crate::isolation::egress_probe_ingress_policy(
+        namespace,
+        NAMESPACE_EGRESS_PROBE_POLICY_NAME,
+    );
+    ingress.metadata.labels = Some(BTreeMap::from([
+        (
+            openshell_core::driver_utils::LABEL_MANAGED_BY.to_string(),
+            openshell_core::driver_utils::LABEL_MANAGED_BY_VALUE.to_string(),
+        ),
+        ("openshell.ai/component".to_string(), COMPONENT.to_string()),
+    ]));
+    let mut egress = crate::isolation::egress_probe_egress_policy(
+        namespace,
+        &names.egress_probe_policy,
+        &pair_label_value(sandbox_id),
+    );
+    egress.metadata.owner_references = Some(vec![owner]);
+    egress.metadata.labels = Some(common_labels(sandbox_id, COMPONENT));
+    [ingress, egress]
+}
+
 /// Egress allowance from this sandbox's workload Pod to the shared supervisor.
 #[must_use]
 pub fn shared_control_policy(
@@ -332,6 +376,29 @@ pub fn with_runtime_class(mut pod: Pod, class: &str) -> Pod {
     if let Some(spec) = pod.spec.as_mut().filter(|_| !class.is_empty()) {
         spec.runtime_class_name = Some(class.to_string());
     }
+    pod
+}
+
+/// Make a dedicated supervisor Pod check workload egress before it starts the
+/// workload.
+#[must_use]
+pub fn with_egress_check(mut pod: Pod) -> Pod {
+    let labels = pod.metadata.labels.get_or_insert_default();
+    labels.insert(EGRESS_PROBE_LABEL.to_string(), "true".to_string());
+    let supervisor = &mut pod.spec.as_mut().expect("supervisor spec").containers[0];
+    supervisor.env.get_or_insert_default().push(EnvVar {
+        name: "OPENSHELL_EGRESS_PROBE_IP".to_string(),
+        value_from: Some(EnvVarSource {
+            field_ref: Some(ObjectFieldSelector {
+                api_version: Some("v1".to_string()),
+                field_path: "status.podIP".to_string(),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let command = supervisor.command.get_or_insert_default();
+    command.push(EGRESS_PROBE_ARGUMENT.to_string());
     pod
 }
 
@@ -1171,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_pod_carries_tracing_environment() {
+    fn supervisor_pod_carries_tracing_environment_and_its_own_ip() {
         const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
         let client_tls = SupervisorClientTls::Disabled;
         let pod = supervisor_pod(
@@ -1211,10 +1278,25 @@ mod tests {
             None,
         )
         .expect("render supervisor Pod");
-        let environment = pod.spec.expect("Pod spec").containers[0]
-            .env
-            .clone()
-            .unwrap_or_default()
+        let pod = with_egress_check(pod);
+        let container = pod.spec.expect("Pod spec").containers.remove(0);
+        // Kubernetes fills the argument in from the variable.
+        assert!(
+            container
+                .command
+                .unwrap()
+                .contains(&EGRESS_PROBE_ARGUMENT.to_string())
+        );
+        let environment = container.env.unwrap_or_default();
+        assert!(environment.iter().any(|variable| {
+            EGRESS_PROBE_ARGUMENT.ends_with(&format!("$({})", variable.name))
+                && variable
+                    .value_from
+                    .as_ref()
+                    .and_then(|source| source.field_ref.as_ref())
+                    .is_some_and(|field| field.field_path == "status.podIP")
+        }));
+        let environment = environment
             .into_iter()
             .map(|variable| (variable.name, variable.value.unwrap_or_default()))
             .collect::<BTreeMap<_, _>>();
