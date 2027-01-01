@@ -38,6 +38,9 @@ struct Args {
         default_value = "false"
     )]
     allow_driver_config_image_pull_secrets: bool,
+    /// Manage the supervisor allow-all egress `NetworkPolicy`.
+    #[arg(long, env = "OPENSHELL_CREATE_SUPERVISOR_ALLOW_ALL_EGRESS_POLICY", default_value_t = true, action = clap::ArgAction::Set)]
+    create_supervisor_allow_all_egress_policy: bool,
     /// Runtime bootstrap budget in seconds.
     #[arg(long, env = "OPENSHELL_RUNTIME_BOOTSTRAP_GRACE_SECONDS", default_value = "300",
         value_parser = clap::value_parser!(u64).range(1..=86_400))]
@@ -289,6 +292,8 @@ async fn main() -> Result<()> {
             shared_supervisor: None,
             allow_driver_config: args.admission_config_json.allow_driver_config,
             allow_driver_config_image_pull_secrets: args.allow_driver_config_image_pull_secrets,
+            create_supervisor_allow_all_egress_policy: args
+                .create_supervisor_allow_all_egress_policy,
             resource_admission: args.admission_config_json.resource_admission.clone(),
             workspace_mode: args.workspace_mode,
             gateway_id: args.gateway_id,

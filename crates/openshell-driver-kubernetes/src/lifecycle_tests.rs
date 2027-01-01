@@ -628,6 +628,32 @@ mod lifecycle_reconciliation {
     }
 
     #[tokio::test]
+    async fn restart_without_managed_supervisor_egress_still_checks_workload_fence() {
+        let version = SANDBOX_VERSION_V1BETA1;
+        let mut steps = vec![
+            listed(version, snapshot(version, None)),
+            refreshed(version, restarted_snapshot(version)),
+        ];
+        steps.extend(released_restart_dependencies().into_iter().filter(|(_, path, _)| {
+            !path.ends_with("/openshell-sandbox-supervisors")
+        }));
+        let (mut driver, steps, _) = read_only_driver(steps);
+        driver.config.create_supervisor_allow_all_egress_policy = false;
+        driver.sandbox_api_version.set(version).unwrap();
+        driver.reconcile_sandbox_runtime_resources().await;
+        assert!(steps.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn supervisor_egress_is_managed_unless_explicitly_disabled() {
+        let parse = |value| serde_json::from_value::<KubernetesComputeConfig>(value).unwrap();
+        assert!(parse(serde_json::json!({})).create_supervisor_allow_all_egress_policy);
+        assert!(!parse(serde_json::json!({
+            "create_supervisor_allow_all_egress_policy": false
+        })).create_supervisor_allow_all_egress_policy);
+    }
+
+    #[tokio::test]
     async fn stale_stop_snapshots_cannot_delete_a_restarted_supervisor() {
         for version in [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1] {
             for phase in [
