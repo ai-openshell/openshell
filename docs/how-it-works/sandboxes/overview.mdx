@@ -1255,6 +1255,16 @@ When a multi-sandbox delete fails for one entry, the CLI reports that sandbox's
 failure and continues with the remaining names. The command exits with an error
 after it attempts every requested deletion if any entry failed.
 
+### Recover Orphaned Sandbox Resources
+
+A gateway can stop after it accepts a delete but before its compute driver removes the workload. On the next start, the gateway re-issues the idempotent driver delete for every sandbox record left in `Deleting`. If the driver reports the compute already absent, the gateway removes the record. Otherwise the record disappears when the driver reports the deletion.
+
+A deployment that recreates its database between runs leaves no record at all. For that case, the gateway mints a stable instance ID once per gateway name in `$XDG_STATE_HOME/openshell/instances/<gateway-name>.id` (`~/.local/state` when the variable is unset). The ID survives database resets. The gateway passes it to its compute driver, and a driver that supports it stamps it as the `openshell.ai/gateway-id` label on the resources it creates. At startup, a single-replica gateway, such as one on SQLite, lists its driver's sandboxes and removes those that carry its own instance ID and have no sandbox record. Resources with a different instance ID, unlabeled resources, and resources with a record are left alone. Each confirmed reclaim emits an OCSF process removal event and increments `openshell_server_startup_gc_reclaimed_total`.
+
+The Kubernetes driver sets `openshell.ai/gateway-id` from the operator-configured `gateway_jwt.gateway_id` (default `openshell`) rather than the instance ID, so the startup sweep does not reclaim Kubernetes resources.
+
+A gateway that loses the instance-ID lock to another gateway with the same name, or that cannot write its state directory, runs with an ephemeral ID, so the resources it creates never match a later sweep. Those resources, and resources from a driver that does not stamp the label, need manual cleanup with the driver's own tools. Stop the gateway first, then remove the resources that carry its `openshell.ai/gateway-id` value.
+
 ## Sandbox Lifecycle
 
 Every sandbox moves through a defined set of phases:
