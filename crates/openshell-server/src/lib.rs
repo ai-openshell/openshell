@@ -1548,6 +1548,7 @@ pub(crate) async fn run_server(
         .await?;
     ssh_sessions::spawn_session_reaper(store.clone(), Duration::from_hours(1));
     supervisor_session::spawn_relay_reaper(state.clone(), Duration::from_secs(30));
+    supervisor_owner::spawn_orphan_cleanup(store.clone(), shutdown_rx.clone());
     grpc::service_advertisement::spawn_cleanup(state.clone(), shutdown_rx.clone());
     auth::service_session::spawn_cleanup(state.clone(), shutdown_rx.clone());
     grpc::mutation_replay::spawn_expiry_sweeper(state.clone(), shutdown_rx.clone());
