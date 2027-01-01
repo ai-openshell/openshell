@@ -82,6 +82,7 @@ fn spec(
         .unwrap(),
         child_env: HashMap::new(),
         protected_ports: Vec::new(),
+        gpu_requested: false,
     }
 }
 
