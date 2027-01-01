@@ -184,7 +184,17 @@ class BoundaryTests(unittest.TestCase):
             "ambiguity": None,
         }
 
+    def test_apply_requires_authorization(self):
+        snapshot = self.prepared()
+        report = apply(
+            snapshot, self.result(snapshot), api=self.api, trusted_actors=self.trusted
+        )
+        self.assertEqual(report["status"], "held")
+        self.assertFalse(self.api.writes)
+
     def apply(self, snapshot, result=None, **kwargs):
+        if "expected_preview" not in kwargs:
+            kwargs["authorize_current"] = True
         return apply(
             snapshot,
             self.result(snapshot) if result is None else result,
@@ -476,7 +486,7 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(self.api.labels, ["area:old"])
         self.assertFalse(any("rationale" in str(write) for write in self.api.writes))
 
-    def test_semantic_lifecycle_only_restricts_with_read_human_authority(self):
+    def test_review_request_requires_inspected_evidence_and_never_writes(self):
         self.api.collections["comments"] = [
             {
                 "id": 7,
@@ -485,15 +495,33 @@ class BoundaryTests(unittest.TestCase):
             }
         ]
         snapshot = self.prepared()
-        result = self.result(snapshot)
-        result["lifecycle"] = {
-            "disposition": "excluded",
-            "evidence": ["comment:7"],
-            "reason": "Recorded maintainer rejection.",
+        result = {
+            "request_human_review": {
+                "recommendation": "Confirm whether acceptance still stands.",
+                "evidence": ["comment:7"],
+                "reason": "Recorded maintainer rejection.",
+            }
         }
         self.assertEqual(self.apply(snapshot, result)["status"], "held")
         expand_evidence(snapshot, ["comment:7"], api=self.api)
-        self.assertEqual(self.apply(snapshot, result)["status"], "skipped")
+        report = self.apply(snapshot, result)
+        self.assertEqual(report["status"], "review_requested")
+        self.assertEqual(report["request_human_review"], result["request_human_review"])
+        self.assertEqual(report["preserve"], sorted(snapshot["existing_labels"]))
+        self.assertEqual(report["ordered_writes"], [])
+        for invalid in [
+            {**self.result(snapshot), **result},
+            {"lifecycle": {"disposition": "excluded"}},
+            *(
+                {"request_human_review": {**result["request_human_review"], key: value}}
+                for key, value in [
+                    ("reason", " "),
+                    ("recommendation", ""),
+                    ("evidence", []),
+                ]
+            ),
+        ]:
+            self.assertEqual(self.apply(snapshot, invalid)["status"], "held")
         snapshot["evidence_index"]["comment:7"]["actor_authority"]["role"] = "unknown"
         self.assertEqual(self.apply(snapshot, result)["status"], "stale")
         self.assertEqual(self.api.writes, [])
@@ -560,7 +588,7 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(self.apply(snapshot)["status"], "stale")
         self.assertEqual(self.api.writes, [])
 
-    def test_bot_write_permission_cannot_supply_human_lifecycle_interpretation(self):
+    def test_bot_write_permission_cannot_supply_human_decision_evidence(self):
         self.api.collections["comments"] = [
             {
                 "id": 7,
@@ -571,12 +599,13 @@ class BoundaryTests(unittest.TestCase):
         ]
         self.api.permissions["bot-writer"] = "write"
         snapshot = self.prepared()
-        result = self.result(snapshot)
         expand_evidence(snapshot, ["comment:7"], api=self.api)
-        result["lifecycle"] = {
-            "disposition": "excluded",
-            "evidence": ["comment:7"],
-            "reason": "Bot says reject",
+        result = {
+            "request_human_review": {
+                "recommendation": "Confirm whether acceptance still stands.",
+                "evidence": ["comment:7"],
+                "reason": "Bot says reject",
+            }
         }
         self.assertEqual(self.apply(snapshot, result)["status"], "held")
         self.assertEqual(self.api.writes, [])
@@ -717,6 +746,7 @@ class BoundaryTests(unittest.TestCase):
             snapshot,
             self.result(snapshot),
             api=app_api,
+            authorize_current=True,
             trusted_actors=self.trusted,
             executor="maintainer",
         )
@@ -937,7 +967,7 @@ class BoundaryTests(unittest.TestCase):
         self.assertIn("area:old", self.api.labels)
         self.assertIn("area:platform", self.api.labels)
 
-    def test_read_reviews_and_review_comments_can_restrict_lifecycle(self):
+    def test_review_request_can_cite_reviews_and_review_comments(self):
         for collection, identity in [
             ("reviews", "review:8"),
             ("review_comments", "review-comment:8"),
@@ -956,13 +986,16 @@ class BoundaryTests(unittest.TestCase):
                 snapshot = self.prepared()
                 self.assertFalse(snapshot["evidence_index"][identity]["inspected"])
                 expand_evidence(snapshot, [identity], api=self.api)
-                result = self.result(snapshot)
-                result["lifecycle"] = {
-                    "disposition": "excluded",
-                    "evidence": [identity],
-                    "reason": "Recorded maintainer disposition.",
+                result = {
+                    "request_human_review": {
+                        "recommendation": "Confirm whether acceptance still stands.",
+                        "evidence": [identity],
+                        "reason": "Recorded maintainer disposition.",
+                    }
                 }
-                self.assertEqual(self.apply(snapshot, result)["status"], "skipped")
+                self.assertEqual(
+                    self.apply(snapshot, result)["status"], "review_requested"
+                )
                 self.assertEqual(self.api.writes, [])
 
     def test_unread_irrelevant_review_does_not_hold_preview(self):
@@ -1201,6 +1234,7 @@ class BoundaryTests(unittest.TestCase):
         code = main(
             [
                 "apply",
+                "--authorize-current",
                 "--snapshot",
                 str(root / "packet" / "manifest.json"),
                 "--assessment",

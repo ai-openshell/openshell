@@ -321,53 +321,43 @@ def _fresh(snapshot, api):
         yield current
 
 
-def _lifecycle(snapshot, result):
-    result = copy.deepcopy(result)
-    interpretation = result.pop("lifecycle", None)
-    if interpretation is None:
-        return (result, None)
+def _human_review(snapshot, result):
+    request = result["request_human_review"]
     if (
-        not isinstance(interpretation, dict)
-        or set(interpretation) != {"disposition", "evidence", "reason"}
-        or interpretation["disposition"] not in {"hold", "excluded"}
-        or (not isinstance(interpretation["reason"], str))
-        or (not interpretation["reason"].strip())
-        or (not isinstance(interpretation["evidence"], list))
-        or (not interpretation["evidence"])
-    ):
-        return (
-            result,
-            _report(snapshot, "held", "Invalid restricting lifecycle interpretation"),
+        len(result) != 1
+        or not isinstance(request, dict)
+        or set(request) != {"reason", "evidence", "recommendation"}
+        or not all(
+            isinstance(request[k], str) and request[k].strip()
+            for k in ("reason", "recommendation")
         )
-    for identity in interpretation["evidence"]:
+        or not isinstance(request["evidence"], list)
+        or not request["evidence"]
+    ):
+        return _report(snapshot, "held", "Invalid human review request")
+    for identity in request["evidence"]:
         entry = (
             snapshot["evidence_index"].get(identity, {})
             if isinstance(identity, str)
             else {}
         )
-        authority = entry.get("actor_authority", {})
-        if (
-            not is_inspected_source(entry)
-            or entry.get("kind") not in {"comment", "review", "review_comment"}
-            or (entry.get("source_user") or {}).get("type") == "Bot"
-            or (authority.get("verified") is not True)
-            or (authority.get("role") not in {"author", "maintainer"})
-        ):
-            return (
-                result,
-                _report(
+        if not is_inspected_source(entry):
+            return _report(snapshot, "held", "Review requires inspected evidence")
+        if entry.get("kind") in {"comment", "review", "review_comment"}:
+            authority = entry.get("actor_authority", {})
+            if (
+                (entry.get("source_user") or {}).get("type") == "Bot"
+                or authority.get("verified") is not True
+                or authority.get("role") not in {"author", "maintainer"}
+            ):
+                return _report(
                     snapshot,
                     "held",
-                    "Lifecycle interpretation requires inspected recorded human author/maintainer evidence",
-                ),
-            )
-    mechanical = snapshot["eligibility"]["lifecycle"]
-    status = (
-        "skipped"
-        if mechanical == "excluded" or interpretation["disposition"] == "excluded"
-        else "held"
-    )
-    return (result, _report(snapshot, status, interpretation["reason"]))
+                    "Review statements require a verified human author or maintainer",
+                )
+    report = _report(snapshot, "review_requested")
+    report["request_human_review"] = request
+    return report
 
 
 def _mutation(snapshot, action, label, label_id, *, rationale=None, bookkeeping=False):
@@ -419,9 +409,8 @@ def _batch(operations):
 
 
 def _plan(snapshot, result, api, assessment, bookkeeping_label, executor):
-    result, restriction = _lifecycle(snapshot, result)
-    if restriction:
-        return restriction
+    if "request_human_review" in result:
+        return _human_review(snapshot, result)
     planning = copy.deepcopy(snapshot)
     assessment_only = bool(snapshot.get("assessment_only"))
     if assessment_only:
@@ -696,6 +685,7 @@ def apply(
     bookkeeping_label: str | None = DEFAULT_BOOKKEEPING_LABEL,
     assessment: dict | None = None,
     expected_preview: dict | None = None,
+    authorize_current: bool = False,
     executor: str | None = None,
 ) -> dict:
     """Recheck under a local lock, write once, then separately verify live facts."""
@@ -714,6 +704,12 @@ def apply(
             )
             if report["status"] != "preview":
                 return report
+            if (expected_preview is not None) == authorize_current:
+                return _report(
+                    snapshot,
+                    "held",
+                    "Choose a confirmed preview or authorize the current plan",
+                )
             if expected_preview is not None:
                 if (
                     not isinstance(expected_preview, dict)
@@ -906,7 +902,13 @@ def main(argv=None, *, api=None):
         if command in {"prepare", "apply"}:
             sub.add_argument("--trusted-actor", action="append", required=True)
         if command == "apply":
-            sub.add_argument("--expected-preview", type=Path)
+            authorization = sub.add_mutually_exclusive_group(required=True)
+            authorization.add_argument("--expected-preview", type=Path)
+            authorization.add_argument(
+                "--authorize-current",
+                action="store_true",
+                help="Authorize the freshly checked plan without a saved preview",
+            )
         if command == "prepare":
             sub.add_argument("--assessment-policy", type=Path)
     args = parser.parse_args(argv)
@@ -955,6 +957,7 @@ def main(argv=None, *, api=None):
                 options: dict = (
                     {
                         "trusted_actors": set(args.trusted_actor),
+                        "authorize_current": args.authorize_current,
                         "expected_preview": read(args.expected_preview)
                         if args.expected_preview
                         else None,
@@ -986,7 +989,7 @@ def main(argv=None, *, api=None):
             if status
             in {"ready", "preview", "applied", "no-op", "unchanged", "skipped"}
             else 2
-            if status in {"held", "prerequisite", "stale"}
+            if status in {"held", "prerequisite", "stale", "review_requested"}
             else 1
         )
     except Exception as exc:

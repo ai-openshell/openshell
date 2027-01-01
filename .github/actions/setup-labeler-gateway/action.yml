@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Set up labeler gateway
+description: Install a selected CLI release and authenticate to tools
+inputs:
+  version:
+    description: OpenShell release tag containing the agent launcher APIs
+    required: true
+  checksum:
+    description: Approved SHA-256 for the Linux CLI archive
+    required: true
+  client-id:
+    description: Dedicated tools service application
+    required: true
+  client-secret:
+    description: Service credential for gateway registration and login
+    required: true
+  issuer:
+    description: Entra OIDC issuer configured on tools
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@ae62891fec2bb8e7d6c99fc78c9fec3a63790f8d # v10.0.0
+      with:
+        version: "0.10.12"
+    - name: Install locked yq
+      shell: bash
+      run: |
+        set -euo pipefail
+        read -r version checksum < <(uv run --no-project python -c 'import tomllib; from pathlib import Path; tool=tomllib.loads(Path("mise.lock").read_text())["tools"]["yq"][0]; print(tool["version"], tool["platforms.linux-x64"]["checksum"].removeprefix("sha256:"))')
+        directory=$(mktemp -d)
+        gh release download "v$version" --repo mikefarah/yq --pattern yq_linux_amd64 --output "$directory/yq"
+        printf '%s  %s\n' "$checksum" "$directory/yq" | sha256sum --check
+        sudo install "$directory/yq" /usr/local/bin/yq
+    - name: Verify and install OpenShell
+      shell: bash
+      env:
+        CLI_VERSION: ${{ inputs.version }}
+        CLI_SHA256: ${{ inputs.checksum }}
+      run: |
+        set -euo pipefail
+        : "${CLI_VERSION:?Set LABELER_CLI_VERSION}"
+        directory=$(mktemp -d)
+        gh release download "$CLI_VERSION" --repo ai-openshell/openshell \
+          --pattern openshell-x86_64-unknown-linux-musl.tar.gz --dir "$directory"
+        [[ "$CLI_SHA256" =~ ^[0-9a-f]{64}$ ]]
+        printf '%s  %s\n' "$CLI_SHA256" "$directory/openshell-x86_64-unknown-linux-musl.tar.gz" | sha256sum --check
+        tar -xzf "$directory/openshell-x86_64-unknown-linux-musl.tar.gz" -C "$directory"
+        sudo install "$directory/openshell" /usr/local/bin/openshell
+    - name: Register and authenticate the tools gateway
+      shell: bash
+      env:
+        OIDC_CLIENT_ID: ${{ inputs.client-id }}
+        OIDC_ISSUER: ${{ inputs.issuer }}
+        OPENSHELL_OIDC_CLIENT_SECRET: ${{ inputs.client-secret }}
+      run: |
+        set -euo pipefail
+        : "${OIDC_ISSUER:?Set TOOLS_OIDC_ISSUER}"
+        : "${OPENSHELL_OIDC_CLIENT_SECRET:?Missing gateway service credential}"
+        openshell gateway add https://tools.sh.nvidia.com --name tools \
+          --oidc-issuer "$OIDC_ISSUER" \
+          --oidc-client-id "${OIDC_CLIENT_ID:?Set LABELER_OIDC_CLIENT_ID}"
+        openshell gateway login tools

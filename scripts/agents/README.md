@@ -92,8 +92,9 @@ Manifest paths support these prefixes:
    with its Docker or Podman image store. The image bakes the rendered payload
    into `/etc/openshell/agent-payload`.
 10. Resolve provider profile IDs by scanning `profile_paths` in order.
-11. Import each provider profile into the gateway. If an active profile already
-     exists, the launcher keeps going and uses it.
+11. Import each provider profile into the gateway. Foreground launches create
+    unique profiles from the manifest and reject collisions. Detached launches
+    reconcile existing profiles.
 12. Resolve provider credentials from host commands, JSON files, or literal
      manifest values.
 13. Create or update each provider instance and attach every selected provider
@@ -101,7 +102,10 @@ Manifest paths support these prefixes:
 14. Reuse or initialize refresh-backed provider credentials when declared by
      the manifest.
 15. Run `openshell sandbox create` from the resulting image reference, with the
-    runtime entrypoint persisted as the detached canonical main process.
+    runtime entrypoint as the canonical main process. Set `runtime.lifecycle: foreground` for
+    one-shot runs with generated names, isolated credentials and a terminal
+    JSON report followed by a matching result marker. Retained sandboxes
+    detach providers before cleanup. The default lifecycle is `detached`.
 16. Mark the sandbox ephemeral unless `--keep` was supplied, allowing the
     gateway to delete it after the canonical process exits.
 17. Apply manifest-declared settings to the new sandbox. The launcher never
@@ -258,3 +262,25 @@ Run it through the generic launcher:
   --gateway docker-dev \
   "Run gator on PR 1536 and keep watching until it closes or merges."
 ```
+
+### Optional launch credentials
+
+Manifest credentials default to `required: true`. Set `required: false` on a
+credential to skip an empty host value, for example when a provider accepts
+either an API key or an OAuth token. Nonempty optional values are exported and
+passed just like required credentials. Provider profiles declare their own
+credential requirements; the agent wrapper must check that an acceptable
+combination is available before launch. See the [labeler](../../.agents/agents/labeler/README.md).
+
+The `labeler` harness adapter runs deterministic Python orchestration once. Its
+JSON assignment carries runner arguments; the classifier inside that runner
+uses a manifest-selected classifier adapter. The standard supervisor records its result marker.
+
+The host launcher requires `yq` v4 and `uv`. `yq` converts YAML into JSON;
+`launcher.py` uses Python's standard library for validation, shell quoting,
+prompt rendering and image metadata. No Python YAML package is required.
+
+For deterministic agents with a classifier, the launcher forwards the manifest's
+`classifier` mapping as `OPENSHELL_AGENT_CLASSIFIER_CONFIG`. Providers with a
+`classifier_harness` selector are attached only for that classifier harness.
+This selection is independent of the outer runtime's `harness` configuration.

@@ -1,0 +1,11 @@
+*
+!Dockerfile
+!policy.yaml
+!run.py
+!bin/
+!bin/**
+!skills/
+!skills/**
+!prompts/
+!prompts/**
+**/__pycache__

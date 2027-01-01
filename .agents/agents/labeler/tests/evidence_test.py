@@ -17,6 +17,7 @@ from evidence import (
     preflight,
     prepare_snapshot,
 )
+from policy import _references
 from stale_closure import STALE_CLOSURE_MARKER
 
 REPO = "Owner/Repo"
@@ -446,9 +447,19 @@ class EvidenceTests(unittest.TestCase):
 
     def test_linked_issue_content_and_identity_are_snapshot_evidence(self):
         self.api = API(pull=True)
-        self.api.closing = [{"number": 8, "repository": {"nameWithOwner": REPO}}]
+        self.api.closing = [
+            {"number": 8, "repository": {"nameWithOwner": REPO}},
+            {"number": 10, "repository": {"nameWithOwner": "Other/Repo"}},
+        ]
+        self.api.fail = "repos/Other/Repo/"
         snapshot = self.prepare()
+        self.assertEqual(
+            snapshot["linked_closing_issues"][1],
+            {"repository": "Other/Repo", "number": 10, "expanded": False},
+        )
         self.assertEqual(snapshot["head"], "head-one")
+        self.assertFalse(_references(snapshot, ["issue:Other/Repo#10"]))
+        self.assertTrue(_references(snapshot, ["issue:Owner/Repo#8"]))
         self.assertEqual(snapshot["linked_closing_issues"][0]["item_id"], "linked-node")
         self.assertEqual(
             snapshot["evidence_index"]["issue:Owner/Repo#8"]["content"]["body"],

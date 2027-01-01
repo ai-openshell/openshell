@@ -1,111 +1,137 @@
-# One-item labeling runner
+# Labeler
 
-The labeler prepares one issue or PR, expands evidence through the shared helper,
-classifies it with CMA, and returns a validated preview. Explicitly authorized
-application uses the saved exact preview without reclassification. No automatic
-trigger or backlog execution is installed.
+The labeler prepares one accepted issue or PR, classifies through a tool-free
+classifier adapter, expands evidence as needed, and previews labels by default. Explicit `--apply` classifies and writes in one run.
+Deterministic code owns eligibility, validation, phased writes and checkpoints.
+It never provisions labels or posts comments.
 
-## Setup
+## Run
 
-Use a trusted POSIX checkout with `uv` and authenticated `gh`. Configure a
-trusted labeling identity with repository permissions. Provision canonical
-taxonomy/routing definitions and the approved `meta:labeler-checkpoint` label
-before corresponding applications; the runner never provisions repository labels.
-
-Provision a dedicated single-agent CMA configuration and an environment without
-preinstalled secrets. Pin a Sonnet configuration for initial observed runs.
-Configure `ANTHROPIC_API_KEY` in the invoking environment, never in evidence,
-arguments or committed files. The pinned version selects the model. The adapter
-disables tools, MCP servers and attached skills and supplies no GitHub credentials,
-repository mounts or vaults. Verify the saved configuration and CMA consumption
-on representative live runs before rollout; offline tests cannot establish them.
-
-## Invocation
-
-From the checkout root, preview one issue or PR number or same-repository URL:
+Use authenticated `gh`, `yq` v4, `uv` and OpenShell on the host. Configure the
+credentials required by the [selected classifier adapter](bin/classifier_adapters/README.md).
+The launcher imports the profiles in `providers/` and creates the credential
+providers in the selected workspace. Credentials stay out of arguments and images.
+Provision the canonical taxonomy and approved `meta:labeler-checkpoint` label
+before running. Configure trusted actor logins independently of item content.
 
 ```shell
-packet_dir=$(mktemp -d /tmp/openshell-label-run.XXXXXX)
-uv run --no-project .agents/agents/labeler/run.py 5411 \
-  --repo NVIDIA/OpenShell --output "$packet_dir" \
-  --trusted-actor "$label_actor" --executor "$label_actor" \
-  --agent-id agent_CONFIGURED_ID --agent-version 1 \
-  --environment-id env_CONFIGURED_ID --human
+export OPENSHELL_WORKSPACE=factory
+.agents/agents/labeler/run.sh 5406 --image quay.io/ai-openshell/factory/labeler@sha256:DIGEST -- \
+  --trusted-actor "$label_actor" --executor "$label_actor" --dry-run
 ```
 
-Ready work starts billable classification; preview performs no GitHub writes.
-Other preparation outcomes stop before creating an SDK client or session.
-Human `--force` bypasses only unchanged detection. `--request-preview` saves
-`request.json` without calling CMA or requiring an API key.
+Replace `DIGEST` with the published 64-character digest. `--gateway` overrides
+the default `tools` gateway; the workspace defaults to `factory`. Kubernetes
+requires `--image` or `--publish-image quay.io/ai-openshell/factory/labeler:TAG`.
+Manual callers and agents use this same entry point and the caller's `gh auth token`.
+Launcher options precede `--`; runner options follow it. `run.py --help` lists
+runner options. `--repo` defaults to `ai-openshell/openshell`.
 
-The entry point installs the pinned `anthropic` SDK through script metadata.
-Imports and offline tests need no SDK. It replaces the adapter's temporary CLI.
-The SDK owns request retries and pagination; the runner never retries a
-classification. `--help` lists the shared budget/deadline defaults.
-`--budget-cents` is the invocation ceiling, divided into equal integer session
-ceilings across `--max-rounds` (1–8, default four). It must allow at least one
-cent per round. Classification rounds share a deadline; SDK retries can extend
-individual requests beyond it.
+Preview is the default. Use `--dry-run` after `--` to classify and print the exact phased `gh api` commands,
+including stdin JSON, without applying labels. The commands describe the planned
+writes; normal application verifies additions before attempting removals. Never
+replay dry-run commands. For a human-confirmed plan use the
+[saved preview procedure](skills/label-issue/references/result-contract.md).
+The helper requires either `--expected-preview` or explicit `--authorize-current`.
+Pass `--apply` instead of `--dry-run` only to authorize a fresh plan in this run.
+`--force` bypasses unchanged detection only. Budget cents are divided across up
+to `--max-rounds` independent calls (default four), with one shared deadline.
+The manifest selects the classifier independently of the deterministic runtime:
 
-Review `preview.json`, including exact `mutation_requests`, ambiguity,
-prerequisites and bookkeeping. After authorizing this one-item application:
+```yaml
+classifier:
+  harness: claude-code
+  model: claude-sonnet-4-5-20250929
+```
+
+Change `classifier.model` in `agent.yaml` to use another model supported by the
+selected adapter. The launcher passes these settings into the sandbox at runtime,
+including when reusing a compatible image; a model-only change needs no rebuild.
+`run.py --model` overrides the manifest model for one run.
+
+The classifier receives trusted instructions, untrusted evidence, a result schema,
+a deadline and a cost limit. The runner only consumes a normalized proposal and
+execution reference. It never builds harness commands or parses harness output.
+Invalid or incomplete output fails without writes; shared validation owns label
+semantics. See the [adapter contract](bin/classifier_adapters/README.md) for adding
+a harness and its required packaging and provider configuration.
+
+## Images and workflows
+
+Publish the tooling image with the **Publish labeler image** workflow or:
 
 ```shell
-uv run --no-project .agents/agents/labeler/run.py 5411 \
-  --repo NVIDIA/OpenShell --output "$packet_dir" \
-  --trusted-actor "$label_actor" --executor "$label_actor" --apply --human
+scripts/agents/run.sh --agent labeler --build-only \
+  --publish-image quay.io/ai-openshell/factory/labeler:TAG
 ```
 
-Application needs no CMA IDs or API key. The shared helper rechecks eligibility,
-material, labels and events, binds the exact preview, verifies additions before
-removals, and independently verifies completion. A classification no-op can
-still need checkpoint bookkeeping. See the [command/result contract](skills/label-issue/references/result-contract.md).
+The shared launcher stages immutable runtime tooling into the image and publishes
+it. After verifying the release workflow on main, an administrator records the
+approved `sha256:…` in the repository variable `LABELER_IMAGE_DIGEST`.
+**Label one item** accepts only that digest in `quay.io/ai-openshell/factory/labeler`
+on main. Use a positive decimal item number without leading zeros. The manual
+and reusable entry points both invoke `.agents/agents/labeler/run.sh`.
+Preview gets a read-only job token. Setting `dry_run=false` **classifies again
+and immediately writes the new plan** with issue and pull request write access.
+Use the saved preview procedure above if the exact reviewed plan must be applied.
 
-## Evidence and reports
+The job uses `github-actions[bot]` as executor. Other workflows share that
+identity, so `--force` bypasses prior checkpoint reuse. Fresh eligibility,
+event and write verification still apply. The token is scoped to the repository.
+GraphQL policy limits mutation fields, but cannot constrain the target ID in
+variables. Only trusted operators may supply assignments, which can include
+`--apply`. Direct launches inherit the caller's token even in preview.
 
-Trusted instructions come from this agent's skill, result contract, migration
-policy and [expansion prompt](prompts/classify.md). Item content stays in the
-untrusted user message. The classifier may request evidence IDs; the helper
-expands them and the next round receives all delivered packets. Metadata never
-substitutes for inspected content. Failed expansion, deferred delivery and
-partial coverage remain explicit. The runner caps evidence input at 2 MiB;
-larger cases need local inspection.
+Review Readiness can add acceptance without dispatching a labeler run.
+Use **Label one item** explicitly. Automatic dispatch is tracked in #5276.
+Labels written with `GITHUB_TOKEN` can suppress downstream workflow events.
 
-Stdout is one JSON report. `--human` adds the shared summary and normalized
-ambiguity sentence to stderr. Never post labeling comments. Keep the output
-directory private: it holds evidence, proposals and exact payloads. Each fresh
-preparation needs an empty directory. `executions.json` records IDs before
-polling; `proposal-N.json`, `result.json`, `preview.json` and `applied.json`
-preserve review/application artifacts. Failures retain stage and execution
-references. Exit codes match the helper: 0 for success/skips, 2 for
-held/prerequisite/stale, 1 for error/partial.
+Deployment prerequisites:
 
-## Recovery and activation
+- Set `TOOLS_OIDC_ISSUER` and `LABELER_OIDC_CLIENT_ID` for a service application
+  accepted by the tools gateway. Configure `OPENSHELL_OIDC_CLIENT_SECRET` and
+  confirm the application can access `factory`.
+- Set `LABELER_CLI_VERSION` to a release tag and `LABELER_CLI_SHA256` to the
+  independently verified SHA-256 of its Linux x86_64 musl archive. Configure the
+  classifier credential secrets.
+- Grant `ai-openshell+openshell_release` write access to
+  `ai-openshell/factory/labeler` on Quay and allow the tools gateway to pull it.
+- Allow per-run profile and provider creation and deletion in `factory`.
+  The standalone workflow uses its job token. The deployed factory uses DeimoBot.
 
-On failure or interruption, the SDK adapter sends `user.interrupt`, waits for
-idle, and archives with a separate cleanup deadline. SDK retries can extend
-individual requests. Unconfirmed cleanup reports the session ID and warns that
-execution may continue. Successful sessions remain for review. An uncertain
-creation response may provide no ID; inspect CMA before starting another run.
-See the [session event API](https://platform.claude.com/docs/en/managed-agents/events-and-streaming).
+## Reports and recovery
 
-Honor shared-helper retry times. Stale inputs require fresh preparation and
-review; partial/uncertain writes require fresh reconciliation, never replay of
-saved requests. A candidate checkpoint alone is not completion.
+`run.py` emits the helper report followed by `OPENSHELL_AGENT_RESULT` for the
+shared supervisor. Dry runs also print commands. `--human` adds a concise stderr
+summary. Direct runs require a fresh `--output` directory, which retains evidence,
+proposals, execution status, and applied/preview reports. Keep it private.
+The launcher waits up to ten minutes for the report and terminal status.
+A blocked run exits 2. A partial write, failure or missing report fails the job.
+Profiles and credentials use fresh IDs on every launch. A collision fails closed.
+A timeout preserves partial output and requests sandbox deletion before cleanup.
+Without `--keep`, a failed launch retries sandbox deletion even after a terminal
+report. If deletion fails, the launcher attempts to detach temporary providers
+before deleting them. Check labels and confirm cleanup before retrying a failed
+or interrupted job.
+A hard kill can bypass cleanup. Detach any remaining providers, then remove
+the per-run providers and profiles identified in the launch log.
+With `--keep`, a confirmed terminal report preserves the sandbox, supervisor
+state and `/sandbox/labeler-run-*` artifacts even after a partial write or error.
+The launcher detaches and removes the providers. Without a confirmed report,
+it requests sandbox deletion before credential cleanup even with `--keep`.
 
-Use one coordinated executor per item. Local POSIX locking does not serialize
-different hosts. Automatic acceptance dispatch and coordination across entry
-points remain follow-up work; `bin/events.py` only selects future invocations.
-In particular, a `GITHUB_TOKEN` acceptance write needs an explicit dispatch
-hook, including drafts and independently of later reviewer-routing success.
-
-## Verification
+Fresh eligibility, material, labels and label events are checked before writes.
+Additions are verified before removals, and final facts independently verify the
+checkpoint. Stale inputs need a fresh run. Partial or uncertain writes need fresh
+reconciliation; do not replay saved requests. Honor retry timing in reports.
+Use one coordinated executor per item: local locks and workflow concurrency do
+not serialize different hosts or differently spelled item URLs.
 
 ```shell
 mise run test:labeling-agent
 ```
 
-Offline tests use the current shared helper with fake GitHub and SDK services.
-Live CMA configuration, representative previews and authorized applications
-remain pending, including legacy migration, missing evidence, unchanged skips,
-human force and partial failures.
+Offline tests cover local CLI completion, credential isolation, orchestration and
+shared-helper verification. Live gateway authentication, image pulls, provider
+injection, model correctness and authorized label application require the external
+prerequisites above.

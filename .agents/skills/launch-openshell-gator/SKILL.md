@@ -54,6 +54,8 @@ Use the repository root as the working directory for all commands. A dirty workt
 command -v openshell
 command -v gh
 command -v jq
+command -v yq
+command -v uv
 command -v ruby
 ```
 

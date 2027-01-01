@@ -43,7 +43,7 @@ uv run --no-project python .agents/agents/labeler/bin/reconciliation.py apply \
   --expected-preview "$packet_dir/preview.json" --human --output "$packet_dir/applied.json"
 ```
 
-`--expected-preview` binds exact requests and the configured executor; observed event actors must match. Apply verifies additions before removals, then checks final labels, events and fresh evidence. Stale inputs require preparation and classification again; report partial or uncertain writes without blind replay.
+Observed event actors must match the configured executor. Apply verifies additions before removals, then checks final labels, events and fresh evidence. Stale inputs require preparation and classification again; report partial or uncertain writes without blind replay.
 
 Use POSIX and one coordinated executor per item. Local `flock` does not coordinate machines; GitHub writes are non-atomic.
 
@@ -86,7 +86,13 @@ Copy the five identity fields from the manifest and supply the complete desired 
 
 Optional `removals` is a list of `{label, evidence, reason}` objects for malformed labels in the manifest's `malformed_classification_labels` allowlist. Cite `labels` and inspected content. Recognizable area/topic and retired labels reconcile from the desired set; explain consequential removals in the reasons.
 
-Optional `lifecycle` contains `{disposition, evidence, reason}`. A `hold` or `excluded` disposition requires inspected human statements with verified author/maintainer authority. It can be submitted without classification and only restricts eligibility.
+When a human decision is needed, return only a review request. For example, a maintainer comment may contradict the current acceptance label.
+
+```json
+{"request_human_review":{"reason":"The maintainer comment conflicts with state:accepted.","evidence":["comment:72"],"recommendation":"Confirm whether acceptance still stands."}}
+```
+
+Cite inspected evidence IDs. Cite comments or reviews only from verified human authors or maintainers. Never decide whether to accept, decline or hold an item. A review request ends classification with `review_requested` and preserves all labels, even on apply. The report records the request locally without contacting reviewers.
 
 ## Separately authorized assessment
 

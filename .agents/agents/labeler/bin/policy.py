@@ -92,6 +92,10 @@ def _references(snapshot, refs, *, observation=False):
         if r not in {"labels", "existing_labels"}
         and index[r].get("kind") not in {"labels", "reconciliation"}
         and not _membership_only(index[r])
+        and not (
+            index[r].get("kind") == "linked_issue"
+            and index[r]["content"].get("expanded") is False
+        )
     ]
     return bool(substantive) and (not observation or "labels" in refs)
 
@@ -344,6 +348,14 @@ def format_report(report: dict) -> str:
     ]
     for key in ("add", "remove", "preserve"):
         lines.append(f"{key.title()}: {', '.join(report.get(key, [])) or 'none'}")
+    if request := report.get("request_human_review"):
+        lines.extend(
+            [
+                f"Reason: {request['reason']}",
+                f"Evidence: {', '.join(request['evidence'])}",
+                f"Recommendation: {request['recommendation']}",
+            ]
+        )
     ambiguity = report.get("ambiguity")
     if ambiguity:
         chosen, other = ambiguity["chosen"], ambiguity["alternative"]

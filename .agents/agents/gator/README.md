@@ -212,7 +212,7 @@ review toward its native approving-review requirement.
 
 ## Tests
 
-The test suite requires Bash, Ruby, Node.js, jq, and ripgrep on the host. It mocks image, gateway, credential, and GitHub operations.
+The test suite requires Bash, Ruby 3.1+, Node.js, jq, ripgrep, uv, yq v4, GNU timeout and setsid on the host. It mocks image, gateway, credential, and GitHub operations.
 
 ```shell
 mise run test:gator
