@@ -84,6 +84,9 @@ pub struct SocketEntry {
     metadata: SocketMetadata,
     state: SocketState,
     retained_preconnect: Option<OwnedFd>,
+    /// Task whose notified `connect` committed the current relay connection.
+    /// See [`SocketEntry::record_relay_connect`].
+    relay_connect_task: Option<u32>,
 }
 
 impl SocketEntry {
@@ -124,7 +127,46 @@ impl SocketEntry {
             // should keep a listener alive after this transition.
             self.release_preconnect();
         }
+        self.relay_connect_task = None;
         self.state = state;
+    }
+
+    /// Record that the broker connected this socket to its relay for `tid`'s
+    /// notified `connect`.
+    ///
+    /// The seccomp listener does not use `WAIT_KILLABLE_RECV`, so a signal can
+    /// interrupt the notified syscall after the broker connected the shared
+    /// socket. The kernel then drops the notification and restarts `connect`
+    /// in the same task, and that restart is the same call: it must observe
+    /// the success the broker committed instead of `EISCONN`.
+    ///
+    /// The record is not cleared when the success reply is delivered.
+    /// `seccomp_do_user_notification` re-takes the notification lock after an
+    /// interrupted wait and goes to its restart path without checking whether
+    /// a reply arrived in the meantime, so a successful `SECCOMP_IOCTL_NOTIF_SEND`
+    /// does not prove the task saw the result. The record therefore lives
+    /// until it is consumed by one matching `connect` or the socket's state
+    /// changes. The cost is that a deliberate second `connect` from the same
+    /// task to the same peer reports success once instead of `EISCONN`; both
+    /// mean the socket is connected to that peer, and it connects nothing new.
+    pub fn record_relay_connect(&mut self, tid: u32) {
+        self.relay_connect_task = Some(tid);
+    }
+
+    /// Forget the recorded relay connect, e.g. because the relay failed.
+    pub fn clear_relay_connect(&mut self) {
+        self.relay_connect_task = None;
+    }
+
+    /// Consume the recorded relay connect when `tid` is the task that issued
+    /// it. Returns whether a record was consumed.
+    pub fn take_relay_connect(&mut self, tid: u32) -> bool {
+        if self.relay_connect_task == Some(tid) {
+            self.relay_connect_task = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Close the temporary source descriptor after a connection or listen commits.
@@ -281,6 +323,7 @@ impl SocketRegistry {
                 metadata: tentative.metadata,
                 state,
                 retained_preconnect: retain_source.then_some(tentative.source),
+                relay_connect_task: None,
             },
         );
         Ok(identity)
@@ -351,6 +394,14 @@ impl SocketRegistry {
             entry.validate_retained_identity()?;
         }
         Ok(Some(entry))
+    }
+
+    /// Look up a committed entry by its stable identity rather than through a
+    /// task's descriptor table, which the workload may have changed since.
+    pub fn get_mut(&mut self, identity: SocketIdentity) -> Option<&mut SocketEntry> {
+        self.entries
+            .get_mut(&identity.inode)
+            .filter(|entry| entry.identity == identity)
     }
 
     /// Remove metadata after descendant-FD collection proves no installed
