@@ -1711,7 +1711,8 @@ async fn a_recreated_launch_skips_bootstrap_epoch_spares() {
 }
 
 #[tokio::test]
-async fn changed_control_policy_version_retires_the_spare_before_launch_selection_continues() {
+async fn changed_shared_control_policy_version_retires_every_spare_before_launch_selection_continues()
+{
     for ready in [1, 2] {
         let state = Arc::new(Mutex::new(State::default()));
         let (driver, request, prepared) = Box::pin(ready_pool(state.clone(), ready)).await;
@@ -1736,10 +1737,17 @@ async fn changed_control_policy_version_retires_the_spare_before_launch_selectio
             .await
             .unwrap();
         let state = state.lock().unwrap();
-        assert!(state.retired.contains_key(&first.registration.route));
-        assert!(!state.claims.contains_key(&first.registration.route));
-        assert_eq!(selected.is_some(), ready == 2);
-        assert_eq!(state.cold_launches.len(), usize::from(ready == 1));
+        // The control allowance is a single namespace-wide policy that every
+        // spare bound by identity and version, like the namespace workload
+        // fence. Changing it retires all ready spares, so selection cannot
+        // continue to another prepared runtime and falls through to a cold
+        // launch.
+        for spare in &prepared[..ready] {
+            assert!(state.retired.contains_key(&spare.registration.route));
+            assert!(!state.claims.contains_key(&spare.registration.route));
+        }
+        assert!(selected.is_none());
+        assert_eq!(state.cold_launches.len(), 1);
     }
 }
 

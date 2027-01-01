@@ -365,11 +365,9 @@ impl KubernetesComputeDriver {
             let expected = shared_control_policy(
                 &resource.namespace,
                 &record.names(),
-                &record.physical_id(),
                 &target.namespace,
                 target.selector,
                 target.address.port(),
-                OwnerReference::default(),
             );
             validate_sandbox_runtime_fence(&control, &expected)?;
         }
