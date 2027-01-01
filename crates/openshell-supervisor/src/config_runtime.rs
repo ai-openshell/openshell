@@ -468,7 +468,7 @@ impl ConfigRuntime {
                         result.config_revision,
                         generation.clone(),
                     );
-                    let active_generation = ctx.engine.decision_generation(&generation);
+                    let active_generation = generation.decision_generation();
                     self.policy_generation = Some(generation);
                     let policy = result
                         .policy
@@ -1379,7 +1379,7 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
                         &status_sender,
                         PolicyStatusUpdate::initial_loaded(
                             &candidate,
-                            ctx.engine.decision_generation(generation),
+                            generation.decision_generation(),
                         ),
                     );
                     debug!(

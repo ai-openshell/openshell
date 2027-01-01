@@ -60,13 +60,10 @@ impl PolicyBackend for CedarOnlyEngine {
             .map(|result| result.is_some())
     }
     fn configuration_generation_guard(&self) -> Result<PolicyGenerationGuard> {
+        // The guard pins the middleware generation; Cedar decisions report
+        // Cedar's own generation.
         self.middleware()
-            .generation_guard(self.middleware().current_generation())
-    }
-    fn decision_generation(&self, _guard: &PolicyGenerationGuard) -> u64 {
-        // The configuration guard pins the middleware generation; Cedar
-        // decisions report Cedar's own generation.
-        PolicyBackend::current_generation(self)
+            .configuration_guard(|| PolicyBackend::current_generation(self))
     }
     fn binary_identity_required(&self) -> bool {
         true
