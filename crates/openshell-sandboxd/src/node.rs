@@ -30,6 +30,8 @@ use tracing::{info, warn};
 
 use crate::config::NodeConfig;
 use crate::ext4::Ext4Tools;
+use crate::fence_drops::FenceDropReporter;
+use crate::fence_events::{FenceFacts, InstanceFacts};
 use crate::image::{ImageCache, resolve_identity};
 use crate::network::{GuestNetwork, LiveFence, network_evidence_for};
 use crate::runtime::RuntimeDisk;
@@ -55,6 +57,9 @@ struct NodeState {
     /// Ruleset digest of the fence installed at startup.
     fence_baseline: Option<String>,
     active_boots: u32,
+    /// Attributes fence drops to instances; `None` when drop events are
+    /// disabled.
+    fence_drops: Option<FenceDropReporter>,
 }
 
 pub struct NodeManager {
@@ -79,6 +84,9 @@ pub struct NodeManager {
     before_reservation_persist: StdMutex<Option<Arc<Semaphore>>>,
     #[cfg(test)]
     before_prepare: StdMutex<Option<Arc<Semaphore>>>,
+    /// Test hook: every fence drop event emitted.
+    #[cfg(test)]
+    fence_events: StdMutex<Vec<openshell_ocsf::OcsfEvent>>,
 }
 
 fn internal(context: &str, error: impl std::fmt::Display) -> Status {
@@ -312,6 +320,11 @@ impl NodeManager {
                 revision: 0,
                 fence_baseline: None,
                 active_boots: 0,
+                fence_drops: config
+                    .network
+                    .drop_events
+                    .enabled
+                    .then(|| FenceDropReporter::new(config.network.drop_events.limits())),
             }),
             sandbox_locks: StdMutex::new(HashMap::new()),
             boots,
@@ -322,6 +335,8 @@ impl NodeManager {
             before_reservation_persist: StdMutex::new(None),
             #[cfg(test)]
             before_prepare: StdMutex::new(None),
+            #[cfg(test)]
+            fence_events: StdMutex::new(Vec::new()),
             config,
         });
         manager.reconcile_at_startup().await?;
@@ -765,6 +780,44 @@ impl NodeManager {
         !exited.is_empty()
     }
 
+    /// Emit attributed events for drops the fence counted since the last
+    /// verification. Drops are attributed to the instance holding the TAP,
+    /// read under the same state lock as the verification itself.
+    fn report_fence_drops(&self, state: &mut NodeState, live: &LiveFence) {
+        let instances = state
+            .sandboxes
+            .values()
+            .filter_map(|record| {
+                let instance = record
+                    .instance
+                    .as_ref()
+                    .filter(|instance| holds_resources(instance))?;
+                Some((
+                    instance.link.tap_device.clone(),
+                    InstanceFacts {
+                        instance_id: instance.instance_id.clone(),
+                        sandbox_id: record.sandbox_id.clone(),
+                        generation: instance.generation.clone(),
+                        link: instance.link.clone(),
+                    },
+                ))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let Some(reporter) = state.fence_drops.as_mut() else {
+            return;
+        };
+        let fence = FenceFacts {
+            node_name: self.config.node_name.clone(),
+            nft_table: self.network.table().to_string(),
+            ruleset_digest: live.ruleset_digest.clone(),
+        };
+        for event in reporter.observe(&fence, &live.drops, &instances, now_ms()) {
+            #[cfg(test)]
+            self.fence_events.lock().unwrap().push(event.clone());
+            openshell_ocsf::emit_ocsf_event(event);
+        }
+    }
+
     /// Verify the live fence; terminate every instance it no longer covers.
     async fn verify_fence(&self) -> bool {
         let mut state = self.state.lock().await;
@@ -772,6 +825,9 @@ impl NodeManager {
             return false;
         };
         let live = self.network.read().ok();
+        if let Some(live) = &live {
+            self.report_fence_drops(&mut state, live);
+        }
         let mut broken = Vec::new();
         for record in state.sandboxes.values() {
             let Some(instance) = &record.instance else {

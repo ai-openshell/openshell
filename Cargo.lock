@@ -5674,6 +5674,8 @@ dependencies = [
  "nix 0.29.0",
  "oci-client",
  "openshell-crypto",
+ "openshell-ocsf",
+ "openshell-ocsf-validate",
  "openshell-sandboxd-backend-firecracker",
  "openshell-sandboxd-backend-interface",
  "openshell-sandboxd-common",

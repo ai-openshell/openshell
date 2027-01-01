@@ -26,8 +26,13 @@
 //! per-instance bindings are verified separately). Evidence for an instance is
 //! produced only from that read-back, and the live table is re-verified before
 //! each boot and periodically while instances run.
+//!
+//! Every drop rule also counts the dropped packet per TAP in one of three
+//! dynamic sets (one per [`DropClass`]), so a drop can be attributed to the
+//! instance whose TAP it crossed. Those per-TAP counts are read from the same
+//! listing; like the bindings they are dynamic and stay out of the digest.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::Command;
 
@@ -46,6 +51,82 @@ pub enum FenceError {
     Disabled,
 }
 
+/// Which fence drop rule discarded traffic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DropClass {
+    /// Guest traffic whose source does not match its TAP's bound address.
+    Spoofed,
+    /// Guest traffic to anything but an allowed supervisor endpoint, or not
+    /// IPv4.
+    Egress,
+    /// Traffic toward a guest that the guest did not open.
+    Ingress,
+}
+
+impl DropClass {
+    pub const ALL: [Self; 3] = [Self::Spoofed, Self::Egress, Self::Ingress];
+
+    /// Short label used in events.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Spoofed => "spoofed",
+            Self::Egress => "egress",
+            Self::Ingress => "ingress",
+        }
+    }
+
+    /// The table-wide named counter of this class.
+    #[must_use]
+    pub const fn counter_name(self) -> &'static str {
+        match self {
+            Self::Spoofed => "spoofed_drop",
+            Self::Egress => "egress_drop",
+            Self::Ingress => "ingress_drop",
+        }
+    }
+
+    /// The dynamic set holding this class's per-TAP counters.
+    #[must_use]
+    pub const fn set_name(self) -> &'static str {
+        match self {
+            Self::Spoofed => "fence_drops_spoofed",
+            Self::Egress => "fence_drops_egress",
+            Self::Ingress => "fence_drops_ingress",
+        }
+    }
+
+    fn from_set_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|class| class.set_name() == name)
+    }
+
+    /// The interface the per-TAP counter keys on: the TAP traffic came from,
+    /// or for ingress the TAP it was headed to.
+    const fn interface_key(self) -> &'static str {
+        match self {
+            Self::Spoofed | Self::Egress => "iifname",
+            Self::Ingress => "oifname",
+        }
+    }
+
+    /// The statements that count and drop one packet of this class.
+    fn drop_statement(self) -> String {
+        format!(
+            "update @{} {{ {} counter }} counter name \"{}\" drop",
+            self.set_name(),
+            self.interface_key(),
+            self.counter_name()
+        )
+    }
+}
+
+/// Packets and bytes counted for one TAP and drop class.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DropCount {
+    pub packets: u64,
+    pub bytes: u64,
+}
+
 /// What the live table proves, read back from the kernel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveFence {
@@ -53,6 +134,10 @@ pub struct LiveFence {
     pub bindings: BTreeSet<(String, Ipv4Addr)>,
     pub egress_allow: BTreeSet<SocketAddr>,
     pub taps: BTreeSet<String>,
+    /// Cumulative drops per class and TAP since the TAP's counter was
+    /// created. A counter restarts at zero when the table is reinstalled, the
+    /// TAP is attached again, or an idle element times out.
+    pub drops: BTreeMap<(DropClass, String), DropCount>,
 }
 
 /// Node-level fence operations. Implemented with `ip` and `nft`; tests of the
@@ -117,6 +202,11 @@ pub fn network_evidence_for(
     })
 }
 
+/// How long an idle per-TAP drop counter lives. Detach removes a TAP's
+/// counters; the timeout only reclaims counters a missed detach left behind.
+/// Every counted packet restarts it.
+pub const DROP_ELEMENT_TIMEOUT: &str = "1h";
+
 /// Render the fence table.
 #[must_use]
 pub fn render_table(
@@ -155,27 +245,40 @@ pub fn render_table(
     } else {
         String::new()
     };
+    let drop_sets = DropClass::ALL.iter().fold(String::new(), |mut sets, class| {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            sets,
+            "set {} {{\n    type ifname\n    flags dynamic,timeout\n    timeout {DROP_ELEMENT_TIMEOUT}\n  }}",
+            class.set_name()
+        );
+        sets
+    });
+    let spoofed = DropClass::Spoofed.drop_statement();
+    let egress = DropClass::Egress.drop_statement();
+    let ingress = DropClass::Ingress.drop_statement();
     format!(
         "table inet {table} {{\n\
   set guest_bindings {{\n    type ifname . ipv4_addr\n    {binding_set}\n  }}\n\
   set supervisor_endpoints {{\n    type ipv4_addr . inet_service\n    {endpoint_set}\n  }}\n\
+{drop_sets}\
   counter spoofed_drop {{\n  }}\n\
   counter egress_drop {{\n  }}\n\
   counter ingress_drop {{\n  }}\n\
   chain guest_source {{\n\
-    meta nfproto != ipv4 counter name \"egress_drop\" drop\n\
-    iifname . ip saddr != @guest_bindings counter name \"spoofed_drop\" drop\n\
+    meta nfproto != ipv4 {egress}\n\
+    iifname . ip saddr != @guest_bindings {spoofed}\n\
   }}\n\
   chain prerouting {{\n    type filter hook prerouting priority raw - 10; policy accept;\n    iifname \"{TAP_PREFIX}*\" jump guest_source\n  }}\n\
   chain guest_egress {{\n\
-    meta nfproto != ipv4 counter name \"egress_drop\" drop\n\
-    iifname . ip saddr != @guest_bindings counter name \"spoofed_drop\" drop\n\
+    meta nfproto != ipv4 {egress}\n\
+    iifname . ip saddr != @guest_bindings {spoofed}\n\
     meta l4proto tcp ct original ip daddr . ct original proto-dst @supervisor_endpoints accept\n\
-    counter name \"egress_drop\" drop\n\
+    {egress}\n\
   }}\n\
   chain guest_ingress {{\n\
     ct state established,related accept\n\
-    counter name \"ingress_drop\" drop\n\
+    {ingress}\n\
   }}\n\
   chain input {{\n    type filter hook input priority filter - 10; policy accept;\n    iifname \"{TAP_PREFIX}*\" jump guest_egress\n  }}\n\
   chain forward {{\n    type filter hook forward priority filter - 10; policy accept;\n    iifname \"{TAP_PREFIX}*\" jump guest_egress\n    oifname \"{TAP_PREFIX}*\" jump guest_ingress\n  }}\n\
@@ -186,6 +289,9 @@ pub fn render_table(
 
 /// Reduce `nft -j list table` output to the fence's static structure: chains
 /// and rules without handles or counter values, plus the supervisor set.
+///
+/// Other sets contribute only their names: their elements (the per-instance
+/// bindings and per-TAP drop counters) change while instances run.
 /// Returns the canonical JSON and the parsed dynamic parts.
 pub fn normalize_listing(listing: &str, table: &str) -> Result<(Vec<u8>, LiveFence), FenceError> {
     let parsed: Value = serde_json::from_str(listing).map_err(|error| FenceError::Tool {
@@ -199,6 +305,7 @@ pub fn normalize_listing(listing: &str, table: &str) -> Result<(Vec<u8>, LiveFen
     let mut canonical = Vec::new();
     let mut bindings = BTreeSet::new();
     let mut egress_allow = BTreeSet::new();
+    let mut drops = BTreeMap::new();
     let mut saw_table = false;
     for item in items {
         let Some(object) = item.as_object() else {
@@ -239,7 +346,16 @@ pub fn normalize_listing(listing: &str, table: &str) -> Result<(Vec<u8>, LiveFen
                         "elem": egress_allow.iter().map(ToString::to_string).collect::<Vec<_>>(),
                     }));
                 }
-                other => canonical.push(serde_json::json!({"set": other})),
+                other => {
+                    if let Some(class) = DropClass::from_set_name(other) {
+                        for element in &elements {
+                            if let Some((tap, count)) = drop_element(element) {
+                                drops.insert((class, tap), count);
+                            }
+                        }
+                    }
+                    canonical.push(serde_json::json!({"set": other}));
+                }
             }
             continue;
         }
@@ -270,6 +386,22 @@ pub fn normalize_listing(listing: &str, table: &str) -> Result<(Vec<u8>, LiveFen
             bindings,
             egress_allow,
             taps: BTreeSet::new(),
+            drops,
+        },
+    ))
+}
+
+/// One per-TAP drop counter element: `{"elem": {"val": "<tap>", "counter":
+/// {"packets": n, "bytes": m}, ...}}`.
+fn drop_element(element: &Value) -> Option<(String, DropCount)> {
+    let element = element.get("elem")?;
+    let tap = element.get("val")?.as_str()?.to_string();
+    let counter = element.get("counter")?;
+    Some((
+        tap,
+        DropCount {
+            packets: counter.get("packets")?.as_u64()?,
+            bytes: counter.get("bytes")?.as_u64()?,
         },
     ))
 }
@@ -418,6 +550,23 @@ impl KernelNetwork {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
+    /// Remove `tap`'s per-TAP drop counters. Each class is a separate
+    /// transaction because deleting an absent element fails, and a TAP that
+    /// dropped nothing has none.
+    fn forget_drops(&self, tap: &str) {
+        for class in DropClass::ALL {
+            let _ = Self::run(
+                "nft",
+                Command::new(&self.nft).args(["-f", "-"]),
+                Some(&format!(
+                    "delete element inet {} {} {{ \"{tap}\" }}\n",
+                    self.table,
+                    class.set_name()
+                )),
+            );
+        }
+    }
+
     fn live_taps() -> BTreeSet<String> {
         std::fs::read_dir("/sys/class/net")
             .map(|entries| {
@@ -484,6 +633,8 @@ impl GuestNetwork for KernelNetwork {
             Command::new(&self.ip).args(["-batch", "-"]),
             Some(&batch),
         )?;
+        // A reused TAP name must not inherit an earlier instance's drop counts.
+        self.forget_drops(&link.tap_device);
         Self::run(
             "nft",
             Command::new(&self.nft).args(["-f", "-"]),
@@ -504,6 +655,7 @@ impl GuestNetwork for KernelNetwork {
                 self.table, link.tap_device, link.guest_ipv4
             )),
         );
+        self.forget_drops(&link.tap_device);
         if Self::live_taps().contains(&link.tap_device) {
             Self::run(
                 "ip",
@@ -572,11 +724,21 @@ mod tests {
         let table = render_table("openshell_sandboxd", &endpoints, true, &[link()]);
         assert!(table.contains("elements = { 10.96.0.10 . 7443 }"));
         assert!(table.contains("elements = { \"osnd0123456789\" . 10.239.0.2 }"));
-        assert!(
-            table.contains(
-                "iifname . ip saddr != @guest_bindings counter name \"spoofed_drop\" drop"
-            )
-        );
+        assert!(table.contains(
+            "iifname . ip saddr != @guest_bindings update @fence_drops_spoofed { iifname counter } counter name \"spoofed_drop\" drop"
+        ));
+        assert!(table.contains(
+            "update @fence_drops_ingress { oifname counter } counter name \"ingress_drop\" drop"
+        ));
+        for class in DropClass::ALL {
+            assert!(table.contains(&format!(
+                "set {} {{\n    type ifname\n    flags dynamic,timeout\n    timeout 1h\n  }}",
+                class.set_name()
+            )));
+        }
+        // Every drop in the table is counted per TAP as well as table-wide.
+        let drops = table.matches(" drop\n").count();
+        assert_eq!(drops, table.matches("update @fence_drops_").count());
         assert!(
             table.contains(
                 "ct original ip daddr . ct original proto-dst @supervisor_endpoints accept"
@@ -585,7 +747,8 @@ mod tests {
         // Both guest chains end in an unconditional drop.
         for chain in ["guest_egress", "guest_ingress"] {
             let body = table.split(&format!("chain {chain} {{")).nth(1).unwrap();
-            let body = body.split('}').next().unwrap();
+            // Drop statements carry `{ ... }`; the chain closes on its own line.
+            let body = body.split("\n}").next().unwrap();
             assert!(body.trim().lines().last().unwrap().trim().ends_with("drop"));
             assert!(!body.trim().lines().last().unwrap().contains("ct "));
         }
@@ -596,6 +759,29 @@ mod tests {
     }
 
     fn listing(counter_packets: u64, handle: u64, endpoint_port: u64) -> String {
+        listing_with_drops(counter_packets, handle, endpoint_port, &[])
+    }
+
+    /// A listing in the shape `nft -j list table` (nftables 1.0.9) gives,
+    /// with `drops` as per-TAP elements of the spoofed drop set.
+    fn listing_with_drops(
+        counter_packets: u64,
+        handle: u64,
+        endpoint_port: u64,
+        drops: &[(&str, u64)],
+    ) -> String {
+        let elements = drops
+            .iter()
+            .map(|(tap, packets)| {
+                serde_json::json!({"elem": {"val": tap, "expires": 3599,
+                    "counter": {"packets": packets, "bytes": packets * 84}}})
+            })
+            .collect::<Vec<_>>();
+        let mut drop_set = serde_json::json!({"family": "inet", "name": "fence_drops_spoofed", "table": "openshell_sandboxd",
+            "type": "ifname", "handle": handle, "size": 65535, "flags": ["timeout", "dynamic"], "timeout": 3600});
+        if !elements.is_empty() {
+            drop_set["elem"] = Value::Array(elements);
+        }
         serde_json::json!({"nftables": [
             {"metainfo": {"version": "1.0.9"}},
             {"table": {"family": "inet", "name": "openshell_sandboxd", "handle": handle}},
@@ -603,9 +789,13 @@ mod tests {
                 "elem": [{"concat": ["osnd0123456789", "10.239.0.2"]}]}},
             {"set": {"family": "inet", "name": "supervisor_endpoints", "table": "openshell_sandboxd", "type": ["ipv4_addr", "inet_service"], "handle": handle,
                 "elem": [{"concat": ["10.96.0.10", endpoint_port]}]}},
+            {"set": drop_set},
             {"chain": {"family": "inet", "table": "openshell_sandboxd", "name": "guest_egress", "handle": handle}},
             {"rule": {"family": "inet", "table": "openshell_sandboxd", "chain": "guest_egress", "handle": handle + 1,
-                "expr": [{"counter": {"packets": counter_packets, "bytes": counter_packets * 60}}, {"drop": null}]}}
+                "expr": [{"counter": {"packets": counter_packets, "bytes": counter_packets * 60}}, {"drop": null}]}},
+            {"rule": {"family": "inet", "table": "openshell_sandboxd", "chain": "guest_egress", "handle": handle + 2,
+                "expr": [{"set": {"op": "update", "elem": {"meta": {"key": "iifname"}}, "set": "@fence_drops_spoofed", "stmt": [{"counter": null}]}},
+                    {"counter": "spoofed_drop"}, {"drop": null}]}}
         ]})
         .to_string()
     }
@@ -642,6 +832,87 @@ mod tests {
     }
 
     #[test]
+    fn drop_counters_are_read_per_tap_and_stay_out_of_the_digest() {
+        let (_, empty) = normalize_listing(&listing(0, 5, 7443), "openshell_sandboxd").unwrap();
+        assert!(empty.drops.is_empty());
+        // Attach, drops, then detach: the digest never moves.
+        let (_, counted) = normalize_listing(
+            &listing_with_drops(0, 5, 7443, &[("osnd0123456789", 3), ("osnd9876543210", 1)]),
+            "openshell_sandboxd",
+        )
+        .unwrap();
+        assert_eq!(counted.ruleset_digest, empty.ruleset_digest);
+        assert_eq!(
+            counted
+                .drops
+                .get(&(DropClass::Spoofed, "osnd0123456789".to_string())),
+            Some(&DropCount {
+                packets: 3,
+                bytes: 252
+            })
+        );
+        assert_eq!(counted.drops.len(), 2);
+        let (_, detached) = normalize_listing(
+            &listing_with_drops(0, 5, 7443, &[("osnd9876543210", 1)]),
+            "openshell_sandboxd",
+        )
+        .unwrap();
+        assert_eq!(detached.ruleset_digest, empty.ruleset_digest);
+        assert_eq!(detached.drops.len(), 1);
+        // Malformed elements are ignored rather than failing the read.
+        let malformed = listing(0, 5, 7443).replace(
+            "\"type\":\"ifname\"",
+            "\"type\":\"ifname\",\"elem\":[\"osnd1\",{\"elem\":{\"val\":\"osnd2\"}}]",
+        );
+        let (_, parsed) = normalize_listing(&malformed, "openshell_sandboxd").unwrap();
+        assert!(parsed.drops.is_empty());
+        assert_eq!(parsed.ruleset_digest, empty.ruleset_digest);
+    }
+
+    /// Listings captured from nftables 1.0.9 with `render_table`'s fence
+    /// loaded and one TAP: before any drop, after the TAP dropped an
+    /// unsolicited packet toward its guest, and after detach removed the
+    /// TAP's counters.
+    #[test]
+    fn kernel_listings_keep_one_digest_across_counting_and_detach() {
+        let read = |listing: &str| normalize_listing(listing, "openshell_sandboxd").unwrap().1;
+        let before = read(include_str!("testdata/nft-fence-before.json"));
+        let after = read(include_str!("testdata/nft-fence-after.json"));
+        let detached = read(include_str!("testdata/nft-fence-detached.json"));
+        assert_eq!(before.ruleset_digest, after.ruleset_digest);
+        assert_eq!(before.ruleset_digest, detached.ruleset_digest);
+        assert!(before.drops.is_empty());
+        assert_eq!(
+            after.drops,
+            BTreeMap::from([(
+                (DropClass::Ingress, "osnd0123456789".to_string()),
+                DropCount {
+                    packets: 1,
+                    bytes: 84
+                }
+            )])
+        );
+        assert!(detached.drops.is_empty());
+        assert_eq!(
+            before.bindings,
+            BTreeSet::from([("osnd0123456789".to_string(), Ipv4Addr::new(10, 239, 0, 2))])
+        );
+    }
+
+    #[test]
+    fn rendered_drop_statements_match_the_listing_shape() {
+        assert_eq!(
+            DropClass::Egress.drop_statement(),
+            "update @fence_drops_egress { iifname counter } counter name \"egress_drop\" drop"
+        );
+        assert_eq!(
+            DropClass::from_set_name("fence_drops_ingress"),
+            Some(DropClass::Ingress)
+        );
+        assert_eq!(DropClass::from_set_name("guest_bindings"), None);
+    }
+
+    #[test]
     fn evidence_requires_binding_device_baseline_and_exact_endpoints() {
         let link = link();
         let endpoints: Vec<SocketAddr> = vec!["10.96.0.10:7443".parse().unwrap()];
@@ -650,6 +921,7 @@ mod tests {
             bindings: BTreeSet::from([(link.tap_device.clone(), link.guest_ipv4)]),
             egress_allow: endpoints.iter().copied().collect(),
             taps: BTreeSet::from([link.tap_device.clone()]),
+            drops: BTreeMap::new(),
         };
         let baseline = "b".repeat(64);
         let evidence = network_evidence_for(

@@ -180,6 +180,48 @@ Placement runs in memory over the scheduler's live node view
    authoritative; if a node refuses, placement falls through to the next ranked
    candidate.
 
+## Fence drop events
+
+Traffic the host network fence drops bypassed the supervisor path, so
+`openshell-sandboxd` reports it as OCSF events attributed to the instance.
+Every drop rule also counts the packet per TAP in one of three nftables sets
+(`fence_drops_spoofed`, `fence_drops_egress`, `fence_drops_ingress`). Each
+fence verification reads those counters and emits events for the drops since
+the previous one:
+
+- Network Activity [4001] (Refuse, Denied, Blocked) per instance and drop
+  class, with `device.uid` set to the instance id and `device.container`
+  naming the sandbox. The node, TAP, nft table, generation, ruleset digest,
+  drop class, packet and byte counts, window, and `suppressed_count` are under
+  `unmapped.fence_drop`.
+- Detection Finding [2004], correlated through `metadata.correlation_uid`,
+  for every spoofed-source report and for an instance's first egress drop in
+  each finding window.
+
+Events are written as JSON lines to standard output, with nothing else on it;
+plain logs stay on standard error. A cluster log collector can ship standard
+output as it would the supervisor's OCSF JSONL file.
+
+A noisy guest cannot flood the stream. Each instance reports with a token
+from its own bucket; withheld counts carry into its next report, and
+`suppressed_count` says how many reports were withheld, so no drop is lost.
+Each verification also has a node-wide event ceiling; reports over it are
+deferred behind one summary event. The first verification after a restart
+only records a baseline. Drops in the last verification interval before an
+instance's TAP is detached are not reported, because detach removes the TAP's
+counters.
+
+Settings, under `[network.drop_events]` in the `openshell-sandboxd`
+configuration:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Emit fence drop events |
+| `burst` | `5` | Reports one instance may make back to back |
+| `refill_seconds` | `60` | Time for an instance to earn one more report |
+| `finding_window_seconds` | `600` | At most one egress-bypass finding per instance per window |
+| `node_ceiling` | `256` | Events one verification may emit across the node |
+
 ## TODO
 
 - [x] **Local OCI image cache**: digest-addressed read-only ext4 disks shared
