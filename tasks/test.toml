@@ -121,8 +121,11 @@ run = [
   # Prove the facade contract without the default backend's compiled features.
   "cargo test -p openshell-crypto --no-default-features --test independent_backend",
   # Run the workspace once without openshell-server so we can run that crate
-  # with test-only helpers enabled.
-  "cargo test --workspace --exclude openshell-server --features experimental",
+  # with test-only helpers enabled. nextest runs each test in its own process,
+  # matching branch-checks.yml; plain `cargo test` shares one process per test
+  # binary and lets tests that install a process-global tracing subscriber
+  # (see #6904) collide with each other.
+  "cargo nextest run --config-file .config/nextest.toml --workspace --exclude openshell-server --features experimental",
   "cargo test -p openshell-server --features test-support,experimental",
   "cargo nextest run --config-file .config/nextest.toml --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml",
   "cargo nextest run --config-file .config/nextest.toml --manifest-path tests/testkit/Cargo.toml",
