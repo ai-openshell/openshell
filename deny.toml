@@ -171,8 +171,6 @@ wrappers = [
     "openshell-gateway-interceptors",
     "openshell-isolation-interface",
     "openshell-server",
-    "openshell-supervisor-network",
-    "openshell-supervisor-process",
     "p256",
     "p384",
     "p521",
