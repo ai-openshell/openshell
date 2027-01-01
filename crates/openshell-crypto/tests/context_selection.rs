@@ -74,6 +74,9 @@ impl CryptoBackend for TestBackend {
             stage => Ok(Box::new(FailingDigest(stage))),
         }
     }
+    fn sha1(&self, data: &[u8]) -> Result<[u8; 20], CryptoError> {
+        self.0.backend().sha1(data)
+    }
     fn seal(&self, _: &[u8; 32], _: &[u8], _: &[u8]) -> Result<Sealed, CryptoError> {
         Err(CryptoError::Random)
     }
