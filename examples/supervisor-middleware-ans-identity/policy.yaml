@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Sandbox policy for the ANS identity example. The smoke test renders the same
+# policy with the port the receiving service listens on for that run. This copy
+# shows the shape. The workload may POST /v1/tasks to the receiving service on
+# the gateway host, and the ANS middleware signs every such request. The
+# middleware denies a request it cannot sign, and on_error: fail_closed blocks
+# the request when the middleware is unreachable.
+version: 1
+
+network_middlewares:
+  ans-identity:
+    name: ANS identity
+    middleware: ans-identity-smoke
+    order: 100
+    on_error: fail_closed
+    endpoints:
+      include:
+        - host.openshell.internal
+    config:
+      mode: sign
+      identity: example-agent
+
+network_policies:
+  callee:
+    name: callee
+    endpoints:
+      - host: host.openshell.internal
+        port: 8443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow:
+              method: POST
+              path: /v1/tasks
+    binaries:
+      - path: /usr/bin/curl
