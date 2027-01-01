@@ -15,6 +15,7 @@ name = "openshell-driver-vault"
 path = "src/main.rs"
 
 [dependencies]
+# Backend selection is forwarded by the consuming binary; see [features] below.
 openshell-crypto = { workspace = true }
 openshell-core = { path = "../openshell-core", default-features = false }
 
@@ -38,6 +39,12 @@ rcgen = { workspace = true }
 tempfile = "3"
 tokio-rustls = { workspace = true }
 wiremock = "0.6"
+
+[features]
+## Forward the host binary's crypto backend selection to this driver.
+aws-lc = ["openshell-crypto/aws-lc"]
+default = ["aws-lc"]
+openssl = ["openshell-crypto/openssl"]
 
 [lints]
 workspace = true
