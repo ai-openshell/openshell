@@ -81,12 +81,41 @@ impl LocalDriver {
     }
 
     fn binary(self, plan: &LaunchPlan) -> Result<PathBuf> {
+        self.binary_in(plan.driver_dir.as_deref())
+    }
+
+    fn binary_in(self, driver_dir: Option<&Path>) -> Result<PathBuf> {
         let binary = self.binary_name();
         launcher::resolve_binary(
             &binary,
-            &launcher::driver_search_dirs(plan.driver_dir.as_deref()),
+            &launcher::driver_search_dirs(driver_dir),
             "set driver_dir in [openshell.gateway], install it in a conventional libexec path such as ~/.local/libexec/openshell, /usr/libexec/openshell, or /usr/local/libexec{,/openshell}, or place it next to the gateway binary",
         )
+    }
+
+    /// Whether the driver binary can be found, resolving `driver_dir` the way
+    /// [`Self::plan`] does but without logging its deprecation warning. A
+    /// `driver_dir` that is not a string is an error, not "uninstalled".
+    pub fn is_installed(
+        self,
+        table: &toml::map::Map<String, toml::Value>,
+        gateway_driver_dir: Option<&Path>,
+    ) -> Result<bool> {
+        let name = self.name;
+        let legacy_driver_dir = table
+            .get("driver_dir")
+            .map(|value| {
+                value.as_str().map(PathBuf::from).ok_or_else(|| {
+                    Error::config(format!(
+                        "[openshell.drivers.{name}].driver_dir must be a string"
+                    ))
+                })
+            })
+            .transpose()?;
+        let driver_dir = gateway_driver_dir
+            .map(Path::to_path_buf)
+            .or(legacy_driver_dir);
+        Ok(self.binary_in(driver_dir.as_deref()).is_ok())
     }
 
     /// Validate the table with the driver's own `preflight`, which contacts no
