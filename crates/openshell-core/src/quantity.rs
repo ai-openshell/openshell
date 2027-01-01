@@ -95,6 +95,11 @@ fn decimal(value: &str) -> Option<(Vec<u8>, i64)> {
     Some((digits, exponent))
 }
 
+/// Whether `value` is a nonnegative Kubernetes quantity.
+pub fn is_valid(value: &str) -> bool {
+    decimal(value).is_some()
+}
+
 /// Order two nonnegative quantities, or `None` when either does not parse.
 pub fn compare(left: &str, right: &str) -> Option<Ordering> {
     let (left, left_exponent) = decimal(left)?;

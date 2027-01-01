@@ -2141,22 +2141,22 @@ fn validate_template_resource_requests(resources: &SandboxResources) -> Result<(
         ("cpu", &resources.cpu_request, &resources.cpu),
         ("memory", &resources.memory_request, &resources.memory),
     ] {
-        if request.is_empty() || limit.is_empty() {
-            continue;
-        }
         // Kubernetes trims surrounding whitespace when it decodes a quantity.
-        match openshell_core::quantity::compare(request.trim(), limit.trim()) {
-            Some(std::cmp::Ordering::Greater) => {
+        for (kind, value) in [("request", request), ("limit", limit)] {
+            if !value.is_empty() && !openshell_core::quantity::is_valid(value.trim()) {
                 return Err(Status::invalid_argument(format!(
-                    "template {name} request {request} exceeds its limit {limit}"
+                    "template {name} {kind} {value:?} is not a valid quantity"
                 )));
             }
-            Some(_) => {}
-            None => {
-                return Err(Status::invalid_argument(format!(
-                    "template {name} request {request} or limit {limit} is not a valid quantity"
-                )));
-            }
+        }
+        if !request.is_empty()
+            && !limit.is_empty()
+            && openshell_core::quantity::compare(request.trim(), limit.trim())
+                == Some(std::cmp::Ordering::Greater)
+        {
+            return Err(Status::invalid_argument(format!(
+                "template {name} request {request} exceeds its limit {limit}"
+            )));
         }
     }
     Ok(())
@@ -6950,6 +6950,30 @@ mod tests {
     }
 
     #[test]
+    fn unpaired_template_quantities_must_parse() {
+        let validate = |resources: SandboxResources| {
+            validate_template_resource_requests(&resources)
+                .unwrap_err()
+                .message()
+                .to_string()
+        };
+        assert_eq!(
+            validate(SandboxResources {
+                memory_request: " ".to_string(),
+                ..Default::default()
+            }),
+            "template memory request \" \" is not a valid quantity"
+        );
+        assert_eq!(
+            validate(SandboxResources {
+                cpu: "abc".to_string(),
+                ..Default::default()
+            }),
+            "template cpu limit \"abc\" is not a valid quantity"
+        );
+    }
+
+    #[test]
     fn template_resource_requests_must_not_exceed_limits() {
         let validate = |cpu_request: &str, memory_request: &str| {
             validate_template_resource_requests(&SandboxResources {
@@ -6983,12 +7007,12 @@ mod tests {
             (
                 " ",
                 "",
-                "template cpu request   or limit 1 is not a valid quantity",
+                "template cpu request \" \" is not a valid quantity",
             ),
             (
                 "1x",
                 "",
-                "template cpu request 1x or limit 1 is not a valid quantity",
+                "template cpu request \"1x\" is not a valid quantity",
             ),
         ] {
             let err = validate(cpu_request, memory_request).unwrap_err();
