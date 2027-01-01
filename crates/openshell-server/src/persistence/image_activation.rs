@@ -1,14 +1,16 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Fail-closed deployment checks for sandbox updates and workspace secrets.
+//! Deployment checks for features requiring support on every live Gateway.
 //!
 //! These snapshots are not a durable fence or proof that old processes have
 //! stopped. Membership can expire, gateways need not advertise peer endpoints,
 //! and incompatible gateways can return after the check.
 
 use super::{ObjectRecord, PersistenceError, PersistenceResult, Store};
-use crate::gateway_members::{MEMBER_TTL, SANDBOX_UPDATE_PROTOCOL, WORKSPACE_SECRETS_PROTOCOL};
+use crate::gateway_members::{
+    CONDITIONAL_STOP_PROTOCOL, MEMBER_TTL, SANDBOX_UPDATE_PROTOCOL, WORKSPACE_SECRETS_PROTOCOL,
+};
 use openshell_core::time::now_ms;
 
 const MEMBER_OBJECT_TYPE: &str = "gateway_member";
@@ -40,13 +42,25 @@ impl Store {
     /// workspace secrets activation flag. `SQLite` relies on its single-gateway
     /// contract, and the snapshot is not a fence.
     pub async fn ensure_workspace_secrets_deployment_compatible(&self) -> PersistenceResult<()> {
+        self.check_deployment(&WORKSPACE_SECRETS_CAPABILITY).await
+    }
+
+    /// Admission check only. The durable pending marker guards against
+    /// independent rollback and membership changes after this check.
+    pub(crate) async fn ensure_conditional_stop_deployment_compatible(
+        &self,
+    ) -> PersistenceResult<()> {
+        self.check_deployment(&CONDITIONAL_STOP_CAPABILITY).await
+    }
+
+    async fn check_deployment(&self, capability: &MemberCapability) -> PersistenceResult<()> {
         let Self::Postgres(_) = self else {
             return Ok(());
         };
         let records = self
             .list_by_type(MEMBER_OBJECT_TYPE, MEMBER_LIMIT + 1, 0)
             .await?;
-        ensure_live_members_advertise(&records, now_ms(), &WORKSPACE_SECRETS_CAPABILITY)
+        ensure_live_members_advertise(&records, now_ms(), capability)
     }
 }
 
@@ -65,6 +79,14 @@ const SANDBOX_UPDATE_CAPABILITY: MemberCapability = MemberCapability {
     feature: "image-update",
     requirement: "sandbox updates require",
     protocol_label: "sandbox-update",
+};
+
+const CONDITIONAL_STOP_CAPABILITY: MemberCapability = MemberCapability {
+    field: "conditional_stop_protocol",
+    protocol: CONDITIONAL_STOP_PROTOCOL,
+    feature: "conditional-stop",
+    requirement: "conditional stops require",
+    protocol_label: "conditional-stop",
 };
 
 const WORKSPACE_SECRETS_CAPABILITY: MemberCapability = MemberCapability {
@@ -241,6 +263,21 @@ mod tests {
             ensure_live_members_compatible(&[record(b"legacy", 100)], 100 + ttl_ms - 1).is_err()
         );
         assert!(ensure_live_members_compatible(&[record(b"legacy", 200)], 100).is_err());
+    }
+
+    #[test]
+    fn conditional_stop_rejects_members_that_could_resume_an_unconditional_stop() {
+        let check = |payload: &[u8]| {
+            ensure_live_members_advertise(
+                &[record(payload, 100)],
+                100,
+                &CONDITIONAL_STOP_CAPABILITY,
+            )
+        };
+        assert!(check(br#"{"replica_id":"gw-0","conditional_stop_protocol":1}"#).is_ok());
+        assert!(check(br#"{"replica_id":"gw-0","sandbox_update_protocol":1}"#).is_err());
+        assert!(check(br#"{"replica_id":"gw-0","conditional_stop_protocol":0}"#).is_err());
+        assert!(check(br#"{"replica_id":"gw-0","conditional_stop_protocol":"1"}"#).is_err());
     }
 
     #[test]

@@ -263,8 +263,9 @@ mod tests {
     // and durable refresh rows share the JwtBearerScopePlacement enum.
     // Provisioning-event imports add a public-only relay operation.
     // SandboxResources adds CPU and memory requests 4 and 5; empty mirrors the limit.
+    // StopSandboxRequest.target adds a public precondition. No stored type changes.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "8b7500a803b2082b136b87eb5b03c3acaa8e034ee6f57c5443248f3c6ef32bf1";
+        "97d2d5972a3894ba80af9c01e4e3b294a2cb5ececdbc904645ad94556ffc9300";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     // Fields 119 and 120 pin the JWT audience and scope placement at configuration.
@@ -835,7 +836,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (378, 34),
+                (379, 34),
                 (105, 24),
                 (89, 24),
                 PUBLIC_RPC_SCHEMA_SHA256,

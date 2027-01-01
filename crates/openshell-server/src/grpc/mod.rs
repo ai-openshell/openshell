@@ -535,7 +535,10 @@ impl OpenShell for OpenShellService {
             let request = request.get_ref();
             mutation_audit::scoped(
                 request.workspace_scope.as_ref(),
-                [mutation_audit::requested("sandbox", &request.name)],
+                [mutation_audit::requested(
+                    "sandbox",
+                    request.target.as_ref().map_or(&request.name, |t| &t.name),
+                )],
             )
         };
         mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await

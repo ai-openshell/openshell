@@ -546,6 +546,7 @@ impl OpenShellClient {
         let response = self
             .unary(|mut grpc| {
                 let request = proto::StopSandboxRequest {
+                    target: None,
                     request_id: String::new(),
                     name: name.to_string(),
                     workspace_scope: Some(proto::workspace_selector("default")),
@@ -554,6 +555,15 @@ impl OpenShellClient {
             })
             .await?;
         sandbox_from_response(response.sandbox)
+    }
+
+    /// Stop only the observed process in the default workspace.
+    ///
+    /// See [`WorkspaceScopedClient::stop_sandbox_if_current`].
+    pub async fn stop_sandbox_if_current(&self, observed: &SandboxRef) -> Result<SandboxRef> {
+        self.workspace("default")
+            .stop_sandbox_if_current(observed)
+            .await
     }
 
     /// Start a stopped sandbox by name.
@@ -1678,10 +1688,29 @@ impl WorkspaceScopedClient {
             .client
             .unary(|mut grpc| {
                 let request = proto::StopSandboxRequest {
+                    target: None,
                     request_id: String::new(),
                     name: name.to_string(),
                     workspace_scope: Some(proto::workspace_selector(&self.workspace)),
                 };
+                async move { grpc.stop_sandbox(request).await }
+            })
+            .await?;
+        sandbox_from_response(response.sandbox)
+    }
+
+    /// Stop the sandbox only if the observed main process is still current.
+    ///
+    /// Pass the Ready snapshot that prompted the decision to stop. A restart,
+    /// a same-name replacement or a driver without conditional stop support
+    /// fails the precondition. Retrying a completed stop is safe. This method
+    /// never falls back to a stop by name.
+    pub async fn stop_sandbox_if_current(&self, observed: &SandboxRef) -> Result<SandboxRef> {
+        let request = conditional_stop_request(&self.workspace, observed)?;
+        let response = self
+            .client
+            .unary(|mut grpc| {
+                let request = request.clone();
                 async move { grpc.stop_sandbox(request).await }
             })
             .await?;
@@ -2029,6 +2058,35 @@ fn create_sandbox_from_template_request(
     }
 }
 
+fn conditional_stop_request(
+    workspace: &str,
+    observed: &SandboxRef,
+) -> Result<proto::StopSandboxRequest> {
+    if workspace.is_empty() || observed.workspace != workspace {
+        return Err(SdkError::invalid_config(
+            "sandbox observation must belong to the selected workspace",
+        ));
+    }
+    let process = observed
+        .main_process_instance_id
+        .as_deref()
+        .unwrap_or_default();
+    if observed.name.is_empty() || observed.id.is_empty() || process.is_empty() {
+        return Err(SdkError::invalid_config(
+            "conditional stop requires a sandbox and its main process identity",
+        ));
+    }
+    Ok(proto::StopSandboxRequest {
+        workspace_scope: Some(proto::workspace_selector(workspace)),
+        target: Some(proto::StopSandboxTarget {
+            name: observed.name.clone(),
+            sandbox_id: observed.id.clone(),
+            main_process_instance_id: process.to_owned(),
+        }),
+        ..Default::default()
+    })
+}
+
 fn sandbox_from_response(sandbox: Option<proto::Sandbox>) -> Result<SandboxRef> {
     sandbox
         .map(SandboxRef::from_proto)
@@ -2275,6 +2333,36 @@ mod tests {
     use std::sync::{Arc, RwLock};
     use std::time::{SystemTime, UNIX_EPOCH};
     use tonic::transport::Channel;
+
+    #[test]
+    fn conditional_stop_requires_an_observation_in_this_workspace() {
+        let mut sandbox = proto::Sandbox::default();
+        let meta = sandbox.metadata.get_or_insert_default();
+        meta.id = "id-1".into();
+        meta.name = "job".into();
+        meta.workspace = "team".into();
+        assert!(
+            conditional_stop_request("team", &SandboxRef::from_proto(sandbox.clone())).is_err()
+        );
+        sandbox
+            .status
+            .get_or_insert_default()
+            .main_process_instance_id = "first".into();
+        let observed = SandboxRef::from_proto(sandbox);
+        assert!(conditional_stop_request("other", &observed).is_err());
+
+        let request = conditional_stop_request("team", &observed).unwrap();
+        // Ignoring the new field must never turn this into a stop by name.
+        assert!(request.name.is_empty());
+        assert_eq!(
+            request.workspace_scope,
+            Some(proto::workspace_selector("team"))
+        );
+        let target = request.target.unwrap();
+        assert_eq!(target.name, "job");
+        assert_eq!(target.sandbox_id, "id-1");
+        assert_eq!(target.main_process_instance_id, "first");
+    }
 
     struct StubRefresher {
         calls: Arc<AtomicUsize>,

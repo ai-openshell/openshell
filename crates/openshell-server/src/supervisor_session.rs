@@ -798,11 +798,20 @@ impl SupervisorSessionRegistry {
     }
 
     pub fn is_current_session(&self, sandbox_id: &str, session_id: &str) -> bool {
+        self.current_registration(sandbox_id, session_id).0
+    }
+
+    pub(crate) fn current_registration(
+        &self,
+        sandbox_id: &str,
+        session_id: &str,
+    ) -> (bool, Option<CredentialEpoch>) {
         self.sessions
             .lock()
             .unwrap()
             .get(sandbox_id)
-            .is_some_and(|session| session.session_id == session_id)
+            .filter(|session| session.session_id == session_id)
+            .map_or((false, None), |s| (true, s.auth_epoch))
     }
 
     /// Bind the authenticated hello's installation capability to its session.
@@ -2677,7 +2686,7 @@ async fn accept_supervisor_session(setup: SessionSetup) -> Result<(), Status> {
     // reaches Ready.
     if let Err(err) = state
         .compute
-        .supervisor_session_connected(&sandbox_id, &instance_id)
+        .supervisor_session_connected_at_epoch(&sandbox_id, &instance_id, auth_epoch)
         .await
     {
         abandon_session_setup(&state, &owner_index, &owner_guard, "lifecycle persistence").await;

@@ -193,3 +193,75 @@ async fn start_refreshes_stale_bootstrap_image(cx: &mut Context) -> testkit::Res
     );
     Ok(())
 }
+
+/// A queued stop is valid only for the observed process, including after a
+/// restart under the same sandbox name and ID.
+#[testkit::test]
+async fn conditional_stop_keeps_a_restarted_main_process_running(
+    cx: &mut Context,
+) -> testkit::Result {
+    use testkit::sdk::SandboxPhase;
+
+    cx.expect_compute_driver("kubernetes").await?;
+    let sandbox = cx
+        .sandbox("if-current")
+        .command(["sleep", "infinity"])
+        .create_ready()
+        .await?;
+    let observe = async |previous: Option<&str>| {
+        testkit::poll_until(
+            "a new main process to be published",
+            testkit::READY_TIMEOUT,
+            std::time::Duration::from_millis(200),
+            async || {
+                let snapshot = sandbox.get().await?;
+                Ok(
+                    if snapshot.phase == SandboxPhase::Ready
+                        && snapshot.main_process_started_at_ms.is_some()
+                        && snapshot.main_process_instance_id.is_some()
+                        && snapshot.main_process_instance_id.as_deref() != previous
+                    {
+                        testkit::Poll::Ready(snapshot)
+                    } else {
+                        testkit::Poll::Pending(format!("phase {:?}", snapshot.phase))
+                    },
+                )
+            },
+        )
+        .await
+    };
+    let first = observe(None).await?;
+    cx.client()
+        .stop_sandbox_if_current(&first)
+        .await
+        .context("stop the observed process")?;
+    sandbox
+        .wait_phase(SandboxPhase::Stopped, testkit::STOP_TIMEOUT)
+        .await?;
+    cx.client()
+        .stop_sandbox_if_current(&first)
+        .await
+        .context("retry the completed stop")?;
+
+    sandbox.start().await?;
+    let second = observe(first.main_process_instance_id.as_deref()).await?;
+    let err = cx
+        .client()
+        .stop_sandbox_if_current(&first)
+        .await
+        .expect_err("stale stop succeeded");
+    testkit::ensure!(
+        err.grpc_status().map(tonic::Status::code) == Some(testkit::GrpcCode::FailedPrecondition),
+        "unexpected result for stale stop: {err}"
+    );
+    sandbox
+        .exec(["echo", "still-running"])
+        .await?
+        .expect_stdout("still-running\n")
+        .context("exec after delayed stop")?;
+    testkit::ensure!(
+        sandbox.get().await?.main_process_instance_id == second.main_process_instance_id,
+        "the stale stop replaced the second main process"
+    );
+    Ok(())
+}

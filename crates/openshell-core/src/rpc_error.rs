@@ -26,6 +26,25 @@ pub const RATE_LIMITED: &str = "RATE_LIMITED";
 
 /// Reason reported when the sandbox is not ready to start the requested work.
 pub const SANDBOX_NOT_READY: &str = "SANDBOX_NOT_READY";
+/// The driver verified a different live runtime before making any mutation.
+pub const SANDBOX_STOP_TARGET_CHANGED: &str = "SANDBOX_STOP_TARGET_CHANGED";
+/// A restart may have committed. Retain the existing driver operation.
+pub const SANDBOX_RESTART_OUTCOME_UNKNOWN: &str = "SANDBOX_RESTART_OUTCOME_UNKNOWN";
+/// The driver confirmed suspension and absence of the rejected workload.
+pub const SANDBOX_RESTART_ROLLED_BACK: &str = "SANDBOX_RESTART_ROLLED_BACK";
+
+/// Only trust a structured, domain-matching driver precondition. A generic
+/// precondition error or a message with similar text cannot settle a claim.
+#[must_use]
+pub fn has_precondition_reason(status: &Status, reason: &str) -> bool {
+    status.code() == Code::FailedPrecondition
+        && decode_details(status).is_some_and(|details| {
+            details
+                .error_info()
+                .is_some_and(|info| info.domain == ERROR_DOMAIN && info.reason == reason)
+        })
+}
+
 /// Decode supported details without trusting inconsistent envelopes or delays.
 /// Unknown and malformed details remain available on the original status.
 pub fn decode_details(status: &Status) -> Option<ErrorDetails> {

@@ -3371,17 +3371,26 @@ async fn handle_stop_sandbox_inner(
 ) -> Result<Response<SandboxResponse>, Status> {
     let principal = super::extract_principal(&request)?;
     let req = request.into_inner();
+    let requested_name = match &req.target {
+        Some(target) if req.name.is_empty() => &target.name,
+        Some(_) => return Err(Status::invalid_argument("ambiguous stop target")),
+        None => &req.name,
+    };
     let resolved = resolve_and_authorize_sandbox_name(
         state,
         &principal,
-        &req.name,
+        requested_name,
         crate::auth::workspace_authz::selected_workspace_name(req.workspace_scope.as_ref())?,
         MinWorkspaceRole::User,
     )
     .await?;
     let workspace = resolved.object_workspace();
     let name = resolved.object_name();
-    let sandbox = state.compute.stop_sandbox(workspace, name).await?;
+    let sandbox = if let Some(target) = &req.target {
+        state.compute.stop_if_current(workspace, target).await?
+    } else {
+        state.compute.stop_sandbox(workspace, name).await?
+    };
     info!(sandbox_name = %name, "StopSandbox request completed successfully");
     Ok(Response::new(SandboxResponse {
         application_service_urls: HashMap::new(),
@@ -15085,11 +15094,25 @@ mod tests {
             handle_stop_sandbox(
                 &state,
                 non_member_request(StopSandboxRequest {
+                    target: None,
                     request_id: String::new(),
                     name: ("any").to_string(),
                     workspace_scope: Some(openshell_core::proto::workspace_selector(
                         "no-such-ws".to_string(),
                     )),
+                }),
+            )
+            .await,
+            handle_stop_sandbox(
+                &state,
+                non_member_request(StopSandboxRequest {
+                    target: Some(openshell_core::proto::StopSandboxTarget {
+                        name: "any".into(),
+                        sandbox_id: "id".into(),
+                        main_process_instance_id: "first".into(),
+                    }),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("no-such-ws")),
+                    ..Default::default()
                 }),
             )
             .await,
