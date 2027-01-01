@@ -1171,8 +1171,8 @@ fn build_staged_transparent_denial_event(
     status_detail: &'static str,
     decided_by: Option<DecisionProvenance>,
 ) -> openshell_ocsf::OcsfEvent {
-    let (binary, ancestors, cmdline, process) = identity.as_ref().map_or_else(
-        |_| ("-".to_string(), "-".to_string(), "-".to_string(), None),
+    let (binary, ancestors, process) = identity.as_ref().map_or_else(
+        |_| ("-".to_string(), "-".to_string(), None),
         |identity| {
             (
                 identity.executable.path.display().to_string(),
@@ -1182,12 +1182,6 @@ fn build_staged_transparent_denial_event(
                     .map(|ancestor| ancestor.path.display().to_string())
                     .collect::<Vec<_>>()
                     .join(" -> "),
-                identity
-                    .cmdline_paths
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", "),
                 identity.process,
             )
         },
@@ -1200,9 +1194,7 @@ fn build_staged_transparent_denial_event(
         .severity(SeverityId::Medium)
         .status(StatusId::Failure)
         .dst_endpoint(transparent_destination_endpoint(destination, mapped_host))
-        .actor_process(egress::actor_process(
-            &binary, &pid, &ancestors, &cmdline, process,
-        ));
+        .actor_process(egress::actor_process(&binary, &pid, &ancestors, process));
     if let Some(provenance) = decided_by {
         builder = builder.firewall_rule_value(provenance.rule("-"));
     }
@@ -8318,8 +8310,7 @@ process:
             parent_pid: 77,
             start_time_ms: 1,
         };
-        let actor =
-            egress::actor_process("/usr/bin/bash", "81", "/usr/bin/bash", "-", Some(process));
+        let actor = egress::actor_process("/usr/bin/bash", "81", "/usr/bin/bash", Some(process));
         let parent = actor.parent_process.expect("parent process");
         assert_eq!(parent.name, "/usr/bin/bash");
         assert_eq!(parent.pid, 77);
@@ -12576,7 +12567,7 @@ network_policies:
                 digest: Some("00".repeat(32).parse().unwrap()),
             },
             ancestors: Vec::new(),
-            cmdline_paths: vec![command.clone()],
+            cmdline_paths: vec![command],
             process: None,
         });
         let capture = openshell_ocsf::test_support::OcsfCapture::default();
@@ -12642,10 +12633,9 @@ network_policies:
             record["actor"]["process"]["name"],
             binary.to_string_lossy().as_ref()
         );
-        assert_eq!(
-            record["actor"]["process"]["cmd_line"],
-            command.to_string_lossy().as_ref()
-        );
+        // The script path is a policy input, not the command line.
+        assert!(record["actor"]["process"].get("cmd_line").is_none());
+        assert!(!record.to_string().contains("investigate.py"));
         assert!(
             record["message"]
                 .as_str()

@@ -240,30 +240,26 @@ impl EgressDecision {
         join_paths(&self.ancestors, " -> ")
     }
 
-    pub(super) fn cmdline_display(&self) -> String {
-        join_paths(&self.cmdline_paths, ", ")
-    }
-
     /// OCSF actor for the process that owns the connection.
     pub(super) fn actor_process(&self) -> Process {
         actor_process(
             &self.binary_display(),
             &self.pid_display(),
             &self.ancestors_display(),
-            &self.cmdline_display(),
             self.process,
         )
     }
 }
 
+/// No `cmd_line` here: `cmdline_paths` is a policy match input collected from
+/// the whole ancestry, not the socket owner's command line.
 pub(super) fn actor_process(
     binary: &str,
     pid: &str,
     ancestors: &str,
-    cmdline: &str,
     process: Option<ProcessInstance>,
 ) -> Process {
-    let mut actor = Process::from_bypass(binary, pid, ancestors).with_cmd_line(cmdline);
+    let mut actor = Process::from_bypass(binary, pid, ancestors);
     let Some(process) = process else {
         return actor;
     };
@@ -378,6 +374,25 @@ mod tests {
             ancestors: vec![],
             cmdline_paths: vec![],
         }
+    }
+
+    #[test]
+    fn actor_process_does_not_report_cmdline_paths_as_cmd_line() {
+        let mut decision = decision(
+            EgressIntent::connect("api.example.com".to_string(), 443),
+            NetworkAction::Deny {
+                reason: String::new(),
+            },
+        );
+        decision.binary = Some(PathBuf::from("/usr/bin/python3"));
+        decision.binary_pid = Some(42);
+        decision.cmdline_paths = vec![PathBuf::from("/workspace/investigate.py")];
+
+        let actor = decision.actor_process();
+
+        assert_eq!(actor.name, "/usr/bin/python3");
+        assert_eq!(actor.pid, 42);
+        assert_eq!(actor.cmd_line, None);
     }
 
     #[test]
