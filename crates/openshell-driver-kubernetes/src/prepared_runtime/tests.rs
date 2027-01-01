@@ -57,14 +57,14 @@ fn spec(
         workload_pod_uid_path: PathBuf::from("/.openshell/pod-identity/uid"),
         supervisor: KubernetesSupervisorClaim::SandboxInstance(route.clone()),
         egress_policy_uid: "fence-uid".into(),
-        egress_policy_resource_version: "123".into(),
+        egress_policy_generation: 1,
         control_path: KubernetesControlPath::RuntimeInitiatedShared {
             control_authority: "shared.gateway.svc:5500".into(),
             supervisor_address: "10.42.0.7:5500".parse().unwrap(),
             supervisor_namespace: "gateway".into(),
             route,
             control_policy_uid: "control-uid".into(),
-            control_policy_resource_version: "456".into(),
+            control_policy_generation: 1,
         },
         sandbox_tls: SandboxTlsServerConfig {
             certificate_chain_path: BOUNDARY_CERTIFICATE_PATH.into(),
