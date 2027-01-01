@@ -48,7 +48,9 @@ terminal streams, signals, process status, and loopback forwarding. In the
 current Linux backend, the workload uses one non-root identity and no Linux
 capabilities. Landlock limits filesystem access; seccomp user notification
 stages network operations. The **sandbox** identifies the calling executable from
-trusted process observations.
+trusted process observations. For the pod security posture, kernel primitives,
+and node requirements of `openshell-sandbox`, see
+[Inside the Sandbox Binary](/how-it-works/sandboxes/sandbox-binary).
 
 ![OpenShell sandbox enforcement flow showing the network-isolated sandbox and trusted supervisor as separate boundaries. The supervisor channel is the workload's only allowed egress path.](../images/openshell-sandbox-enforcement.svg)
 
