@@ -5,11 +5,12 @@
 
 mod common;
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn gzip_spans_reach_a_collector_trusted_through_platform_roots() {
-    let (flushed, received) = common::export_span_over_tls(true).await;
-
-    assert!(flushed);
-    assert!(received.spans.iter().any(|span| span.name == "tls.span"));
-    assert_eq!(received.encodings, ["gzip"]);
+    common::check_export_over_tls(true, |flushed, received| {
+        assert!(flushed);
+        assert!(received.spans.iter().any(|span| span.name == "tls.span"));
+        assert_eq!(received.encodings, ["gzip"]);
+    })
+    .await;
 }
