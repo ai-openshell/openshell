@@ -277,7 +277,11 @@ prerelease's `release-notes` artifact, retagged, and generates notes only when
 that preview is unavailable. The Release workflow's `Release Notes` job summary
 says which happened, and Publish waits for that job.
 
-For `Codex Compatibility Review`, inspect its job summary and the
+For fork PRs, expect a skip notice in Branch Checks because GitHub withholds
+repository secrets. The advisory review produces no report or comment.
+
+For `Codex Compatibility Review` on same-repository PRs, merge groups, and
+manual runs, inspect the job summary and the
 `compatibility-review-run-<run-id>-attempt-<attempt>` artifact. Confirm the
 candidate and baseline SHAs before interpreting findings. `complete` describes
 execution and coverage, not compatibility: also read the assessment and findings.

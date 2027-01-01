@@ -133,17 +133,21 @@ capable machine and the [Windows runtime tests](https://github.com/ai-openshell/
 
 ### Advisory compatibility review
 
-`Codex Compatibility Review` and its PR comments are temporarily skipped in
-Branch Checks for all branches pending fixes. Both Codex review jobs in release
-qualification are also skipped. The review behavior described below applies
-when those jobs are enabled.
-Branch checks compare the prospective merge tree with its target,
-using workflow-revision review tooling and the target's tag-derived train policy.
-Release qualification reviews the cumulative diff from the previous reachable
-stable release to the exact candidate commit, using the same tag-derived
-patch/minor policy as the protobuf check. It reviews the public Rust and Python
-SDKs, API behavior, CLI contracts, configuration, policy, Helm, and persisted
-state.
+The Branch Checks workflow runs the advisory review for same-repository PRs,
+merge groups, and manual runs. GitHub withholds repository secrets from fork
+PRs, so the workflow skips the review and explains why in a notice and the
+job summary. Fork PRs produce no compatibility report or comment.
+
+Branch checks compare the prospective merge tree with its target using the
+target's tag-derived train policy. PR and merge-group runs load the review
+tooling and Nix shell from the base commit and fetch the candidate as Git data.
+
+Both Codex review jobs in release qualification remain temporarily disabled.
+When enabled, release qualification reviews the cumulative diff from the
+previous reachable stable release to the exact candidate commit, using the
+same tag-derived patch/minor policy as the protobuf check. It reviews the
+public Rust SDK, API behavior, CLI contracts, configuration, policy, Helm,
+and persisted state.
 Both Codex workflows share the `codex-release-review` concurrency group with
 `queue: max`, so only one review runs at a time and up to 100 pending reviews
 are retained across branch, release, and manual runs. The release compatibility
@@ -160,14 +164,14 @@ established; acknowledgement does not override release policy. Reports lead with
 the concrete change, consumer impact, action, and PR, with coverage details
 collapsed.
 
-Mirrored PR branch runs with findings post a fresh PR comment on every run,
-including reruns. Runs without findings post no comment. The publisher checks
-that the PR is still open at the reviewed head before commenting. Merge-group
-and manual branch runs retain reports without posting PR comments. The reviewer
-has read access; a separate branch job has permission to publish comments.
+Same-repository PR runs post a comment only for new or materially changed
+findings. The publisher checks that the PR is still open at the reviewed head
+before commenting. Merge-group and manual branch runs retain reports without
+posting PR comments. The reviewer has read access. A separate branch job has
+permission to publish comments.
 
 The reviewer uses the Python Codex SDK (`openai-codex==0.160.0`) and its bundled
-runtime through the same NVIDIA endpoint, model, medium reasoning effort, and
+runtime through the same NVIDIA endpoint, model, high reasoning effort, and
 `CODEX_SECURITY_API_KEY` as Codex Security. The workflow uses `uv run` from the
 existing Nix devShell; the SDK is not an OpenShell package dependency.
 It runs on a GitHub-hosted runner with a read-only sandbox and reads a bare Git
@@ -187,7 +191,7 @@ from the agent's compatibility assessment. Missing credentials, invalid
 baselines, source mismatches, malformed reports, and timeouts are not clean
 reviews. A completed review still does not prove that no breaks exist.
 
-Each run retains `report.json` and `report.md` for 90 days in
+Each review retains `report.json` and `report.md` for 90 days in
 `compatibility-review-run-<run-id>-attempt-<attempt>`. The report records both
 revisions, the train, tool/model metadata, coverage gaps, and actionable
 findings. Raw agent transcripts and PR discussions are not published.

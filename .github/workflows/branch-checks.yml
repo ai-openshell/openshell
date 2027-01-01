@@ -125,10 +125,27 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: python3 tasks/scripts/check_reviewer_collaborators.py --repo "$GH_REPO"
 
+  compatibility-review-skipped:
+    name: Compatibility review skipped for fork PR
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      - name: Explain why the advisory review was skipped
+        run: |
+          reason="Compatibility review skipped because GitHub withholds repository secrets from fork PRs."
+          echo "::notice::$reason"
+          echo "$reason" >> "$GITHUB_STEP_SUMMARY"
+
   compatibility-review:
     name: Compatibility Review (advisory)
-    # Temporarily disabled until the review is fixed.
-    if: ${{ success() && false }}
+    if: >-
+      github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     permissions:
       contents: read
       pull-requests: read
@@ -147,11 +164,11 @@ jobs:
   compatibility-comment:
     name: Comment on detected breaking changes
     needs: compatibility-review
-    # Temporarily disabled with the compatibility review.
     if: >-
       ${{ !cancelled() && github.event_name == 'pull_request'
+          && github.event.pull_request.head.repo.full_name == github.repository
           && needs.compatibility-review.outputs.has_findings == 'true'
-          && needs.compatibility-review.outputs.report_artifact != '' && false }}
+          && needs.compatibility-review.outputs.report_artifact != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     continue-on-error: true

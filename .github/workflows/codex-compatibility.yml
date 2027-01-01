@@ -20,7 +20,7 @@ on:
         default: ""
         type: string
       pr_number:
-        description: Mirrored PR whose discussion to review; zero for other events
+        description: PR whose discussion to review; zero for other events
         required: false
         default: 0
         type: number
@@ -63,8 +63,8 @@ jobs:
       - name: Check out review tooling and release history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Keep the tooling and workflow argument interface at the same revision.
-          ref: ${{ github.workflow_sha }}
+          # Run the base revision's tooling and Nix shell. Fetch the proposed merge only as Git data.
+          ref: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.workflow_sha }}
           path: review-tools
           fetch-depth: 0
           persist-credentials: false
