@@ -91,7 +91,7 @@ async fn ambiguous_policy_update_is_rejected_and_active_policy_kept(
         .await
         .context("before the rejected update")?;
     let revisions = sandbox.policy_revisions().await?;
-    let connections = server.connections();
+    let requests = server.requests().len();
 
     let mut ambiguous = policy::base();
     allow_host(&mut ambiguous, "terminating", server.port);
@@ -112,7 +112,7 @@ async fn ambiguous_policy_update_is_rejected_and_active_policy_kept(
         .await
         .context("after the rejected update")?;
     testkit::ensure!(
-        server.connections() > connections,
+        server.requests().len() > requests,
         "requests under the active policy didn't reach the server"
     );
     Ok(())
