@@ -28,6 +28,11 @@ use tonic::transport::{Channel, Endpoint};
 use tower::service_fn;
 
 const SOCKET_NAME: &str = "driver.sock";
+/// Length of each launch directory's random name.
+const LAUNCH_DIR_NAME_LEN: usize = 6;
+/// Longest socket path `bind(2)` takes on every supported platform. macOS has
+/// the shortest `sun_path`: 104 bytes including the terminating NUL.
+const MAX_SOCKET_PATH_LEN: usize = 103;
 /// How long a driver has to accept a connection after it starts.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a driver has to answer `Configure` when the caller sets no budget.
@@ -157,6 +162,12 @@ impl LaunchDir {
     }
 }
 
+/// Whether a launch socket under `base` fits `sun_path`.
+#[must_use]
+pub fn socket_dir_fits(base: &Path) -> bool {
+    base.as_os_str().len() + 1 + LAUNCH_DIR_NAME_LEN + 1 + SOCKET_NAME.len() <= MAX_SOCKET_PATH_LEN
+}
+
 /// Create a private directory for one launch's socket under `base`.
 ///
 /// Every launch gets its own directory, so a launch only configures and
@@ -165,6 +176,12 @@ impl LaunchDir {
 /// driver's handle once the launch owns it, and by the returned guard until
 /// then.
 pub fn prepare_socket(base: &Path) -> Result<LaunchDir> {
+    if !socket_dir_fits(base) {
+        return Err(Error::config(format!(
+            "compute driver socket dir '{}' is too long: its socket path would exceed {MAX_SOCKET_PATH_LEN} bytes",
+            base.display()
+        )));
+    }
     let euid = rustix::process::geteuid().as_raw();
     std::fs::create_dir_all(base).map_err(|error| {
         Error::execution(format!(
@@ -199,6 +216,7 @@ pub fn prepare_socket(base: &Path) -> Result<LaunchDir> {
     })?;
     let dir = tempfile::Builder::new()
         .prefix("")
+        .rand_bytes(LAUNCH_DIR_NAME_LEN)
         .tempdir_in(base)
         .map_err(|error| {
             Error::execution(format!(

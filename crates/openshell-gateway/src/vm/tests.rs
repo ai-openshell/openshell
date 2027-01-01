@@ -57,6 +57,15 @@ fn socket_dir_is_the_private_run_dir_under_the_state_dir() {
 }
 
 #[test]
+fn a_long_state_dir_gets_a_short_socket_dir() {
+    let long = format!("/tmp/{}", "a".repeat(100));
+    let plan = VmLaunchPlan::from_table(table(&format!("state_dir = \"{long}\"")), None).unwrap();
+    let socket_dir = plan.socket_dir();
+    assert!(launcher::socket_dir_fits(&socket_dir), "{socket_dir:?}");
+    assert_eq!(plan.state_dir, PathBuf::from(long));
+}
+
+#[test]
 fn resolve_driver_bin_uses_driver_dir_when_binary_present() {
     let dir = tempdir().unwrap();
     let driver = dir.path().join(DRIVER_BIN_NAME);
