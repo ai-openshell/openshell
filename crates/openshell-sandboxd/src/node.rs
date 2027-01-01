@@ -33,6 +33,7 @@ use crate::ext4::Ext4Tools;
 use crate::image::{ImageCache, resolve_identity};
 use crate::network::{GuestNetwork, LiveFence, network_evidence_for};
 use crate::runtime::RuntimeDisk;
+use crate::runtime_telemetry::{InstanceFacts, RuntimeTelemetryReader};
 use crate::state::{
     IdentityRecord, InstancePhaseRecord, InstanceRecord, Inventory, ReservationRecord,
     ResourceRecord, SandboxRecord,
@@ -71,6 +72,8 @@ pub struct NodeManager {
     sandbox_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     boots: Semaphore,
     status: watch::Sender<proto::NodeStatus>,
+    /// Readers of each running instance's runtime metrics.
+    runtime_telemetry: StdMutex<RuntimeTelemetryReader>,
     /// Test hook: holds a boot between spawning the runtime and recording it.
     #[cfg(test)]
     after_spawn: StdMutex<Option<Arc<Semaphore>>>,
@@ -316,6 +319,7 @@ impl NodeManager {
             sandbox_locks: StdMutex::new(HashMap::new()),
             boots,
             status: watch::Sender::new(proto::NodeStatus::default()),
+            runtime_telemetry: StdMutex::new(RuntimeTelemetryReader::default()),
             #[cfg(test)]
             after_spawn: StdMutex::new(None),
             #[cfg(test)]
@@ -698,6 +702,7 @@ impl NodeManager {
             ticker.tick().await;
             tick += 1;
             let mut changed = self.reclaim_expired().await;
+            self.poll_runtime_telemetry().await;
             changed |= self.observe_exits().await;
             if tick.is_multiple_of(fence_every) {
                 changed |= self.verify_fence().await;
@@ -732,6 +737,65 @@ impl NodeManager {
         !expired.is_empty()
     }
 
+    /// Drain the runtime telemetry of `records`' instances and emit the
+    /// findings it warrants.
+    fn drain_runtime_telemetry<'a>(&self, records: impl IntoIterator<Item = &'a SandboxRecord>) {
+        let now = now_ms();
+        let mut reader = self
+            .runtime_telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for record in records {
+            let Some(instance) = &record.instance else {
+                continue;
+            };
+            let Some(paths) = self.backend.runtime_telemetry(
+                &instance.instance_id,
+                &self.instance_dir(&instance.instance_id),
+            ) else {
+                continue;
+            };
+            let facts = InstanceFacts {
+                instance_id: instance.instance_id.clone(),
+                sandbox_id: record.sandbox_id.clone(),
+                generation: instance.generation.clone(),
+            };
+            if let Some(event) = reader.poll(&self.config.node_name, &facts, &paths, now) {
+                warn!(
+                    sandbox_id = %record.sandbox_id,
+                    instance_id = %instance.instance_id,
+                    "instance runtime reported a security-relevant fault"
+                );
+                openshell_ocsf::emit_ocsf_event(event);
+            }
+        }
+    }
+
+    /// Read every running instance's runtime telemetry; forget the rest.
+    async fn poll_runtime_telemetry(&self) {
+        let state = self.state.lock().await;
+        let running = state
+            .sandboxes
+            .values()
+            .filter(|record| {
+                record
+                    .instance
+                    .as_ref()
+                    .is_some_and(|instance| instance.phase == InstancePhaseRecord::Running)
+            })
+            .collect::<Vec<_>>();
+        self.drain_runtime_telemetry(running.iter().copied());
+        let live = running
+            .iter()
+            .filter_map(|record| record.instance.as_ref())
+            .map(|instance| instance.instance_id.as_str())
+            .collect::<BTreeSet<_>>();
+        self.runtime_telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|instance_id| live.contains(instance_id));
+    }
+
     async fn observe_exits(&self) -> bool {
         let mut state = self.state.lock().await;
         let mut exited = Vec::new();
@@ -743,6 +807,13 @@ impl NodeManager {
                 exited.push(record.sandbox_id.clone());
             }
         }
+        // A runtime that died on a fault flushes its last metrics line as
+        // it exits; read it before the instance stops being tracked.
+        self.drain_runtime_telemetry(
+            exited
+                .iter()
+                .filter_map(|sandbox_id| state.sandboxes.get(sandbox_id)),
+        );
         for sandbox_id in &exited {
             let Some(record) = state.sandboxes.get_mut(sandbox_id) else {
                 continue;
@@ -1572,6 +1643,9 @@ impl NodeManager {
             self.backend.terminate(&process).await;
             return Err(status);
         }
+        // Open the runtime's metrics pipe right away, so a fault in its
+        // first moments is not lost between maintenance passes.
+        self.drain_runtime_telemetry(std::iter::once(&record));
         self.publish_locked(&mut state);
         info!(
             sandbox_id,
