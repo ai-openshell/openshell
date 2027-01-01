@@ -46,6 +46,71 @@ const MAIN_DETACH_KEY: u8 = 0x11;
 const MAIN_DETACH_EOF: u8 = 0x04;
 const SSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const SSH_PEER_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// SSH negotiation algorithms offered by the sandbox SSH server.
+///
+/// Pinned explicitly rather than relying on russh's `Preferred::default()`:
+/// the default menu's effective content depends on which crypto backend
+/// russh was compiled with, so an unpinned list makes the offered
+/// algorithms implicit and unauditable.
+///
+/// Restricted to algorithms carrying a defensible FIPS posture: AES-GCM/CTR
+/// ciphers and SHA-2 MACs only (no chacha20-poly1305, no CBC, no SHA-1);
+/// KEX limited to the ML-KEM hybrid (acceptable under NIST IR 8547's
+/// hybrid-key-establishment guidance) and the NIST ECDH curves (no pure
+/// X25519, no FFDH groups); host keys limited to Ed25519, ECDSA-NIST and
+/// RSA-SHA2. Ed25519 stays because the gateway issues Ed25519 host keys;
+/// it is a known FIPS deviation tracked in openshell-crypto's CRYPTO.md.
+///
+/// Must stay in sync with the gateway-side client list in
+/// `openshell-server/src/grpc/sandbox.rs`.
+const SSH_PREFERRED: russh::Preferred = russh::Preferred {
+    kex: Cow::Borrowed(&[
+        russh::kex::MLKEM768X25519_SHA256,
+        russh::kex::ECDH_SHA2_NISTP256,
+        russh::kex::ECDH_SHA2_NISTP384,
+        russh::kex::ECDH_SHA2_NISTP521,
+        // Extension markers, filtered by role inside russh's negotiation
+        // (same as russh's own default KEX order).
+        russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+        russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+        russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+        russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+    ]),
+    key: Cow::Borrowed(&[
+        Algorithm::Ed25519,
+        Algorithm::Ecdsa {
+            curve: russh::keys::EcdsaCurve::NistP256,
+        },
+        Algorithm::Ecdsa {
+            curve: russh::keys::EcdsaCurve::NistP384,
+        },
+        Algorithm::Ecdsa {
+            curve: russh::keys::EcdsaCurve::NistP521,
+        },
+        Algorithm::Rsa {
+            hash: Some(russh::keys::HashAlg::Sha512),
+        },
+        Algorithm::Rsa {
+            hash: Some(russh::keys::HashAlg::Sha256),
+        },
+    ]),
+    host_key_certificates: Cow::Borrowed(&[]),
+    cipher: Cow::Borrowed(&[
+        russh::cipher::AES_256_GCM,
+        russh::cipher::AES_128_GCM,
+        russh::cipher::AES_256_CTR,
+        russh::cipher::AES_192_CTR,
+        russh::cipher::AES_128_CTR,
+    ]),
+    mac: Cow::Borrowed(&[
+        russh::mac::HMAC_SHA512_ETM,
+        russh::mac::HMAC_SHA256_ETM,
+        russh::mac::HMAC_SHA512,
+        russh::mac::HMAC_SHA256,
+    ]),
+    compression: Cow::Borrowed(&[russh::compression::NONE]),
+};
 const STARTUP_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_millis(50);
 
 mod peer_stream;
@@ -113,6 +178,7 @@ fn ssh_server_init(
         // Peer replies keep idle attachments alive without relying on shell I/O.
         keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
         keepalive_max: 3,
+        preferred: SSH_PREFERRED.clone(),
         ..Default::default()
     };
     config.keys.push(host_key);
@@ -1646,6 +1712,33 @@ mod tests {
             );
             openshell_ocsf_validate::validate_event(&json).unwrap_or_else(|e| panic!("{e}"));
         }
+    }
+
+    #[test]
+    fn ssh_preferred_stays_fips_restricted() {
+        // Guard the FIPS posture documented on `SSH_PREFERRED`: keep the
+        // negotiation lists explicit and non-empty, and fail if an excluded
+        // algorithm (pure X25519 KEX, chacha20-poly1305, SHA-1-based
+        // ssh-rsa keys) quietly re-enters the list.
+        assert!(!SSH_PREFERRED.kex.is_empty());
+        assert!(!SSH_PREFERRED.key.is_empty());
+        assert!(!SSH_PREFERRED.cipher.is_empty());
+        assert!(!SSH_PREFERRED.mac.is_empty());
+        assert!(SSH_PREFERRED.kex.iter().all(|kex| {
+            kex != &russh::kex::CURVE25519 && kex != &russh::kex::CURVE25519_PRE_RFC_8731
+        }));
+        assert!(
+            SSH_PREFERRED
+                .cipher
+                .iter()
+                .all(|cipher| cipher != &russh::cipher::CHACHA20_POLY1305)
+        );
+        assert!(
+            SSH_PREFERRED
+                .key
+                .iter()
+                .all(|key| !matches!(key, Algorithm::Rsa { hash: None }))
+        );
     }
 
     pub(super) struct AcceptAnyServerKey;
