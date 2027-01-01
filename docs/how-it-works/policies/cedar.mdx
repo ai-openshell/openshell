@@ -104,7 +104,9 @@ Landlock applies a flat allow-list of path subtrees when the sandbox starts, so 
 
 `resource ==` is rejected because Landlock grants the whole subtree under a directory. Paths must be absolute, must not contain `..`, and `/` cannot be granted write access. A Landlock read-write grant includes read, so a policy that lists `WriteFile` must also list `ReadFile`; a policy that lists `WriteFile` alone is rejected.
 
-As for a YAML policy with network rules, the supervisor adds its baseline runtime paths when a policy can permit `NetworkConnect`. A policy with no `NetworkConnect` permit and no filesystem permits applies no Landlock ruleset, like a YAML policy with no network rules and no filesystem paths. On a running sandbox, a policy update can add filesystem paths but cannot remove them, because Landlock cannot revoke access from a running process.
+The supervisor adds baseline filesystem paths when a Cedar policy can permit `NetworkConnect`, just as it does for a YAML policy with network rules. On Linux, launch fails if no usable filesystem paths remain after OpenShell adds any runtime paths.
+
+On a running sandbox, a policy update can add filesystem paths but cannot remove them, because Landlock cannot revoke access from a running process.
 
 ## Network Rules
 
@@ -275,7 +277,7 @@ For JSON-RPC and MCP, each call is evaluated on its own, and `method` is empty f
 
 Add `@path("pattern")` to `HttpRequest` policies to inspect one path of an endpoint with its own protocol and enforcement, as YAML endpoints that share a host and port do. The pattern uses the YAML endpoint `path` syntax: it starts with `/` or is `**`, `/prefix/**` matches `/prefix` and everything below it, and other patterns are globs. Each request is inspected as the most specific matching path declares, and policies without `@path` declare the inspection of every other path. When the policies name only paths, OpenShell denies a request that matches none of them.
 
-`@path` chooses how a request is parsed and enforced, not which policies apply to it. Every policy for the endpoint is evaluated for every request, so write the path in the policy's conditions:
+`@path` chooses how a request is parsed and enforced. It does not limit a policy to that path: policies for the endpoint are evaluated for every request, except for the permits that [WebSocket](#websocket) and GraphQL inspection leave out. Write the path in the policy's conditions:
 
 ```cedar
 @path("/repos/**")
@@ -296,9 +298,11 @@ permit (
 when { context.path == "/graphql" && context.graphql_operation_type == "query" };
 ```
 
-A YAML GraphQL endpoint is authoritative for the requests it parses, so a broader REST rule never allows a GraphQL operation. Cedar applies the same rule: for a request parsed as GraphQL on a `graphql` or `websocket-graphql` path, permits attached to other paths of the endpoint that neither read a `graphql_*` field nor test `resource.protocol` are left out of the decision. In the example above, the `/repos/**` permit never allows an operation on `/graphql`, while a permit that reads `context.graphql_operation_type` or tests `resource.protocol` applies wherever it is written. Forbids always apply. Two equally specific paths that can match the same request must declare the same protocol and enforcement.
+For a request parsed as GraphQL on a `graphql` or `websocket-graphql` path, Cedar excludes permits on other paths unless they read a `graphql_*` field or test `resource.protocol`. In the example above, the `/repos/**` permit cannot allow an operation on `/graphql`. The [WebSocket transport rules](#websocket) still apply. Matching forbids always apply. Two equally specific paths that can match the same request must declare the same protocol and enforcement.
 
 ### Query Parameters
+
+If a deciding policy or token grant rule reads query parameters, use `&` between parameters and `%3B` for a literal semicolon on all inspected REST routes in that policy.
 
 `context.query` holds the request's decoded query parameters as tags, one per key. Check that a key is present with `hasTag` before reading its value with `getTag`. YAML query globs treat `.` as a delimiter, so write the same globs with `like("pattern", ".")`:
 
@@ -376,7 +380,13 @@ Field globs, such as YAML `fields: ["create*"]`, cannot be written, because they
 
 ### WebSocket
 
-On a `@protocol("websocket")` endpoint, the upgrade is a `GET` request, and each client text message is evaluated with `method` `WEBSOCKET_TEXT` and the `path` of the upgrade. A request that is not a WebSocket upgrade is denied. A message that Cedar denies closes the connection, or is logged and forwarded on an audit endpoint.
+On a `@protocol("websocket")` endpoint, the upgrade is a `GET` request, and each client text message is evaluated with `method` `WEBSOCKET_TEXT` and the `path` of the upgrade. Ordinary HTTP skips WebSocket endpoints and uses the most specific matching endpoint of another protocol, or is denied if none matches. This also applies to `websocket-graphql`. Refer to [HTTP fallback on a WebSocket URL](/how-it-works/policies/network-rules#allow-websocket-messages) when migrating overlapping rules that relied on the previous HTTP denial. A message that Cedar denies closes the connection, or is logged and forwarded on an audit endpoint.
+
+Only permits on `websocket` and `websocket-graphql` routes can authorize a WebSocket upgrade or client text message. Permits on all other routes apply only to ordinary HTTP. A permit without `@protocol` inherits the protocol declared for the same host selector, port and path. If no policy declares one, it defaults to REST. Testing `resource.protocol` cannot change a permit's transport. Matching forbids apply to both transports.
+
+In enforce mode, OpenShell blocks the handshake unless a WebSocket permit matches its `GET` request. A text-only permit cannot authorize the handshake, even if a broader REST permit allows `GET`. In [audit mode](#audit-mode), OpenShell logs a denied handshake and forwards it to the server.
+
+On a plain WebSocket route, a condition such as `context.path == "/api/responses"` allows both the handshake and text because it leaves the method unrestricted.
 
 `@protocol("websocket-graphql")` is a WebSocket endpoint whose client messages carry GraphQL operations, as a YAML WebSocket endpoint with GraphQL operation rules. Each operation message is evaluated with `method` `WEBSOCKET_TEXT`, the upgrade path, and the GraphQL fields. Control messages such as `connection_init` and `ping` pass without evaluation, and a message that is not a valid GraphQL-over-WebSocket client message is denied:
 
@@ -402,9 +412,17 @@ A permit that allows a `WEBSOCKET_TEXT` message on a `websocket-graphql` path wi
 
 Add `@enforcement("audit")` to an `HttpRequest` policy to make it an audit policy, the Cedar form of a YAML `enforcement: audit` endpoint. The policy's action scope must be exactly `HttpRequest`.
 
-When every deciding `HttpRequest` policy for an endpoint path is an audit policy, that path runs in audit mode: OpenShell logs a request its policies deny with decision `audit` and forwards it. Policies with `@path` set the mode of their path, and policies without it set the mode of the path-less endpoint. Audit policies still decide requests like enforced ones, on every path of their endpoint: as YAML applies the rules of every matching endpoint, an audit policy's `forbid` blocks a request routed to an enforced path of the same `host:port`, and its `permit` allows one. The routed path's mode alone decides whether a denial blocks, even when the denying policy is an enforced one attached to another path, or to another endpoint that selects the same host, such as a wildcard host. OpenShell warns when it loads or validates a policy with an audit path beside enforced policies of the same host and port or of such an endpoint.
+A path runs in audit mode when all its deciding `HttpRequest` policies use audit mode. Policies without `@path` set the mode for the path-less endpoint. The selected route determines what happens when policy denies a request. In audit mode, OpenShell logs the denial as `audit` and forwards the request. In enforce mode, OpenShell blocks it.
 
-Add `@enforcement("staged")` to try a policy without changing anything. A staged policy never changes a path's mode and never takes part in a decision. OpenShell logs each request whose decision it would change, with `cedar_audit:staged_deny` or `cedar_audit:staged_allow` and the policies that would decide it. Only deciding policies make an endpoint inspected or declare its paths and protocols, so a staged policy is evaluated on the requests that deciding `HttpRequest` policies inspect, as they parse and route them. OpenShell warns when a staged policy names an endpoint that no deciding `HttpRequest` policy inspects, because it is never evaluated, and when it declares a `@path` or `@protocol` that no deciding policy declares for its endpoint. Use a staged `forbid` to see what a new restriction would block before you enforce it:
+Audit and enforced policies use the same permit rules. A permit can apply across paths only within its transport, subject to the GraphQL exclusions. For example, an audit REST permit for `GET` cannot authorize a WebSocket upgrade. A matching audit `forbid` applies across transports and blocks the upgrade on an enforced route.
+
+OpenShell warns when an audit path and enforced policies share a port and can match the same host, including through wildcard hosts.
+
+Add `@enforcement("staged")` to try a policy without changing anything. A staged policy never changes a path's mode and never takes part in a decision. OpenShell logs each request whose decision it would change, with `cedar_audit:staged_deny` or `cedar_audit:staged_allow` and the policies that would decide it. Only deciding policies make an endpoint inspected or declare its paths and protocols, so a staged policy is evaluated on the requests that deciding `HttpRequest` policies inspect, as they parse and route them. OpenShell warns when a staged policy names an endpoint that no deciding `HttpRequest` policy inspects, because it is never evaluated, and when it declares a `@path` or `@protocol` that no deciding policy declares for its endpoint.
+
+A staged permit inherits its protocol only from the same host selector, port and path. For example, if only `api.example.com` declares `/ws` as WebSocket, a staged permit for `*.example.com` on `/ws` defaults to REST. Specify `@protocol("websocket")` on the staged permit to test WebSocket access.
+
+Use a staged `forbid` to see what a new restriction would block before you enforce it:
 
 ```cedar
 @enforcement("staged")
@@ -424,6 +442,8 @@ Logs name policies by their `@id` annotation. A policy without one is named by C
 Providers attached to a Cedar sandbox supply credentials but never grant access. The Cedar policy alone decides which endpoints a process can reach and which addresses they may resolve to. A provider endpoint's `allowed_ips` can only narrow the addresses its connections reach (see [Destination Addresses](#destination-addresses)), and a provider endpoint without a host supplies no credentials. Attaching a provider makes its credentials available on connections that Cedar already allows to the provider's endpoints, with the provider's credential settings, such as request signing and body rewriting.
 
 A provider endpoint that carries credentials must be inspected per request, so write an `HttpRequest` policy for it. OpenShell refuses connections to a credentialed endpoint that Cedar does not inspect, unless the provider allows uninspected credentials.
+
+For [plaintext credential delivery](/how-it-works/providers/profiles#dynamic-token-grants), the calling binary or an ancestor must match the binary list of each provider profile that supplies credentials for the host and port. If a list is empty or OpenShell cannot confirm a match, credentials require upstream TLS. This check does not change which connections Cedar permits.
 
 A provider's token grant applies to a request only when Cedar allows the request and the provider's own endpoint also allows it under the provider's rules, as in a YAML sandbox. OpenShell compiles the provider rules to Cedar and evaluates them with the same request, and any provider's deny rule withholds every token. Provider rules can only withhold a token; they never allow a request that Cedar denies. A request denied on an audit path gets no token.
 

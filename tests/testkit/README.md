@@ -81,9 +81,10 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   can make, such as one with `policy_yaml(...)` or `--no-keep`. `create()`
   detaches and returns the `Sandbox`, `create_ready()` also waits for Ready,
   and `run()` returns the attached CLI output.
-- Sandbox names are limited to `testkit::MAX_SANDBOX_NAME_LEN` (19)
-  characters, so a sandbox suffix can have at most 5. `cx.sandbox`,
-  `cx.cli_sandbox` and `cx.track` panic on a longer name.
+- Sandbox names are limited to `testkit::MAX_SANDBOX_NAME_LEN` (63)
+  characters. `cx.sandbox`, `cx.cli_sandbox`, and `cx.track` panic on a
+  longer name. When testing a gateway with the legacy 19-character limit,
+  keep sandbox suffixes to five characters.
 - `cx.track(name)` to register a sandbox created some other way, such as
   through the CLI, for cleanup. Call it before the
   create, so a create that fails after the gateway accepted it is still cleaned
@@ -96,10 +97,10 @@ fails. A killed test process skips cleanup, so names are unique to the run.
 - `testkit::base_image()` for the image to create sandboxes from or build on:
   `OPENSHELL_TEST_BASE_IMAGE`, or OpenShell's default sandbox image.
 - `testkit::python_image()` for sandboxes that run `python3`, curl, git, or
-  openssl: `OPENSHELL_TEST_PYTHON_IMAGE`, or `openshell/e2e-python:dev`
-  (`tests/workload/Dockerfile`). The tmachine installers load it into
-  every environment; `tasks/scripts/e2e-build-workload.sh` builds it locally. An
-  override image must run `python3` from one of `testkit::PYTHON_BINARIES`.
+  openssl: `OPENSHELL_TEST_PYTHON_IMAGE`, or the latest published
+  [workload image](../workload/README.md). A Python override must run `python3`
+  from one of `testkit::PYTHON_BINARIES`. Define suite-specific images in the
+  [suite](../workload/README.md#add-a-suite-image).
 - `cx.cli([...])` to run the installed CLI against the same gateway, with
   the same `success()`, `failure()` and `expect_stdout()` as exec output,
   plus `json()`, and `report_text()` for matching a wrapped error report.
@@ -210,7 +211,7 @@ plaintext and mTLS gateways. `OPENSHELL_WORKSPACE` selects the workspace
 (default `openshell` on PATH). The CLI always targets the same gateway and
 workspace as the SDK. Each test logs the gateway it used.
 
-Before running conformance, [prepare the Python workload image and test host](../suites/conformance/README.md#running-it).
+Before running conformance, [prepare the gateway and test host](../suites/conformance/README.md#running-it).
 Then wait for the gateway and run the suite:
 
 ```shell
@@ -247,6 +248,7 @@ tests. A program with no linked tests exits 2. See [openshell-conformance](../su
 | `list [FILTER]...` | Prints each test's name and description. Ignored tests are included and marked. |
 | `ready [--timeout SECS]` | Waits for the gateway, like `testkit-ready` (default 60 seconds). Exits 2 if it is not ready in time. |
 | `run [FILTER]...` | Runs the tests one at a time, each in its own process. Unix only. |
+| `nextest [ARGS]...` | Runs the program with an installed `cargo-nextest` using temporary metadata. |
 | `nextest-metadata DIR` | Writes a stub manifest and JSON metadata describing the prebuilt executable. |
 
 A filter selects tests whose name contains it. `run` also takes:
@@ -270,18 +272,9 @@ test target with `harness = false` therefore also runs under `cargo test`
 and nextest. In that mode tests run in one process, one at a time unless
 `--test-threads` says otherwise.
 
-To run a prebuilt program with nextest (no Cargo or checkout required), write
-metadata to a fresh directory on the machine where the program will run:
-
-```shell
-openshell-conformance nextest-metadata metadata
-cargo-nextest nextest run --cargo-metadata metadata/cargo-metadata.json \
-  --binaries-metadata metadata/binaries-metadata.json --test-threads 4
-```
-
-The metadata refers to the binary's absolute path. Regenerate it if the
-binary moves. Tests run from the metadata directory, so give paths such as
-`OPENSHELL_BIN` as absolute paths.
+See [running a prebuilt program with nextest](../suites/conformance/README.md#run-in-parallel-with-nextest)
+for parallel runs, persistent JUnit reports and raw metadata examples.
+Regenerate metadata if you move the binary.
 
 A test's name is its module path without the crate name, then its function
 name, as in nextest. Its family, which groups tests in the JUnit report, is
@@ -297,11 +290,12 @@ When a conformance, continuity, features, drivers or destructive test can't pass
 in one CI environment, keep it in the row and skip it there instead of using
 `#[ignore]` everywhere:
 
-1. File an issue for the bug.
+1. File an issue for the bug. The issue must have the `state:frozen` label
+   so the stale bot won't close it while the test is skipped.
 2. Add the test, issue URL and affected environments to the shared
    [`unsupported.yaml`](../suites/unsupported.yaml). Each environment is an
    `<environment>/<installer>` pair from the
-   [E2E matrix](../suites/ci-matrix.yaml), such as `ubuntu-k3s/k3s-ha`, or a
+   [E2E matrix](../suites/ci-matrix.yaml), such as `ubuntu-k3s+postgres+ha/k3s`, or a
    host lane (`docker`, `podman`, `kubernetes` or `vm`).
 3. Delete the entry in the PR that fixes the bug.
 
@@ -310,7 +304,7 @@ CI validates the entries and passes those for each row as
 entries separated by commas or whitespace:
 
 ```shell
-export OPENSHELL_TEST_UNSUPPORTED="cdi::read_only_file=https://github.com/ai-openshell/openshell/issues/1234"
+export OPENSHELL_TEST_UNSUPPORTED="resource_limits::declared_limits_are_enforced_by_the_sandbox_cgroup=https://github.com/ai-openshell/openshell/issues/1234"
 ```
 
 `<test>` is the crate name (`conformance` or `continuity`, the `[[test]]` target

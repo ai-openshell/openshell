@@ -41,10 +41,28 @@ pub type RouteWatchStream = ReceiverStream<Result<WatchServiceRoutesResponse, St
 // them indefinitely by varying subjects or workspace names.
 const MAX_UNARY: usize = 16;
 const MAX_COLLECTIONS: usize = 4;
-const MAX_CACHED_WORKSPACES: usize = 16;
+const TOTAL_CACHE_BUDGET_FACTOR: usize = 16;
+// Fixed accounting per cached workspace entry (Slot, Index, watch channels,
+// mutexes, and map entry overhead) so empty workspaces cannot accumulate unboundedly.
+pub(super) const SLOT_OVERHEAD_BYTES: usize = 4096;
 const UNARY_PER_PRINCIPAL: usize = 4;
 const WATCHES_PER_WORKSPACE: usize = 16;
 type CacheSlot = Arc<index::Slot>;
+
+#[derive(Debug)]
+struct CacheEntry {
+    used: tokio::time::Instant,
+    slot: CacheSlot,
+    charged: usize,
+}
+
+#[derive(Debug, Default)]
+struct DiscoveryCache {
+    slots: std::collections::HashMap<String, CacheEntry>,
+    accounted_bytes: usize,
+    #[cfg(test)]
+    scan_visits: usize,
+}
 
 #[derive(Debug)]
 pub struct DiscoveryState {
@@ -55,7 +73,7 @@ pub struct DiscoveryState {
     shares: std::sync::Mutex<
         std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
     >,
-    cache: std::sync::Mutex<std::collections::HashMap<String, (tokio::time::Instant, CacheSlot)>>,
+    cache: std::sync::Mutex<DiscoveryCache>,
 }
 
 impl Default for DiscoveryState {
@@ -94,12 +112,12 @@ impl DiscoveryState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(workspace) = workspace {
-            if let Some((_, slot)) = cache.get(workspace) {
-                slot.invalidate();
+            if let Some(entry) = cache.slots.get(workspace) {
+                entry.slot.invalidate();
             }
         } else {
-            for (_, slot) in cache.values() {
-                slot.invalidate();
+            for entry in cache.slots.values() {
+                entry.slot.invalidate();
             }
         }
     }
@@ -201,31 +219,106 @@ impl DiscoveryState {
         Ok(permits)
     }
 
-    fn slot(&self, workspace: &str) -> Result<CacheSlot, Status> {
+    fn total_cache_budget(&self) -> usize {
+        self.max_workspace_cache_bytes
+            .saturating_mul(TOTAL_CACHE_BUDGET_FACTOR)
+    }
+
+    pub(super) fn evict_excess(&self, keep: &str) {
+        let budget = self.total_cache_budget();
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        evict_cache_to_budget(&mut cache, budget, keep);
+    }
+
+    fn record_slot_bytes(&self, workspace: &str, slot: &CacheSlot) {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = &mut *cache;
+        let Some(entry) = cache.slots.get_mut(workspace) else {
+            return;
+        };
+        if !Arc::ptr_eq(&entry.slot, slot) {
+            return;
+        }
+        let next = slot_accounted_bytes(workspace, slot);
+        let previous = std::mem::replace(&mut entry.charged, next);
+        cache.accounted_bytes = cache
+            .accounted_bytes
+            .saturating_sub(previous)
+            .saturating_add(next);
+    }
+
+    fn slot(&self, workspace: &str) -> CacheSlot {
+        let budget = self.total_cache_budget();
         let mut cache = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = tokio::time::Instant::now();
-        if let Some((used, slot)) = cache.get_mut(workspace) {
-            *used = now;
-            return Ok(slot.clone());
-        }
-        if cache.len() >= MAX_CACHED_WORKSPACES {
-            let oldest = cache
-                .iter()
-                .filter(|(_, (_, slot))| Arc::strong_count(slot) == 1)
-                .min_by_key(|(_, (used, _))| *used)
-                .map(|(name, _)| name.clone());
-            if let Some(oldest) = oldest {
-                cache.remove(&oldest);
-            } else {
-                return Err(Status::resource_exhausted("discovery cache busy"));
-            }
+        if let Some(entry) = cache.slots.get_mut(workspace) {
+            entry.used = now;
+            return entry.slot.clone();
         }
         let slot = Arc::new(index::Slot::new());
-        cache.insert(workspace.to_string(), (now, slot.clone()));
-        Ok(slot)
+        let charged = slot_accounted_bytes(workspace, &slot);
+        cache.accounted_bytes = cache.accounted_bytes.saturating_add(charged);
+        cache.slots.insert(
+            workspace.to_string(),
+            CacheEntry {
+                used: now,
+                slot: slot.clone(),
+                charged,
+            },
+        );
+        evict_cache_to_budget(&mut cache, budget, workspace);
+        slot
+    }
+}
+
+fn slot_accounted_bytes(name: &str, slot: &CacheSlot) -> usize {
+    SLOT_OVERHEAD_BYTES
+        .saturating_add(name.len())
+        .saturating_add(slot.cached_bytes())
+}
+
+fn evict_cache_to_budget(cache: &mut DiscoveryCache, budget: usize, keep: &str) {
+    while cache.accounted_bytes > budget {
+        #[cfg(test)]
+        {
+            cache.scan_visits = cache.scan_visits.saturating_add(cache.slots.len());
+        }
+        // Evict stopped unreferenced slots before running/sleeping workers so
+        // maintained incremental indexes are not torn down unnecessarily.
+        let victim = cache
+            .slots
+            .iter()
+            .filter(|(name, entry)| name.as_str() != keep && Arc::strong_count(&entry.slot) == 1)
+            .min_by_key(|(_, entry)| (entry.slot.is_running(), entry.used))
+            .map(|(name, _)| name.clone());
+        let Some(name) = victim else {
+            break;
+        };
+        if let Some(removed) = cache.slots.remove(&name) {
+            cache.accounted_bytes = cache.accounted_bytes.saturating_sub(removed.charged);
+            removed.slot.mark_evicted();
+        }
+    }
+}
+
+struct SlotRelease<'a> {
+    discovery: &'a DiscoveryState,
+    slot: Option<CacheSlot>,
+}
+
+impl Drop for SlotRelease<'_> {
+    fn drop(&mut self) {
+        drop(self.slot.take());
+        self.discovery.evict_excess("");
     }
 }
 
@@ -233,11 +326,12 @@ async fn cached_snapshot(
     state: &Arc<ServerState>,
     workspace: &str,
 ) -> Result<ServiceRouteSnapshot, Status> {
-    state
-        .discovery
-        .slot(workspace)?
-        .read(state, workspace)
-        .await
+    let release = SlotRelease {
+        discovery: &state.discovery,
+        slot: Some(state.discovery.slot(workspace)),
+    };
+    let slot = release.slot.as_ref().expect("slot held for read");
+    slot.read(state, workspace).await
 }
 
 #[derive(Clone)]
@@ -616,9 +710,15 @@ pub async fn watch(
 /// Test-only synchronization; public RPCs read the maintained frame.
 #[cfg(test)]
 async fn snapshot(state: &ServerState, workspace: &str) -> Result<ServiceRouteSnapshot, Status> {
-    let slot = state.discovery.slot(workspace)?;
-    let result = slot.index.lock().await.refresh(state, workspace).await;
+    let slot = state.discovery.slot(workspace);
+    let (result, index_bytes) = {
+        let mut index = slot.index.lock().await;
+        let result = index.refresh(state, workspace).await;
+        (result, index.cached_bytes())
+    };
+    slot.set_index_bytes(index_bytes);
     slot.publish(slot.generation(), result.clone());
+    state.discovery.record_slot_bytes(workspace, &slot);
     result
 }
 
@@ -641,7 +741,7 @@ fn materialize_routes(
                     workspace,
                     sandbox.object_name(),
                     &route.name,
-                    state.config.service_routing_discriminator(),
+                    state.config.service_hostname(),
                 )
                 .ok_or_else(|| {
                     Status::failed_precondition("application listener hostname unavailable")
@@ -984,7 +1084,7 @@ mod tests {
             compute,
             crate::sandbox_index::SandboxIndex::new(),
             crate::sandbox_watch::SandboxWatchBus::new(),
-            crate::tracing_bus::TracingLogBus::new(),
+            crate::record_forwarder::SandboxRecordForwarder::new(),
             Arc::new(crate::supervisor_session::SupervisorSessionRegistry::new()),
             None,
         );
@@ -1809,6 +1909,21 @@ mod tests {
             response.routes[0].hostname,
             "default--demo--web.services.example.com"
         );
+        let stable_routes = |snapshot: &ServiceRouteSnapshot| {
+            assert_eq!(snapshot.routes.len(), 1);
+            assert!(snapshot.routes.iter().all(route_is_live));
+            assert_eq!(
+                *snapshot,
+                finish_snapshot(snapshot.routes.clone()).unwrap(),
+                "each response must carry the revision of its own fresh routes"
+            );
+            let mut routes = snapshot.routes.clone();
+            for route in &mut routes {
+                route.expires_at = None;
+            }
+            routes
+        };
+        let expected_routes = stable_routes(&response);
         let mut stream = client
             .watch_service_routes(WatchServiceRoutesRequest {
                 workspace_scope: request().workspace_scope,
@@ -1816,10 +1931,23 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(
-            stream.message().await.unwrap().unwrap().snapshot.unwrap(),
-            response
-        );
+        // Freshness can advance between the unary and watch requests, changing
+        // both expires_at and the revision without changing the installed route.
+        let initial = stream.message().await.unwrap().unwrap().snapshot.unwrap();
+        assert_eq!(stable_routes(&initial), expected_routes);
+
+        // Exercise a renewal on every run, rather than depending on whether the
+        // two requests happened to straddle a five-second freshness boundary.
+        let renewed = tokio::time::timeout(Duration::from_secs(15), stream.message())
+            .await
+            .expect("watch must publish renewed freshness")
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .unwrap();
+        assert_eq!(stable_routes(&renewed), expected_routes);
+        assert_ne!(renewed.routes[0].expires_at, initial.routes[0].expires_at);
+        assert_ne!(renewed.revision, initial.revision);
         drop(stream);
         drop(client);
         stop.send(()).unwrap();

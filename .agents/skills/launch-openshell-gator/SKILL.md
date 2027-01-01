@@ -75,7 +75,7 @@ If this fails, refresh host `gh` auth before launching. Do not rely on `gh auth 
 The default gator harness is Codex. Check that the host has usable Codex auth material:
 
 ```bash
-jq -e '.tokens.access_token and .tokens.refresh_token and .tokens.account_id' "$HOME/.codex/auth.json" >/dev/null
+jq -e '.tokens.access_token and .tokens.refresh_token and .tokens.account_id' "${CODEX_HOME:-$HOME/.codex}/auth.json" >/dev/null
 ```
 
 If this fails, run the local Codex login flow outside the gator launch. If Codex was recently reauthenticated and gateway refresh fails later, relaunch with `--reset-refresh` once.
@@ -150,10 +150,9 @@ pr_number="<digits-only>"
 [[ "$pr_number" =~ ^[0-9]+$ ]] || { echo "invalid PR number" >&2; exit 1; }
 ```
 
-Sandbox names must be DNS-1123 labels of at most **19 characters**, including
-any suffix. The gateway reserves room for workspace, sandbox, and service
-segments in one DNS label; this limit applies to every compute driver. Use
-short names and validate them before launching:
+The launcher accepts DNS-1123 labels of at most **19 characters**, including
+any suffix, for compatibility with older gateways. Use short names and
+validate them before launching.
 
 ```bash
 sandbox_name="gtr-pr-${pr_number}-watch"
@@ -337,8 +336,8 @@ CODEX_MODEL=gpt-5.6-sol \
 ```
 
 If the installed Codex CLI is too old for a model, create a temporary copy of `.agents/agents/gator/`, adjust only that temporary Dockerfile, and launch with that generated context. Keep the repo Dockerfile unchanged unless the version bump is the intended code change.
-The short `-exp` suffix below identifies an experimental watcher; keep its full
-name within 19 characters.
+The short `-exp` suffix below identifies an experimental watcher. Keep its full
+name within the launcher's 19-character limit.
 
 Example shape:
 

@@ -116,6 +116,7 @@ pub(super) fn http_context(
         agent_proposals,
         workspace,
         endpoint_observation_tx: signals.endpoint_observation,
+        allow_plaintext_credentials: false,
     }
 }
 
@@ -514,6 +515,7 @@ mod tests {
             agent_proposals: openshell_core::proposals::AgentProposals::default(),
             workspace: String::new(),
             endpoint_observation_tx: None,
+            allow_plaintext_credentials: false,
         }
     }
 

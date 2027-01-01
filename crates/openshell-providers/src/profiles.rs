@@ -8,8 +8,8 @@ use openshell_core::mcp::{
     canonicalize_mcp_versions, parse_mcp_versions,
 };
 use openshell_core::proto::{
-    GraphqlOperation, L7Allow, L7DenyRule, L7QueryMatcher, L7Rule, McpOptions, NetworkBinary,
-    NetworkEndpoint, NetworkPolicyRule, ProviderCredentialRefresh,
+    GraphqlOperation, JwtBearerScopePlacement, L7Allow, L7DenyRule, L7QueryMatcher, L7Rule,
+    McpOptions, NetworkBinary, NetworkEndpoint, NetworkPolicyRule, ProviderCredentialRefresh,
     ProviderCredentialRefreshMaterial, ProviderCredentialRefreshOutput,
     ProviderCredentialRefreshStrategy, ProviderCredentialTokenGrantSubjectToken,
     ProviderCredentialTokenGrantType, ProviderProfile, ProviderProfileCategory,
@@ -17,10 +17,13 @@ use openshell_core::proto::{
 };
 use openshell_core::secrets::uses_reserved_revision_namespace;
 use openshell_policy::{
-    L7EndpointFields, L7Protocol, network_access_preset_from_str, network_access_preset_to_str,
+    GRAPHQL_REGISTRY_EXACT_NAMES_MESSAGE, GRAPHQL_REGISTRY_FIELDS_MESSAGE,
+    GRAPHQL_REGISTRY_OPERATION_NAME_MESSAGE, L7DenyRuleFields, L7EndpointFields, L7Protocol,
+    graphql_registry_entry_lacks_matcher, graphql_registry_entry_names_are_exact,
+    network_access_preset_from_str, network_access_preset_to_str,
     network_enforcement_mode_from_str, network_enforcement_mode_to_str, network_tls_mode_from_str,
     network_tls_mode_to_str, validate_endpoint_modes, validate_explicit_tcp_additional_fields,
-    validate_l7_endpoint_semantics,
+    validate_l7_deny_rule_matchers, validate_l7_endpoint_semantics,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -36,6 +39,14 @@ pub enum ProfileError {
     Parse(#[from] serde_yml::Error),
     #[error("failed to parse provider profile JSON: {0}")]
     JsonParse(#[from] serde_json::Error),
+    /// A GraphQL operation rule set `fields: []`. Caught on the raw authored
+    /// text, because the typed profile holds `fields` as a `Vec` and cannot
+    /// tell an explicitly empty list from an omitted key.
+    #[error(
+        "provider profile has an invalid GraphQL operation rule at {path}: {}",
+        openshell_policy::EMPTY_GRAPHQL_FIELDS_MESSAGE
+    )]
+    EmptyGraphqlFields { path: String },
     #[error("provider profile id is required")]
     MissingId,
     #[error("duplicate provider profile id: {0}")]
@@ -255,6 +266,10 @@ pub struct CredentialRefreshProfile {
     pub strategy: ProviderCredentialRefreshStrategy,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub audience: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_placement: Option<JwtBearerScopePlacement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
@@ -290,6 +305,8 @@ impl PartialEq for CredentialRefreshProfile {
     fn eq(&self, other: &Self) -> bool {
         self.strategy == other.strategy
             && self.token_url == other.token_url
+            && self.audience == other.audience
+            && self.scope_placement == other.scope_placement
             && self.scopes == other.scopes
             && self.refresh_before_seconds == other.refresh_before_seconds
             && self.max_lifetime_seconds == other.max_lifetime_seconds
@@ -350,6 +367,7 @@ pub struct EndpointProfile {
     pub websocket_credential_rewrite: bool,
     pub request_body_credential_rewrite: bool,
     pub allow_uninspected_credentials: bool,
+    pub allow_plaintext_credentials: bool,
     pub persisted_queries: String,
     pub graphql_persisted_queries: HashMap<String, GraphqlOperationProfile>,
     pub graphql_max_body_bytes: u32,
@@ -405,6 +423,8 @@ struct EndpointProfileSerde {
     request_body_credential_rewrite: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     allow_uninspected_credentials: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    allow_plaintext_credentials: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     persisted_queries: String,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -632,6 +652,116 @@ pub struct L7DenyRuleProfile {
 impl L7DenyRuleProfile {
     fn has_tool_selector(&self) -> bool {
         self.params.contains_key("name") || self.tool.is_some()
+    }
+
+    /// This rule as the shared validators' view of a deny rule.
+    fn matcher_fields<'a>(&'a self, protocol: &'a str) -> L7DenyRuleFields<'a> {
+        L7DenyRuleFields {
+            protocol,
+            method: &self.method,
+            path: &self.path,
+            has_query: !self.query.is_empty(),
+            operation_type: &self.operation_type,
+            operation_name: &self.operation_name,
+            has_fields: !self.fields.is_empty(),
+        }
+    }
+}
+
+/// Report deny-rule matcher violations for one profile endpoint.
+///
+/// A provider profile is lowered into the same policy the supervisor loads, so
+/// an incomplete deny rule must fail the profile, not surface later as a
+/// load-time error on a policy the operator never wrote by hand.
+fn collect_deny_rule_matcher_diagnostics(
+    source: &str,
+    profile_id: &str,
+    index: usize,
+    protocol: &str,
+    deny_rules: Option<&Vec<L7DenyRuleProfile>>,
+    diagnostics: &mut Vec<ProfileValidationDiagnostic>,
+) {
+    let Some(deny_rules) = deny_rules else {
+        return;
+    };
+    for (deny_idx, deny_rule) in deny_rules.iter().enumerate() {
+        for violation in validate_l7_deny_rule_matchers(&deny_rule.matcher_fields(protocol)) {
+            let field = violation.field;
+            diagnostics.push(ProfileValidationDiagnostic::error(
+                source,
+                profile_id,
+                format!("endpoints[{index}].deny_rules[{deny_idx}]{field}"),
+                violation.message,
+            ));
+        }
+    }
+}
+
+/// Report persisted-query registry problems for one profile endpoint.
+///
+/// The registry is checked on every protocol, because a `websocket` endpoint
+/// carries GraphQL operation policy too. `operation_type` names one concrete
+/// operation, so the matcher wildcard is not accepted here, and an entry
+/// declares every matcher a deny rule on the endpoint uses.
+fn collect_graphql_registry_diagnostics(
+    source: &str,
+    profile_id: &str,
+    index: usize,
+    endpoint: &EndpointProfile,
+    diagnostics: &mut Vec<ProfileValidationDiagnostic>,
+) {
+    let deny_rules = endpoint.deny_rules.as_deref().unwrap_or_default();
+    let deny_selects_fields = deny_rules.iter().any(|rule| !rule.fields.is_empty());
+    let deny_selects_name = deny_rules
+        .iter()
+        .any(|rule| !rule.operation_name.is_empty());
+    let mut registry: Vec<_> = endpoint.graphql_persisted_queries.iter().collect();
+    registry.sort_by_key(|(key, _)| *key);
+    for (key, operation) in registry {
+        let loc = format!("endpoints[{index}].graphql_persisted_queries.{key}");
+        if !matches!(
+            operation.operation_type.as_str(),
+            "query" | "mutation" | "subscription"
+        ) {
+            diagnostics.push(ProfileValidationDiagnostic::error(
+                source,
+                profile_id,
+                loc.clone(),
+                "operation_type must be query, mutation, or subscription",
+            ));
+        }
+        for (lacks_matcher, message) in [
+            (
+                !graphql_registry_entry_names_are_exact(
+                    &operation.operation_name,
+                    operation.fields.iter().map(String::as_str),
+                ),
+                GRAPHQL_REGISTRY_EXACT_NAMES_MESSAGE,
+            ),
+            (
+                graphql_registry_entry_lacks_matcher(
+                    deny_selects_fields,
+                    !operation.fields.is_empty(),
+                ),
+                GRAPHQL_REGISTRY_FIELDS_MESSAGE,
+            ),
+            (
+                graphql_registry_entry_lacks_matcher(
+                    deny_selects_name,
+                    !operation.operation_name.is_empty(),
+                ),
+                GRAPHQL_REGISTRY_OPERATION_NAME_MESSAGE,
+            ),
+        ] {
+            if lacks_matcher {
+                diagnostics.push(ProfileValidationDiagnostic::error(
+                    source,
+                    profile_id,
+                    loc.clone(),
+                    message,
+                ));
+            }
+        }
     }
 }
 
@@ -1069,6 +1199,22 @@ impl ProviderTypeProfile {
                 ));
             }
 
+            collect_deny_rule_matcher_diagnostics(
+                source,
+                &self.id,
+                index,
+                &endpoint.protocol,
+                endpoint.deny_rules.as_ref(),
+                &mut diagnostics,
+            );
+            collect_graphql_registry_diagnostics(
+                source,
+                &self.id,
+                index,
+                endpoint,
+                &mut diagnostics,
+            );
+
             if !is_mcp_protocol(&endpoint.protocol) {
                 continue;
             }
@@ -1169,6 +1315,7 @@ pub fn is_gateway_mintable_strategy(strategy: ProviderCredentialRefreshStrategy)
         strategy,
         ProviderCredentialRefreshStrategy::Oauth2RefreshToken
             | ProviderCredentialRefreshStrategy::Oauth2ClientCredentials
+            | ProviderCredentialRefreshStrategy::Oauth2JwtBearer
             | ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt
             | ProviderCredentialRefreshStrategy::AwsStsAssumeRole
             | ProviderCredentialRefreshStrategy::GithubAppInstallation
@@ -1418,6 +1565,7 @@ pub fn provider_refresh_strategy_from_yaml(raw: &str) -> Option<ProviderCredenti
         "oauth2_client_credentials" => {
             Some(ProviderCredentialRefreshStrategy::Oauth2ClientCredentials)
         }
+        "oauth2_jwt_bearer" => Some(ProviderCredentialRefreshStrategy::Oauth2JwtBearer),
         "google_service_account_jwt" => {
             Some(ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt)
         }
@@ -1436,6 +1584,7 @@ pub fn provider_refresh_strategy_to_yaml(
         ProviderCredentialRefreshStrategy::External => "external",
         ProviderCredentialRefreshStrategy::Oauth2RefreshToken => "oauth2_refresh_token",
         ProviderCredentialRefreshStrategy::Oauth2ClientCredentials => "oauth2_client_credentials",
+        ProviderCredentialRefreshStrategy::Oauth2JwtBearer => "oauth2_jwt_bearer",
         ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt => "google_service_account_jwt",
         ProviderCredentialRefreshStrategy::AwsStsAssumeRole => "aws_sts_assume_role",
         ProviderCredentialRefreshStrategy::GithubAppInstallation => "github_app_installation",
@@ -1468,6 +1617,8 @@ fn credential_refresh_from_proto(refresh: &ProviderCredentialRefresh) -> Credent
         strategy: ProviderCredentialRefreshStrategy::try_from(refresh.strategy)
             .unwrap_or(ProviderCredentialRefreshStrategy::Unspecified),
         token_url: refresh.token_url.clone(),
+        audience: refresh.audience.clone(),
+        scope_placement: (refresh.scope_placement != 0).then(|| refresh.scope_placement()),
         scopes: refresh.scopes.clone(),
         refresh_before_seconds: 0,
         refresh_before_wkt: ProfileDurationWkt::from_proto(refresh.refresh_before),
@@ -1511,6 +1662,8 @@ fn credential_refresh_to_proto(refresh: &CredentialRefreshProfile) -> ProviderCr
     ProviderCredentialRefresh {
         strategy: refresh.strategy as i32,
         token_url: refresh.token_url.clone(),
+        audience: refresh.audience.clone(),
+        scope_placement: refresh.scope_placement.unwrap_or_default() as i32,
         scopes: refresh.scopes.clone(),
         refresh_before: profile_duration_to_proto(
             refresh.refresh_before_wkt,
@@ -1681,6 +1834,7 @@ fn endpoint_to_proto(endpoint: &EndpointProfile) -> NetworkEndpoint {
         websocket_credential_rewrite: endpoint.websocket_credential_rewrite,
         request_body_credential_rewrite: endpoint.request_body_credential_rewrite,
         allow_uninspected_credentials: endpoint.allow_uninspected_credentials,
+        allow_plaintext_credentials: endpoint.allow_plaintext_credentials,
         provider_credentialed: false,
         token_grant_owner: String::new(),
         forward_request_id: false,
@@ -1740,6 +1894,7 @@ fn endpoint_from_proto(endpoint: &NetworkEndpoint) -> EndpointProfile {
         websocket_credential_rewrite: endpoint.websocket_credential_rewrite,
         request_body_credential_rewrite: endpoint.request_body_credential_rewrite,
         allow_uninspected_credentials: endpoint.allow_uninspected_credentials,
+        allow_plaintext_credentials: endpoint.allow_plaintext_credentials,
         persisted_queries: endpoint.persisted_queries.clone(),
         graphql_persisted_queries: endpoint
             .graphql_persisted_queries
@@ -1996,7 +2151,37 @@ fn graphql_operation_from_proto(operation: &GraphqlOperation) -> GraphqlOperatio
     }
 }
 
+/// Reject `fields: []` on a GraphQL operation rule of an authored profile.
+///
+/// Profile lint and profile loading both deserialize `fields` into a `Vec`,
+/// which collapses an explicitly empty list into an omitted key, so the parsed
+/// authored document is the only place the distinction survives.
+///
+/// Each caller parses with the parser its typed parse uses, because JSON is not
+/// a strict subset of YAML.
+fn reject_empty_graphql_operation_fields(root: &serde_yml::Value) -> Result<(), ProfileError> {
+    root.get("endpoints")
+        .and_then(|endpoints| endpoints.untag_ref().as_sequence())
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .find_map(|(index, endpoint)| {
+            let rule = openshell_policy::first_empty_graphql_fields(endpoint)?;
+            // Bound the assembled path, not the part the schema handed back:
+            // `rule` arrives already capped, so prefixing the endpoint here
+            // would carry the diagnostic past the cap by the width of the
+            // prefix.
+            Some(ProfileError::EmptyGraphqlFields {
+                path: openshell_policy::bound_diagnostic_path(format!("endpoints[{index}].{rule}")),
+            })
+        })
+        .map_or(Ok(()), Err)
+}
+
 pub fn parse_profile_yaml(input: &str) -> Result<ProviderTypeProfile, ProfileError> {
+    // Same parser as the typed parse below, so the two cannot disagree about
+    // which documents exist.
+    reject_empty_graphql_operation_fields(&serde_yml::from_str(input)?)?;
     Ok(openshell_core::yaml::from_str_with_object_paths::<
         ProviderTypeProfile,
     >(
@@ -2025,7 +2210,16 @@ pub fn parse_profile_yaml(input: &str) -> Result<ProviderTypeProfile, ProfileErr
 }
 
 pub fn parse_profile_json(input: &str) -> Result<ProviderTypeProfile, ProfileError> {
-    Ok(serde_json::from_str::<ProviderTypeProfile>(input)?)
+    // Parse as JSON, the way the typed parse below does, then view it through
+    // the shared scan.
+    let document = serde_yml::to_value(&serde_json::from_str::<serde_json::Value>(input)?)?;
+    reject_empty_graphql_operation_fields(&document)?;
+    let profile = serde_json::from_str::<ProviderTypeProfile>(input)?;
+    // JSON also decodes an object written as an array of its values in order,
+    // which the scan above cannot read. The YAML decoder requires an object.
+    serde_yml::from_value::<ProviderTypeProfile>(&document)
+        .map_err(<serde_json::Error as de::Error>::custom)?;
+    Ok(profile)
 }
 
 pub fn profile_to_yaml(profile: &ProviderTypeProfile) -> Result<String, ProfileError> {
@@ -2151,12 +2345,54 @@ fn is_valid_profile_id(id: &str) -> bool {
         })
 }
 
+fn uninspected_credentials_diagnostic(
+    source: &str,
+    profile_id: &str,
+    index: usize,
+    endpoint: &EndpointProfile,
+    mode: &str,
+) -> ProfileValidationDiagnostic {
+    ProfileValidationDiagnostic::error(
+        source,
+        profile_id,
+        format!("endpoints[{index}].allow_uninspected_credentials"),
+        format!(
+            "credentialed endpoint '{}:{}' uses {mode}; configure L7 inspection or explicitly set allow_uninspected_credentials: true",
+            endpoint.host, endpoint.port
+        ),
+    )
+}
+
 #[must_use]
 pub fn validate_profile_set(
     profiles: &[(String, ProviderTypeProfile)],
 ) -> Vec<ProfileValidationDiagnostic> {
     let mut diagnostics = validate_catalog_profiles(profiles);
     for (source, profile) in profiles {
+        // The gateway's lint, import and update handlers receive a profile
+        // already decoded from proto, so they never reach the authored-text
+        // checks the CLI runs. They all call this, which is where the
+        // endpoint-level checks belong: a profile is lowered into the same
+        // policy the supervisor loads.
+        diagnostics.extend(profile.validate_before_lowering(source));
+        // Profiles stored before this requirement must still load, or one of
+        // them would invalidate the whole catalog. Sandbox admission and the
+        // supervisor enforce the same rule on the effective policy.
+        for (index, endpoint) in profile.endpoints.iter().enumerate() {
+            if profile.has_credentialed_endpoints()
+                && !endpoint.allow_uninspected_credentials
+                && endpoint.protocol.trim().eq_ignore_ascii_case("tcp")
+                && !endpoint.tls.trim().eq_ignore_ascii_case("skip")
+            {
+                diagnostics.push(uninspected_credentials_diagnostic(
+                    source,
+                    profile.id.trim(),
+                    index,
+                    endpoint,
+                    "protocol: tcp",
+                ));
+            }
+        }
         for credential in &profile.credentials {
             let refresh = credential
                 .refresh
@@ -2187,6 +2423,11 @@ pub fn validate_profile_set(
 
 /// Validate a loaded catalog without preventing owners from reading and
 /// replacing legacy credential endpoint paths. Minting checks the original URL.
+///
+/// Deny-rule matchers are left to [`validate_profile_set`] for the same reason.
+/// One error here makes the whole catalog unusable, so a profile stored before
+/// the matchers were required would block its own repair and every sandbox that
+/// can see it. The supervisor still refuses the policy such a profile produces.
 #[must_use]
 pub fn validate_catalog_profiles(
     profiles: &[(String, ProviderTypeProfile)],
@@ -2477,6 +2718,41 @@ pub fn validate_catalog_profiles(
             }
 
             if let Some(refresh) = credential.refresh.as_ref() {
+                if refresh.strategy == ProviderCredentialRefreshStrategy::Oauth2JwtBearer {
+                    if let Err(reason) =
+                        openshell_core::token_endpoint::parse_token_endpoint(&refresh.token_url)
+                    {
+                        diagnostics.push(ProfileValidationDiagnostic::error(
+                            source,
+                            profile_id,
+                            "credentials.refresh.token_url",
+                            format!("token_url {reason}"),
+                        ));
+                    }
+                    if refresh.audience.trim().is_empty() {
+                        diagnostics.push(ProfileValidationDiagnostic::error(
+                            source,
+                            profile_id,
+                            "credentials.refresh.audience",
+                            "oauth2_jwt_bearer requires an audience",
+                        ));
+                    }
+                    if refresh.scope_placement == Some(JwtBearerScopePlacement::Unspecified) {
+                        diagnostics.push(ProfileValidationDiagnostic::error(
+                            source,
+                            profile_id,
+                            "credentials.refresh.scope_placement",
+                            "scope_placement must be form or jwt",
+                        ));
+                    }
+                } else if !refresh.audience.is_empty() || refresh.scope_placement.is_some() {
+                    diagnostics.push(ProfileValidationDiagnostic::error(
+                        source,
+                        profile_id,
+                        "credentials.refresh",
+                        "audience and scope_placement require oauth2_jwt_bearer",
+                    ));
+                }
                 if refresh.strategy == ProviderCredentialRefreshStrategy::GithubAppInstallation {
                     if credential.env_vars.is_empty() {
                         diagnostics.push(ProfileValidationDiagnostic::error(
@@ -3205,24 +3481,32 @@ pub fn validate_catalog_profiles(
                 }
             }
 
-            if profile.has_credentialed_endpoints()
-                && !endpoint.allow_uninspected_credentials
-                && (endpoint.protocol.trim().is_empty()
-                    || endpoint.tls.trim().eq_ignore_ascii_case("skip"))
+            let protocol = endpoint.protocol.trim();
+            if endpoint.allow_plaintext_credentials
+                && (endpoint.tls.trim().eq_ignore_ascii_case("skip")
+                    || !(protocol.is_empty() || openshell_policy::is_http_l7_protocol(protocol)))
             {
-                let mode = if endpoint.protocol.trim().is_empty() {
-                    "L4-only"
-                } else {
-                    "tls: skip"
-                };
                 diagnostics.push(ProfileValidationDiagnostic::error(
                     source,
                     profile_id,
-                    format!("endpoints[{index}].allow_uninspected_credentials"),
-                    format!(
-                        "credentialed endpoint '{}:{}' uses {mode}; configure L7 inspection or explicitly set allow_uninspected_credentials: true",
-                        endpoint.host, endpoint.port
-                    ),
+                    format!("endpoints[{index}].allow_plaintext_credentials"),
+                    openshell_policy::PLAINTEXT_CREDENTIALS_ENDPOINT_ERROR,
+                ));
+            }
+
+            let uninspected_mode = if protocol.is_empty() {
+                Some("L4-only")
+            } else if endpoint.tls.trim().eq_ignore_ascii_case("skip") {
+                Some("tls: skip")
+            } else {
+                None
+            };
+            if profile.has_credentialed_endpoints()
+                && !endpoint.allow_uninspected_credentials
+                && let Some(mode) = uninspected_mode
+            {
+                diagnostics.push(uninspected_credentials_diagnostic(
+                    source, profile_id, index, endpoint, mode,
                 ));
             }
         }
@@ -3942,6 +4226,301 @@ mod tests {
             token_grant_to_proto(&token_grant_from_proto(&absent_grant))
                 .cache_ttl
                 .is_none()
+        );
+    }
+
+    /// Profile validation must hold the registry to the same rules as a
+    /// policy: a concrete `operation_type` on any protocol, and the fields a
+    /// field-based deny selects on, since a profile is lowered into the policy
+    /// the supervisor loads.
+    #[test]
+    fn profile_validation_checks_the_persisted_query_registry() {
+        fn diagnostics(yaml: &str) -> String {
+            let profile = parse_profile_yaml(yaml).expect("fixture parses");
+            profile
+                .validate_before_lowering(yaml)
+                .iter()
+                .map(|d| format!("{d:?}"))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        }
+
+        let wildcard_on_websocket = r#"
+id: reg
+display_name: Reg
+endpoints:
+  - host: api.example.com
+    port: 443
+    protocol: websocket
+    enforcement: enforce
+    graphql_persisted_queries:
+      abc123: { operation_type: "*" }
+"#;
+        assert!(
+            diagnostics(wildcard_on_websocket).contains("operation_type must be"),
+            "a registry entry is checked on websocket too, not only on graphql"
+        );
+
+        let deny_selects_fields = r"
+id: reg
+display_name: Reg
+endpoints:
+  - host: api.example.com
+    port: 443
+    protocol: graphql
+    enforcement: enforce
+    graphql_persisted_queries:
+      abc123: { operation_type: query }
+    deny_rules:
+      - { operation_type: query, fields: [payroll] }
+";
+        assert!(
+            diagnostics(deny_selects_fields).contains("declares no fields"),
+            "an entry must list the fields a deny rule selects on"
+        );
+
+        let complete = deny_selects_fields.replace(
+            "abc123: { operation_type: query }",
+            "abc123: { operation_type: query, fields: [payroll] }",
+        );
+        assert_eq!(
+            diagnostics(&complete),
+            "",
+            "the completed registry must raise nothing"
+        );
+
+        // The same requirement on the name axis. The entry carries fields here
+        // so the fields rule cannot be what fires.
+        let deny_selects_name = r"
+id: reg
+display_name: Reg
+endpoints:
+  - host: api.example.com
+    port: 443
+    protocol: graphql
+    enforcement: enforce
+    graphql_persisted_queries:
+      abc123: { operation_type: query, fields: [payroll] }
+    deny_rules:
+      - { operation_type: query, operation_name: Review }
+";
+        assert!(
+            diagnostics(deny_selects_name).contains("declares no operation_name"),
+            "an entry must name its operation when a deny rule selects on the name"
+        );
+        assert_eq!(
+            diagnostics(&deny_selects_name.replace(
+                "abc123: { operation_type: query, fields: [payroll] }",
+                "abc123: { operation_type: query, operation_name: Public, fields: [payroll] }",
+            )),
+            "",
+            "a named entry must raise nothing"
+        );
+    }
+
+    #[test]
+    fn tagged_empty_graphql_field_lists_are_rejected() {
+        for (endpoints, rule) in [
+            ("", "{ operation_type: query, fields: !List [] }"),
+            ("", "!Rule { operation_type: query, fields: [] }"),
+            ("!Endpoints", "{ operation_type: query, fields: [] }"),
+        ] {
+            let yaml = format!(
+                "id: tagged\ndisplay_name: Tagged\nendpoints: {endpoints}\n  - host: api.example.com\n    port: 443\n    protocol: graphql\n    enforcement: enforce\n    rules:\n      - allow: {rule}\n"
+            );
+            let error = parse_profile_yaml(&yaml)
+                .expect_err(&format!("{yaml} must be rejected"))
+                .to_string();
+            assert!(error.contains("list must not be empty"), "{yaml}: {error}");
+        }
+    }
+
+    /// serde reads a JSON array as an object's values in order, so every object
+    /// must be written as one.
+    #[test]
+    fn json_profile_rejects_objects_written_as_arrays() {
+        let profile = |endpoint: &str| {
+            format!(r#"{{"id":"jp","display_name":"JP","endpoints":[{endpoint}]}}"#)
+        };
+        let endpoint = |body: &str| {
+            profile(&format!(
+                r#"{{"host":"api.example.com","port":443,"protocol":"graphql","enforcement":"enforce",{body}}}"#
+            ))
+        };
+        let valid =
+            endpoint(r#""rules":[{"allow":{"operation_type":"query","fields":["viewer"]}}]"#);
+        parse_profile_json(&valid).expect("the object form must parse");
+        for input in [
+            endpoint(r#""rules":[{"allow":["","","",{},"query","",[],{},null]}]"#),
+            endpoint(r#""rules":[[{"operation_type":"query"}]]"#),
+            endpoint(r#""deny_rules":[["","","",{},"query","",[],{},null]]"#),
+            endpoint(r#""graphql_persisted_queries":{"abc123":["query","",[]]}"#),
+        ] {
+            let error = parse_profile_json(&input)
+                .expect_err(&format!("{input} must be rejected"))
+                .to_string();
+            assert!(error.contains("expected mapping"), "{input}: {error}");
+        }
+    }
+
+    /// The JSON precheck must use the JSON parser.
+    ///
+    /// A profile can be valid JSON and invalid YAML: YAML rejects a literal
+    /// DEL, JSON accepts it. Both encodings of the same profile must be
+    /// rejected the same way.
+    #[test]
+    fn json_profile_precheck_rejects_empty_fields_in_both_encodings() {
+        let escaped = r#"{"id":"jp","display_name":"JP","description":"desc\u007fhere",
+          "endpoints":[{"host":"api.example.com","port":443,"protocol":"graphql",
+          "enforcement":"enforce","rules":[{"allow":{"operation_type":"*","fields":[]}}]}]}"#;
+        let literal = escaped.replace("\\u007f", "\u{7f}");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&literal).is_ok(),
+            "the literal encoding must still be valid JSON for this to be a real case"
+        );
+        assert!(
+            serde_yml::from_str::<serde_yml::Value>(&literal).is_err(),
+            "the literal encoding must be invalid YAML for this to cover both parsers"
+        );
+        for (label, input) in [("escaped", escaped), ("literal", literal.as_str())] {
+            let error = parse_profile_json(input)
+                .expect_err(&format!("{label} encoding must be rejected"))
+                .to_string();
+            assert!(
+                error.contains("list must not be empty"),
+                "{label} encoding must name the empty list, got: {error}"
+            );
+        }
+    }
+
+    /// Profile parsing must reject `fields: []` on a GraphQL operation rule
+    /// and accept the `operation_type: "*"` wildcard.
+    ///
+    /// A profile holds `fields` as a `Vec`, so an explicitly empty list stops
+    /// being distinguishable from an omitted key the moment it deserializes,
+    /// and a profile is lowered into the same policy the supervisor loads. The
+    /// check therefore runs on the authored text, for both authored formats.
+    #[test]
+    fn profile_parsing_rejects_empty_graphql_fields_and_accepts_the_wildcard() {
+        fn profile(protocol: &str, body: &str) -> String {
+            format!(
+                r"
+id: graphql-shape
+display_name: GraphQL Shape
+endpoints:
+  - host: api.example.com
+    port: 443
+    protocol: {protocol}
+    enforcement: enforce
+{body}
+"
+            )
+        }
+
+        for (protocol, body, rejected) in [
+            (
+                "graphql",
+                "    rules:\n      - allow: { operation_type: \"*\", fields: [payroll] }",
+                false,
+            ),
+            (
+                "graphql",
+                "    deny_rules:\n      - { operation_type: \"*\", fields: [payroll] }",
+                false,
+            ),
+            (
+                "graphql",
+                "    deny_rules:\n      - { operation_type: mutation, fields: [deleteUser] }",
+                false,
+            ),
+            // A complete transport rule keeps its meaning beside `fields: []`.
+            (
+                "websocket",
+                "    deny_rules:\n      - { method: GET, path: \"/events/**\", fields: [] }",
+                false,
+            ),
+            (
+                "graphql",
+                "    rules:\n      - allow: { operation_type: mutation, fields: [] }",
+                true,
+            ),
+            (
+                "graphql",
+                "    deny_rules:\n      - { operation_type: mutation, fields: [] }",
+                true,
+            ),
+            // A double-quoted key spells `fields` without those literal bytes,
+            // so the check cannot be short-circuited on a text scan.
+            (
+                "graphql",
+                "    deny_rules:\n      - { operation_type: mutation, \"fiel\\x64s\": [] }",
+                true,
+            ),
+        ] {
+            let yaml = profile(protocol, body);
+            let parsed = parse_profile_yaml(&yaml);
+            assert_eq!(
+                parsed.is_err(),
+                rejected,
+                "yaml `{body}` on {protocol}: {parsed:?}"
+            );
+            if let Err(error) = parsed {
+                let message = error.to_string();
+                assert!(
+                    message.contains("list must not be empty"),
+                    "the diagnostic must name the empty list, got: {message}"
+                );
+            }
+            // JSON is the other authored format and must agree.
+            let document: serde_json::Value =
+                serde_yml::from_str(&yaml).expect("fixture converts to JSON");
+            let json = serde_json::to_string(&document).expect("fixture serializes");
+            assert_eq!(
+                parse_profile_json(&json).is_err(),
+                rejected,
+                "json `{body}` on {protocol}"
+            );
+        }
+    }
+
+    /// A provider-profile diagnostic must respect the path cap once the
+    /// endpoint prefix is on it.
+    ///
+    /// `first_empty_graphql_fields` bounds the endpoint-relative path it
+    /// returns, so prefixing `endpoints[0].` here carried the assembled
+    /// diagnostic past the cap by the width of that prefix — 1,037 bytes for a
+    /// registry key long enough to reach the bound. The cap belongs on the
+    /// finished path, so the prefix is inside it rather than added to it.
+    #[test]
+    fn provider_profile_diagnostic_paths_stay_within_the_cap() {
+        // Long enough that the endpoint-relative path alone reaches the bound,
+        // so the prefix is what used to carry the result past it.
+        let key = "k".repeat(openshell_policy::MAX_DIAGNOSTIC_PATH_BYTES);
+        let yaml = format!(
+            r"
+id: graphql-shape
+display_name: GraphQL Shape
+endpoints:
+  - host: api.example.com
+    port: 443
+    protocol: graphql
+    enforcement: enforce
+    graphql_persisted_queries:
+      {key}: {{ operation_type: query, fields: [] }}
+"
+        );
+        let Err(ProfileError::EmptyGraphqlFields { path }) = parse_profile_yaml(&yaml) else {
+            panic!("an explicitly empty fields list must be rejected");
+        };
+        assert!(
+            path.starts_with("endpoints[0].graphql_persisted_queries."),
+            "the diagnostic must still name where the rule sits: {path}"
+        );
+        assert!(
+            path.len() <= openshell_policy::MAX_DIAGNOSTIC_PATH_BYTES,
+            "the assembled path must respect the {}-byte cap, got {} bytes",
+            openshell_policy::MAX_DIAGNOSTIC_PATH_BYTES,
+            path.len()
         );
     }
 
@@ -5374,6 +5953,46 @@ endpoints:
     }
 
     #[test]
+    fn jwt_bearer_profile_round_trips_and_rejects_incompatible_fields() {
+        let yaml = r"
+id: jwt-service
+display_name: JWT Service
+credentials:
+  - name: access_token
+    env_vars: [ACCESS_TOKEN]
+    refresh:
+      strategy: oauth2_jwt_bearer
+      token_url: https://auth.example.org/token
+      audience: urn:example:service
+      scope_placement: jwt
+      scopes: [read]
+";
+        let profile = parse_profile_yaml(yaml).unwrap();
+        let validate = |profile| validate_profile_set(&[("profile.yaml".into(), profile)]);
+        assert!(validate(profile.clone()).is_empty());
+        let proto = profile.to_proto();
+        let refresh = proto.credentials[0].refresh.as_ref().unwrap();
+        assert_eq!(refresh.audience, "urn:example:service");
+        assert_eq!(
+            refresh.scope_placement(),
+            super::JwtBearerScopePlacement::Jwt
+        );
+        let exported = profile_to_yaml(&ProviderTypeProfile::from_proto(&proto)).unwrap();
+        assert_eq!(parse_profile_yaml(&exported).unwrap(), profile);
+        for invalid in [
+            yaml.replace("urn:example:service", "''"),
+            yaml.replace("https://auth.example.org/token", "''"),
+            yaml.replace("oauth2_jwt_bearer", "oauth2_client_credentials"),
+        ] {
+            assert!(!validate(parse_profile_yaml(&invalid).unwrap()).is_empty());
+        }
+        assert!(
+            parse_profile_yaml(&yaml.replace("scope_placement: jwt", "scope_placement: both"))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn profile_refresh_metadata_round_trips_through_proto_and_yaml() {
         let profile = parse_profile_yaml(
             r"
@@ -6430,8 +7049,9 @@ endpoints:
 
     #[test]
     fn credentialed_profile_requires_opt_in_for_l4_endpoint() {
-        let profile = parse_profile_yaml(
-            r"
+        for protocol in ["", "    protocol: tcp\n"] {
+            let profile = parse_profile_yaml(&format!(
+                r"
 id: raw
 display_name: Raw
 credentials:
@@ -6440,13 +7060,17 @@ credentials:
 endpoints:
   - host: raw.example.com
     port: 443
-",
-        )
-        .expect("profile should parse");
-        let diagnostics = validate_profile_set(&[("raw.yaml".to_string(), profile)]);
-        assert!(diagnostics.iter().any(|diagnostic| {
-            diagnostic.field == "endpoints[0].allow_uninspected_credentials"
-        }));
+{protocol}"
+            ))
+            .expect("profile should parse");
+            let diagnostics = validate_profile_set(&[("raw.yaml".to_string(), profile)]);
+            assert!(
+                diagnostics.iter().any(|diagnostic| {
+                    diagnostic.field == "endpoints[0].allow_uninspected_credentials"
+                }),
+                "{protocol:?}: {diagnostics:?}"
+            );
+        }
 
         let opted_in = parse_profile_yaml(
             r"
@@ -6463,6 +7087,69 @@ endpoints:
         )
         .expect("profile should parse");
         assert!(validate_profile_set(&[("raw.yaml".to_string(), opted_in)]).is_empty());
+    }
+
+    #[test]
+    fn stored_native_tcp_profile_without_opt_in_does_not_invalidate_the_catalog() {
+        let profile = parse_profile_yaml(
+            r"
+id: raw
+display_name: Raw
+credentials:
+  - name: token
+    env_vars: [TOKEN]
+endpoints:
+  - host: raw.example.com
+    port: 5432
+    protocol: tcp
+",
+        )
+        .expect("profile should parse");
+        let profiles = [("stored".to_string(), profile)];
+        assert!(super::validate_catalog_profiles(&profiles).is_empty());
+        assert_eq!(validate_profile_set(&profiles).len(), 1);
+    }
+
+    #[test]
+    fn plaintext_credentials_opt_in_is_limited_to_http_profile_endpoints() {
+        let profile = |settings: &str| {
+            parse_profile_yaml(&format!(
+                r"
+id: raw
+display_name: Raw
+credentials:
+  - name: token
+    env_vars: [TOKEN]
+endpoints:
+  - host: raw.example.com
+    port: 8080
+    allow_uninspected_credentials: true
+    allow_plaintext_credentials: true
+{settings}"
+            ))
+            .expect("profile should parse")
+        };
+
+        let l4 = profile("");
+        assert!(validate_profile_set(&[("raw.yaml".to_string(), l4.clone())]).is_empty());
+        assert!(l4.to_proto().endpoints[0].allow_plaintext_credentials);
+
+        let inspected = profile("    protocol: rest\n    access: full\n");
+        assert!(validate_profile_set(&[("raw.yaml".to_string(), inspected)]).is_empty());
+
+        for settings in [
+            "    protocol: tcp\n",
+            "    tls: skip\n",
+            "    protocol: rest\n    access: full\n    tls: skip\n",
+        ] {
+            let diagnostics = validate_profile_set(&[("raw.yaml".to_string(), profile(settings))]);
+            assert!(
+                diagnostics.iter().any(|diagnostic| {
+                    diagnostic.field == "endpoints[0].allow_plaintext_credentials"
+                }),
+                "{settings}: {diagnostics:?}"
+            );
+        }
     }
 
     #[test]
@@ -8179,6 +8866,99 @@ binaries:
                 .any(|d| d.message.contains("method is required")),
             "missing method without allow_all should be rejected: {diagnostics:?}"
         );
+    }
+
+    fn deny_rule_profile_yaml(protocol: &str, deny_rule: &str) -> String {
+        format!(
+            r"
+id: deny-rule-shape
+display_name: Deny Rule Shape
+endpoints:
+  - host: api.example.com
+    port: 443
+    protocol: {protocol}
+    access: full
+    deny_rules:
+      - {deny_rule}
+binaries:
+  - /usr/bin/example-agent
+"
+        )
+    }
+
+    /// A provider profile is lowered into the same policy the supervisor
+    /// loads, so an incomplete deny rule must fail the profile rather than
+    /// surface later as a load-time error on a policy the operator never wrote
+    /// by hand. It is reported once, and only for a profile being submitted: a
+    /// stored one must stay readable so that its owner can repair it.
+    #[test]
+    fn provider_profile_deny_rules_require_method_and_path() {
+        for (protocol, deny_rule, missing) in [
+            ("rest", r#"path: "/admin/**""#, "method"),
+            ("rest", "method: DELETE", "path"),
+            ("websocket", r#"path: "/admin/**""#, "method"),
+            ("websocket", "method: WEBSOCKET_TEXT", "path"),
+        ] {
+            let yaml = deny_rule_profile_yaml(protocol, deny_rule);
+            let profile = parse_profile_yaml(&yaml).expect("profile should parse");
+            let field = format!("endpoints[0].deny_rules[0].{missing}");
+
+            let pre_lowering = profile.validate_before_lowering("profile.yaml");
+            assert!(
+                pre_lowering
+                    .iter()
+                    .any(|d| d.field == field && d.message.contains("required")),
+                "{protocol} deny rule `{deny_rule}`: pre-lowering validation must require {missing}: {pre_lowering:?}"
+            );
+
+            let entry = [("profile.yaml".to_string(), profile)];
+            let submitted = validate_profile_set(&entry);
+            assert_eq!(
+                submitted.iter().filter(|d| d.field == field).count(),
+                1,
+                "{protocol} deny rule `{deny_rule}`: a submitted profile must report {missing} once: {submitted:?}"
+            );
+
+            let stored = super::validate_catalog_profiles(&entry);
+            assert!(
+                stored.is_empty(),
+                "{protocol} deny rule `{deny_rule}`: a stored profile must stay loadable: {stored:?}"
+            );
+        }
+    }
+
+    /// Controls: complete rules and GraphQL operation rules stay accepted by
+    /// both passes.
+    #[test]
+    fn provider_profile_complete_deny_rules_are_accepted() {
+        for (protocol, deny_rule) in [
+            ("rest", r#"{ method: DELETE, path: "/admin/**" }"#),
+            ("rest", r#"{ method: "*", path: "**" }"#),
+            (
+                "websocket",
+                r#"{ method: WEBSOCKET_TEXT, path: "/admin/**" }"#,
+            ),
+            ("graphql", "operation_type: mutation"),
+            ("websocket", "operation_type: mutation"),
+        ] {
+            let yaml = deny_rule_profile_yaml(protocol, deny_rule);
+            let profile = parse_profile_yaml(&yaml).expect("profile should parse");
+
+            let pre_lowering = profile.validate_before_lowering("profile.yaml");
+            assert!(
+                !pre_lowering
+                    .iter()
+                    .any(|d| d.field.contains("deny_rules[0]")),
+                "{protocol} deny rule `{deny_rule}` must pass pre-lowering validation: {pre_lowering:?}"
+            );
+
+            let catalog =
+                super::validate_catalog_profiles(&[("profile.yaml".to_string(), profile.clone())]);
+            assert!(
+                !catalog.iter().any(|d| d.field.contains("deny_rules[0]")),
+                "{protocol} deny rule `{deny_rule}` must pass catalog validation: {catalog:?}"
+            );
+        }
     }
 
     #[test]

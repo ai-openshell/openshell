@@ -156,7 +156,6 @@ def ignore_disconnects(loop, context):
     loop.default_exception_handler(context)
 
 
-
 def notify_ready():
     """Tell systemd the fixture is listening, for a Type=notify unit."""
     path = os.environ.get("NOTIFY_SOCKET")
@@ -167,6 +166,7 @@ def notify_ready():
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
         sock.connect(path)
         sock.sendall(b"READY=1")
+
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])

@@ -30,6 +30,11 @@ in
     { config, system, ... }:
     {
       options.tmachine = {
+        features = mkOption {
+          description = "Additional feature definitions selectable by name.";
+          type = types.attrsOf types.raw;
+          default = { };
+        };
         environments = mkOption {
           description = "Environments, by name: a base plus features.";
           default = { };
@@ -41,8 +46,13 @@ in
                   type = coreOrOwn;
                 };
                 features = mkOption {
-                  description = "Features: names of core's (`additional-ca`, `podman-userns.auto`) or feature attrsets.";
+                  description = "Features: names of core's (`additional-ca`, `otlp`) or feature attrsets.";
                   type = types.listOf coreOrOwn;
+                  default = [ ];
+                };
+                images = mkOption {
+                  description = "Additional images, as in feature.images.";
+                  type = types.listOf types.raw;
                   default = [ ];
                 };
                 install = mkOption {
@@ -90,16 +100,15 @@ in
                 attrs
             else
               value;
+          resolve = t.mkResolver {
+            inherit (t) bases;
+            features = t.features // cfg.features;
+            inherit (cfg) environments;
+          };
           machines = t.mkTmachine {
-            environments = lib.mapAttrsToList (
-              name: env:
-              t.mkEnvironment {
-                inherit name;
-                base = named "base" t.bases env.base;
-                features = map (named "feature" t.features) env.features;
-                inherit (env) install;
-              }
-            ) cfg.environments;
+            environments = map (environment: resolve { inherit environment; }) (
+              builtins.attrNames cfg.environments
+            );
             installers = map (named "installer" t.installers) cfg.installers;
             testsuites =
               if cfg.testsuites == null then
@@ -110,6 +119,7 @@ in
         in
         lib.mkIf (cfg.environments != { }) {
           legacyPackages.tmachine-envs = machines.environments;
+          legacyPackages.tmachine-select = t.selectionPackage resolve;
           packages = {
             inherit (machines) tmachine;
             openshell-test-runner = machines.mkTestRunner { inherit (cfg.runner) runtimeInputs runtimeEnv; };

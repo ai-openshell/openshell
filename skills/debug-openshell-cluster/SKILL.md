@@ -1,6 +1,6 @@
 ---
 name: debug-openshell-cluster
-description: Debug why an OpenShell gateway deployment is unhealthy, unreachable, or unable to create sandboxes. Use for gateway health failures, Docker/Podman runtime issues, Helm failures, Kubernetes scheduling, TLS or auth, gateway interceptors, supervisor middleware startup or runtime failures, external compute-driver sockets, VM drivers, or sandbox startup. Trigger keywords - debug gateway, gateway failing, deployment failing, helm install failing, cluster health, gateway health, gateway not starting, health check failed, sandbox pending, docker driver, podman driver, kubernetes driver, external driver, compute driver socket, gateway interceptor, supervisor middleware, middleware failed, vm driver.
+description: Debug why an OpenShell gateway deployment is unhealthy, unreachable, or unable to create sandboxes. Use for gateway health failures, Docker/Podman runtime issues, Helm failures, Kubernetes scheduling, TLS or auth, gateway interceptors, supervisor middleware startup or runtime failures, external compute-driver sockets or Windows named pipes, VM drivers, or sandbox startup. Trigger keywords - debug gateway, gateway failing, deployment failing, helm install failing, cluster health, gateway health, gateway not starting, health check failed, sandbox pending, docker driver, podman driver, kubernetes driver, external driver, compute driver socket, compute driver named pipe, gateway interceptor, supervisor middleware, middleware failed, vm driver.
 ---
 
 # Debug OpenShell Gateway Deployment
@@ -30,9 +30,8 @@ configuration selects a driver that was not compiled in, the gateway treats
 the name as an external driver and reports a missing `socket_path` unless an
 endpoint is configured.
 
-On Windows, custom binaries can include MXC independently. Registrations for
-Docker, Podman, Kubernetes, and VM are rejection stubs when included; they do
-not enable those runtimes on Windows.
+On Windows, registrations for Docker, Podman, Kubernetes, and VM are rejection
+stubs when included; they do not enable those runtimes on Windows.
 
 See the [compute driver reference](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/runtimes)
 for selective-build options and external-driver configuration.
@@ -51,6 +50,12 @@ Use `openshell --help` and nested `--help` output as the authority for the insta
 
 ## Workflow
 
+For floating dev Helm upgrades, chart version `0.0.0-dev` uses the source commit
+SHA as `appVersion` and the default gateway, supervisor, and sandbox runtime
+image tag. Compare the installed chart's `appVersion` with rendered images and
+any image overrides when diagnosing version skew. Upgrades roll gateway and
+shared supervisor workloads; existing user sandbox pods keep their runtime.
+
 For gateway rollout skew, compare per-pod supervisor session and host counts.
 Idle sessions rebalance gradually after scale-out. Gateway Deployments default
 to one surge pod, zero unavailable pods, and ten seconds of stable readiness;
@@ -61,6 +66,26 @@ Shutdown transfers control ownership, then drains existing relays for up to
 still open at the deadline must reconnect. StatefulSet updates do not surge.
 The chart omits the supervisor-session table unless values explicitly override
 it; supported gateway binaries supply the rebalancing and drain defaults.
+
+For KEDA scale-in delays, inspect the HPA's stabilization reason and OpenShell's
+membership guard metrics. The gateway setting `membership_settle_secs`
+(default 30) controls settling for both gateway and supervisor membership;
+Helm exposes it under `gatewayConfig."openshell.gateway"`. Zero skips the timed
+wait, while ownership and capacity checks remain active. Apply the same value
+to all gateway replicas with a rollout. Each guard hold enters the HPA's
+scale-down stabilization history, so membership changes and session rebalancing
+can restart that delay. Shortening settling does not shorten membership expiry
+or bypass the chart's minimum interval between single-replica removals.
+
+Gateway CPU/memory KEDA is independent of supervisor topology. Its capacity
+trigger defaults to 75% for shared supervisors; set
+`autoscaling.targetCapacityUtilizationPercentage: null` to disable it. Dedicated
+installations automatically omit that trigger and their guard reads only
+gateway membership, so they need no shared-pool series. Shared topologies
+retain the pool capacity guard even when the capacity trigger is disabled.
+Dedicated supervisors are gateway-managed and DaemonSets follow node count;
+neither can receive a supervisor HPA or ScaledObject. Supervisor replica
+autoscaling remains limited to shared supervisor Deployments.
 
 Run diagnostics in order and stop once the root cause is clear.
 
@@ -100,7 +125,7 @@ Use gateway metadata, deployment values, or the user's setup notes to identify t
 | Kubernetes | Helm release, gateway workload, service, secrets, sandbox pods, events. |
 | OpenShift | Same as Kubernetes, plus SecurityContextConstraints (SCCs) and, for external access, an OpenShift `Route`. Detect OpenShift by the presence of the `route.openshift.io` API group (`oc api-resources --api-group=route.openshift.io`). |
 | VM | VM driver logs, rootfs availability, host virtualization support. |
-| Extension | External driver process, Unix socket ownership/mode, configured driver name, capability handshake, gateway logs. |
+| Extension | External driver process, Unix socket ownership/mode or, on Windows, named-pipe owner and access list, configured driver name, capability handshake, gateway logs. |
 
 ### Step 3: Check Gateway Startup Dependencies
 
@@ -167,6 +192,18 @@ stat /run/openshell/<driver>.sock
 journalctl -u <driver-service> --no-pager --lines=200
 journalctl -u openshell-gateway --no-pager --lines=200
 ```
+
+On Windows the driver endpoint is a named pipe, `socket_path = '\\.\pipe\<driver>'`,
+so there is no socket file to `stat`. The gateway connects only to a pipe owned by
+the account it runs as. If the gateway log says `Windows denied access to the
+pipe`, Windows refused the open and gave no reason, and the gateway does not
+retry. Check these three things:
+
+- The pipe's owner is the account the gateway runs as. A pipe owned by another
+  account is reported separately, with the owner named.
+- The driver and the gateway run as that same account. For a Windows service,
+  that is the service's logon account.
+- The pipe's access list grants that account both read and write access.
 
 Gateway configuration requires `[openshell] version = 2`, a singular
 `compute_driver` selector, and driver-owned settings under
@@ -469,9 +506,11 @@ compute stop alone does not confirm that session cleanup finished.
 For a sandbox with `--restart-policy on-failure` or `always`, inspect
 `openshell sandbox get <name>` for the policy, exit code, restart count, and
 next restart time. `Last termination` keeps the latest result, such as an
-`OOMKilled` workload container, after a restart. On Kubernetes, `Error` with
-`PodFailed` resolves 30 seconds after the supervisor disconnects when
-Kubernetes reported that the agent container stopped; gateway logs show
+`OOMKilled` workload container, after a restart. On Kubernetes, a failed or
+evicted workload Pod's reason and message (for example `Evicted: ...`) appear
+in the `PodFailed` Ready message, the main-process result, and the last
+termination. `Error` with `PodFailed` resolves 30 seconds after the supervisor disconnects
+when Kubernetes reported that the agent container stopped; gateway logs show
 `Sandbox runtime terminated without a main-process result`.
 `Starting` can mean the gateway is waiting for backoff or
 for a replacement supervisor. Check gateway logs for stop or start errors if
@@ -566,7 +605,8 @@ and `openshell.ai/gateway-id`; shared Pods use the chart's supervisor selectors.
 In managed/operator workspace namespaces, allow proxy ingress on the app port
 in those namespaces as well.
 
-For service meshes, consult the published Kubernetes service-mesh guide. Check
+For Istio, consult the published
+[Istio guide](https://docs.nvidia.com/openshell/latest/kubernetes/istio). Check
 that the control Service declares `tcp-boundary`; the runtime initiates TCP but
 remains the TLS server, so protocol sniffing can stall the peer's ClientHello.
 If an injected sidecar is rejected, start with the reported admission rule and
@@ -578,6 +618,13 @@ workload permission error on a local or remote destination port, check
 `trusted_sidecar.protected_ports`. Reservations apply to all destination
 addresses and change only with a new workload generation. Stop/start applies
 updated settings; broadening NetworkPolicy does not override the runtime guard.
+
+With an Istio-injected gateway, check native gateway TLS and the supervisor
+assignment stream independently of Pod readiness. Gateway and shared-supervisor
+Pods can be Ready while TLS connections fail and no supervisor host attaches.
+Keep native certificate verification enabled while diagnosing mesh transport.
+Set `service.appProtocol: tcp` for native gateway TLS through Istio and verify
+the peer Service and every per-replica Service use the same declaration.
 
 If a gateway, supervisor, or sandbox pod shows `ImagePullBackOff`, verify that
 the nodes can reach `quay.io/ai-openshell`, or the mirror set in
@@ -1078,7 +1125,7 @@ Port-forward a shared supervisor Pod to inspect its
 `openshell_supervisor_app_listener_*` and `openshell_supervisor_service_discovery_*`
 series. A registered count above the advertised count indicates the supervisor
 is waiting for acknowledgement of its current installation report. See
-[Supervisor Metrics](https://docs.nvidia.com/openshell/latest/observability/supervisor-metrics).
+[Supervisor Metrics](https://docs.nvidia.com/openshell/latest/observability/metrics#supervisor-metrics).
 
 Check required Helm deployment secrets:
 
@@ -1168,6 +1215,13 @@ client CA matches the CA that signed the client certificate:
 kubectl -n openshell get statefulset openshell -o jsonpath='{.spec.template.spec.volumes[?(@.name=="tls-client-ca")]}' | jq .
 # Should show items filter for ca.crt from openshell-server-tls
 ```
+
+Shared supervisors use the gateway broker for SPIFFE grants. For dedicated
+supervisors, check that `gatewayConfig.openshell.drivers.kubernetes.provider_spiffe_identity_source`
+is `gateway` and that the supervisor Pod command contains `--gateway-provider-tokens`.
+Remove the supervisor socket setting and restart the sandbox after changing
+the source. A broker configuration alone leaves dedicated supervisors on the
+Workload API. Explicit `workload_api` requires the supervisor socket.
 
 With `gatewayConfig.openshell.gateway.spiffe_broker`, the gateway obtains
 sandbox JWT-SVIDs through the experimental SPIFFE Broker API over mTLS.
@@ -1381,11 +1435,19 @@ next reconciliation pass. If restart still loses its supervisor, compare the
 Sandbox and Pod UIDs and identify which gateway or external driver process
 performed cleanup; the local mutation gate does not coordinate separate processes.
 
+Find the Sandbox resource by its workspace and sandbox labels. New shared-mode
+Sandbox resources and managed namespaces use hashed names. Managed namespaces
+also carry the workspace label. The driver checks the hashed and legacy names
+with named namespace reads and verifies the ownership labels. Managed namespace
+lifecycle needs namespace get, create, and delete permissions. Operator label
+discovery also needs namespace list and watch permissions.
+
 ```bash
+kubectl get sandbox -A -l 'openshell.ai/sandbox-workspace=<workspace>,openshell.ai/sandbox-name=<sandbox-name>'
 helm -n openshell get values openshell | grep -A3 sandboxServiceAccount
 kubectl -n <sandbox-namespace> get serviceaccount openshell-sandbox
 kubectl -n openshell get configmap openshell-config -o jsonpath='{.data.gateway\.toml}'
-kubectl -n <sandbox-namespace> get sandbox <sandbox-name> -o jsonpath='{.spec.template.spec.serviceAccountName}{"\n"}'
+kubectl -n <sandbox-namespace> get sandbox <sandbox-resource-name> -o jsonpath='{.spec.template.spec.serviceAccountName}{"\n"}'
 ```
 
 The Kubernetes driver creates a sandbox workload Pod and a separate, directly
@@ -1394,6 +1456,8 @@ Kubernetes NetworkPolicy in every sandbox namespace; the Kubernetes API cannot
 attest enforcement. Run sandboxes only in a trusted namespace
 where tenants cannot create Pods, copy OpenShell role labels, or read the
 bootstrap Secret.
+
+Dedicated supervisor Pods carry `OPENSHELL_MAIN_PROCESS_SPEC` in its `base64url:` transport form so kubelet environment expansion preserves literal shell dollar expressions. Stored JSON specs are encoded when the Pod is rendered, including during runtime recovery.
 
 The workload Pod runs `/openshell-sandbox`. It has no gateway credentials and
 no direct egress. One namespace-wide workload NetworkPolicy is created before
@@ -1426,7 +1490,7 @@ their current connection until replaced. Check the mode first when a sandbox
 never becomes ready, especially after changing images:
 
 ```bash
-kubectl -n <sandbox-namespace> get sandbox <sandbox-name> \
+kubectl -n <sandbox-namespace> get sandbox <sandbox-resource-name> \
   -o jsonpath='{.metadata.annotations.openshell\.ai/sandbox-runtime-control-connection}{"\n"}'
 kubectl -n <sandbox-namespace> get service os-boundary-<sandbox-id> -o jsonpath='{.spec.selector}{"\n"}'
 kubectl -n <sandbox-namespace> get service os-supervisor-<sandbox-id> -o jsonpath='{.spec.selector}{"\n"}'
@@ -1525,7 +1589,48 @@ OpenShell chart rather than treating missing workload Pods as Pod failures.
 
 #### Shared supervisor high availability
 
-`supervisor.autoscaling.enabled=true` gives replica ownership to a separate
+Gateway and shared supervisor Deployment autoscaling support `provider: hpa`
+(the default, CPU/memory only) or `provider: keda`. Both KEDA capacity targets
+default to 75% with shared supervisors. The gateway omits its capacity trigger
+automatically for dedicated supervisors; an explicit null disables it for
+shared supervisors.
+Inspect `kubectl get scaledobjects,hpa -n
+<namespace>` before changing replicas. KEDA creates `keda-hpa-*`; the chart
+suppresses its native HPA for that deployment. The largest trigger
+recommendation wins. CPU uses Metrics Server and a positive CPU request;
+absolute memory targets do not depend on memory requests. The native HPA
+supports those same resource targets without KEDA or Prometheus.
+
+For KEDA with shared capacity signals, check Prometheus `up` and the
+`openshell_server_supervisor_pool_*` gauges. Each gateway reports a replicated
+pool snapshot, including prepared runtime capacity; do not sum snapshots.
+Queries use the `namespace` and `openshell_release` scrape labels and OpenShell's
+gateway/pool membership. No kube-state-metrics installation is required. Check
+`openshell_server_gateway_members`, `openshell_server_gateway_membership_stable`,
+and `openshell_server_gateway_membership_snapshot_timestamp_seconds` as well.
+With capacity signals, the `membership-guard` Value trigger returns one to hold
+the current replica count until membership settles, ownership resolves, and the
+live pool can spare one member. Shared topologies retain these checks even
+without a gateway capacity trigger. Dedicated gateway KEDA checks only gateway
+membership. Missing or stale observations fail the applicable guard,
+blocking scale-in. The independent capacity, CPU, and memory triggers can still
+request scale-up. KEDA policies must remove at most one Pod per period and
+allow at least 30 + snapshotMaxAgeSeconds + 2 * pollingInterval seconds between
+removals (120 seconds by default), or disable scale-down. Check
+the ScaledObject's conditions and generated HPA events. Capacity targets follow
+the cluster's standard HPA tolerance: with the usual 10% tolerance, a 75%
+target starts scale-up above approximately 82.5% allocation. Ensure no other
+HPA targets the same Deployment. To switch providers, pin the current replica
+counts and disable autoscaling first, wait for the old HPA and ScaledObject to
+disappear, then enable the new provider. See the published High Availability
+guide for configuration and provider migration.
+
+When checking a capacity threshold, confirm the expected allocation appears
+in Prometheus and allow multiple HPA sync periods before judging replica
+counts. Disable CPU/memory triggers for a capacity-only reproduction; an
+independent resource trigger can otherwise explain additional replicas.
+
+`supervisor.autoscaling.enabled=true` with the default `hpa` provider gives replica ownership to a separate
 memory HPA named `<fullname>-supervisor`; `supervisor.replicas` is then ignored.
 The default target is `512Mi` average memory per Pod, with two to four members.
 Check `kubectl describe hpa <fullname>-supervisor -n <namespace>` and
@@ -1537,13 +1642,15 @@ and does not redistribute existing owners; check individual Pod memory as well
 as the average. See the published High Availability guide for configuration
 and enabling or disabling autoscaling on an existing release.
 
-Template-driven warm pooling is off unless `warm_pool.enabled=true`. It works in managed,
-shared and operator Kubernetes workspaces with TLS and JWT signing. No spares exist until a
-template requests both
-`--ready-within` and positive `--max-burst`. Inspect the template's startup tuning,
-its workload shape, and `warm_pool.enabled` before investigating missing capacity.
+Template-driven warm pooling works in managed, shared and operator Kubernetes
+workspaces with TLS and JWT signing. No spares exist until a workspace admin
+creates a template that requests both `--ready-within` and positive
+`--max-burst`. Inspect the template's startup tuning and workload shape before
+investigating missing capacity. Only the gateway replica holding the reconciler
+lease maintains pools, so read its logs and metrics; other replicas report zero
+spares but still claim them.
 The `openshell_warm_pool_*` gateway metrics report warm and cold creates, claim
-latency, spares by state, and suspended pools; `warm_pool.refill_per_pass`
+latency, spares by state, and paused pools; `warm_pool.refill_per_pass`
 (default 4) paces refill.
 Check gateway logs for `warm template inventory unavailable`,
 `warm pool reconciliation deferred`, and `warm pool operation will be reconciled`.
@@ -1551,14 +1658,13 @@ Check gateway logs for `warm template inventory unavailable`,
 not read optional pool metadata. The gateway must still commit a cold launch
 decision or resume a concurrent warm claim. Permission and claim recovery errors
 remain fatal; inspect those errors when cold fallback does not succeed.
-Changes to pool limits, effective runtime configuration, or verification keys
-require increasing `warm_pool.revision`; gateway upgrades can change default
-runtime images. Rollbacks also need a higher revision. Compatible spares survive
-revision increases; incompatible unclaimed spares retire. Unused defaults and
+Changes to effective runtime configuration or verification keys, including
+gateway upgrades that change default runtime images, retire unclaimed spares
+and refill them automatically; creates go cold until replacements are ready.
+Limit changes apply without replacing compatible spares. Unused defaults and
 unrelated driver settings do not change compatibility. `warm provisioning
-suspended` indicates inconsistent configuration at the same revision: deploy a
-higher revision with consistent settings. Recorded expiry and retirement continue
-while preparation is suspended; stale revisions cannot overwrite the newer plan.
+paused` means the lease holder cannot read runtime trust or the namespace;
+recorded expiry and retirement continue.
 Pending and deleting spares consume `warm_pool.max_size` per template. Missing supervisor capacity keeps
 runtime Pods gated. Warm pooling requires no additional workspace Secret reads.
 Recovery uses gateway assignment and credential storage; failures reading that
@@ -1566,12 +1672,9 @@ storage leave recovery pending. Incomplete unclaimed preparations expire and are
 replaced with fresh physical identities.
 A running warm Pod is not proof of an authenticated parked connection.
 A terminating workspace drains its template pools. Dedicated warm supervisors reserve port 5501 for readiness.
-Delete a template to drain its unclaimed pool, or set `warm_pool.enabled=false`
-with a higher `warm_pool.revision` on all replicas to drain all pools even after a
-runtime configuration mismatch. First enablement also needs a revision increase
-from the disabled default. Disabled replicas still arbitrate launch ownership in
+Delete a template to drain its unclaimed pool. Draining is recorded in the
+journal and never reverts; draining pools still arbitrate launch ownership in
 gateway storage to recover claims reserved by another replica.
-Draining is recorded in the journal; re-enable with a higher `warm_pool.revision`.
 Retired route records remain for at least 24 hours and are collected once their
 physical sessions leave the pool journal. Journal read failures defer cleanup;
 `could not check warm-pool journals for retirement cleanup` identifies this case.
@@ -1627,7 +1730,9 @@ shared supervisor as a pool, and the `<release>-supervisor` Deployment runs
 (`supervisor.pool.maxMembersPerGateway`, 1 or more, default 32); the driver's
 `shared_supervisor` table carries no pool settings. Rendering fails when
 `supervisor.replicas` or `supervisor.autoscaling.maxReplicas` exceeds the
-gateway replica count times `maxMembersPerGateway`. A create that finds every
+gateway replica count times `maxMembersPerGateway`. With gateway autoscaling,
+the bound uses the maximum gateway count when KEDA capacity scaling is enabled;
+otherwise it uses the minimum. A create that finds every
 member at its cap, or the pool at gateway replicas × members × instances
 (never above 131072), fails with `FAILED_PRECONDITION` "sandbox capacity
 reached"; the gateway log warns "every supervisor is at its sandbox limit" or
@@ -1934,6 +2039,7 @@ credential failures.
 | Kubernetes gateway pod crash loops | Missing secret, bad DB URL, bad TLS config | `kubectl -n openshell logs deployment/openshell -c openshell-gateway` or `kubectl -n openshell logs statefulset/openshell -c openshell-gateway` |
 | Mutating RPCs return `UNAVAILABLE` with "timed out waiting for a concurrent mutation" | Advisory-lock contention, a full lock pool on one replica (4 connections unless `database_lock_max_connections` is set), a slow PostgreSQL, or older gateways still running during an upgrade | `openshell_server_mutation_lock_timeouts_total`, `openshell_server_mutation_lock_connections_in_use` against its capacity, the `detail` field of `mutation lock acquisition timed out` in gateway logs, `mutation lock held longer than the lock wait timeout` warnings and `openshell_server_mutation_lock_hold_seconds`, the `pg_locks` query in Step 6 |
 | RPCs fail after about 5 seconds with `UNAVAILABLE` `DATABASE_UNAVAILABLE` or "database unavailable: pool timed out" | PostgreSQL unreachable or not answering, or every data-pool connection busy | `database health check` warnings and `/readyz` on the gateway, PostgreSQL logs, `database_max_connections` and the connection sizing in the High Availability guide |
+| Database errors with `invalid peer certificate: UnknownIssuer` (or `BadSignature`) after a PostgreSQL CA rotation | The gateway still trusts the CA bundle it loaded from `sslrootcert` at its first connection: the bundle changed but the gateway was not restarted and `database_tls_reload_interval_seconds` is unset, or the mounted bundle lacks the CA the server now presents | The `sslrootcert` path in `OPENSHELL_DB_URL` and that file's contents, `database CA bundle changed` or `could not read the database CA bundle` in gateway logs, the chain the server presents (`openssl s_client -starttls postgres -connect HOST:5432 -showcerts`) |
 | Kubernetes gateway pod Running but never Ready, logging `database unreachable; retrying` | The gateway started while PostgreSQL was unreachable and waits for it | PostgreSQL pod and Service endpoints, the host and port in the database URL, network policy between the gateway and PostgreSQL |
 | Mutating RPCs return `INTERNAL` with "could not open a mutation lock connection" | PostgreSQL out of connection slots, restarting, or unreachable | `openshell_server_mutation_lock_errors_total`, PostgreSQL logs, `SELECT count(*) FROM pg_stat_activity` against `max_connections`, `database_max_connections` and `database_lock_max_connections`, the connection sizing in the High Availability guide |
 | `helm upgrade` fails with an `autoscaling.*` message | HPA values invalid: missing `resources.requests` (or `resources.limits`), `maxReplicas` above 1 without `server.externalDbSecret` (or on a StatefulSet without `workload.allowMultiReplicaStatefulSet`), no metric target, or min/max out of order. "`minReplicas` and `maxReplicas` are not set" means `--reuse-values` kept a release without the chart's autoscaling defaults | Fix the values named in the error; upgrade with `--reset-then-reuse-values` instead of `--reuse-values` |
@@ -2119,8 +2225,12 @@ migrated. Verify unchanged workload identity and successful reconnection.
 
 Installation versions remain stable across control-session reconnects and
 unrelated configuration edits. Snapshot revisions can change as consumer freshness
-hints advance. There are at most 16 indexed workspaces and four concurrent
-refreshes; idle workers stop after five seconds and restart on demand. Reader
+hints advance. Retained workspace indexes target `16 * auth.discovery.max_workspace_cache_bytes`
+(including 4 KiB per-slot overhead plus workspace key length), preferring stopped
+unreferenced slots over active/sleeping workers and retrying eviction on refresh,
+reader release, and idle worker exit (temporary overshoot is allowed only while
+all candidates are actively referenced). There are four concurrent refreshes; idle
+workers stop after five seconds and restart on demand. Reader
 cancellation does not cancel initial hydration. `UNAVAILABLE` includes storage,
 synchronization and index readiness failure; ready Pods do not establish healthy
 public ingress. Frames refresh on committed changes and authenticated peer
@@ -2156,6 +2266,13 @@ Do not reconstruct it from sandbox names. Distinct gateway installations sharing
 an app domain need distinct gateway names; replicas of one installation share
 its name. Changing the mode or installation name requires fresh route
 installation before discovery can advertise the replacement.
+
+On PostgreSQL-backed gateways in readable mode, a service URL with a hashed
+label uses an indexed endpoint lookup on a cache miss. HTTP 503 with
+`Service route lookup temporarily unavailable` indicates a throttled or failed
+lookup. Retry the request and check database health if the response persists.
+Re-expose affected services after changing the gateway installation name to
+register their new hashed hostnames.
 
 When `enable_gateway_service_auth` is true, gateway-mediated service HTTP requests and
 WebSocket upgrades require configured gateway authentication and workspace user
@@ -2209,8 +2326,10 @@ Check `openshell.gateway.auth.discovery.max_watches` (128) and
 counts on each gateway. Discovery is Experimental: upgrade gateways, supervisors,
 and consumers together when moving from leases to installation reports; mixed
 versions and rollback to the lease format are unsupported. Owner heartbeat renewal alone does not trigger a discovery scan. For `RESOURCE_EXHAUSTED`
-cache errors, check `max_workspace_cache_bytes` (64 MiB per workspace, at most 16
-cached workspaces) and gateway memory before raising it. All-workspaces has no 64-row ceiling, and platform
+cache errors, check `max_workspace_cache_bytes` (64 MiB per workspace; combined
+target budget is `16 * max_workspace_cache_bytes` including per-slot overhead,
+with temporary overshoot only while all slots are actively referenced) and
+gateway memory before raising it. All-workspaces has no 64-row ceiling, and platform
 consumers do not take per-tenant permits.
 Workspace users retain membership checks and cannot request platform scope.
 
@@ -2256,8 +2375,10 @@ readiness and the Envoy admin listener serve different purposes; keep both
 private and check an advertised application after rollout.
 For source builds and Linux component tests, follow the router crate README;
 the router uses a separate Cargo workspace.
-The `features/service-router-envoy` E2E suite uses the `k3s-service-router-envoy`
-installer to test the chart's proxy against real discovery and shared supervisors.
+The `features/service-router-envoy` E2E suite uses `--environment ubuntu-k3s
+--feature envoy-shared --feature app-listener-tls --feature config-push
+--feature service-router-envoy --installer k3s` to test the
+chart's proxy against real discovery and shared supervisors.
 Use `workspaces: [name]` for a single workspace or `all_workspaces: true`; the
 module accepts only HTTPS with a discovery client certificate. It rejects
 loopback, link-local, unspecified, and multicast supervisor addresses. Transient
@@ -2289,3 +2410,27 @@ The application Gateway listener derives its port from `app_listener.base_url`
 unless `proxy.gateway.port` overrides external port mapping. Check TLSRoute
 `v1` support (Standard Gateway API v1.5+); the chart falls back to `v1alpha2`
 only if cluster API discovery advertises that version alone.
+
+## Supervisor-owned sandbox logs
+
+Pre-session driver progress uses a shared database outbox, not the gateway's
+legacy log buffer. It retains at most 50 events of 8 KiB each per sandbox for
+one hour. Any gateway can serve this progress while the supervisor attaches.
+The supervisor imports and syncs the events before acknowledging handoff;
+database copies then expire after a one-minute grace period. Sandbox deletion
+cascades to the outbox. For missing startup progress, inspect database metrics
+with `object_type="sandbox_provisioning_event"`,
+`openshell_provisioning_journal_events_total{outcome}` and
+`openshell_provisioning_journal_handoffs_total{outcome}`. A journal `synced`
+handoff confirms disk persistence; ordinary forwarding metrics confirm queue
+admission only. Normal OCSF/tracing forwarding does not use the journal.
+
+Mirror recovery starts a new cursor space: restart observation without the old cursor after `OUT_OF_RANGE`. An intact local journal preserves its cursors. If history cannot open, supervision continues without structured history; inspect stderr and `openshell_supervisor_log_startup_failures_total`, and preserve the journal for operator recovery. Combined status/log watches warn on log failure and continue reporting provisioning status.
+
+`openshell logs` prefers retained gateway history populated by deprecated `PushSandboxLogs` ingestion, then reads from the owning dedicated or shared supervisor when gateway history is absent. An accepted legacy supervisor initializes empty gateway history, so reads are empty and watches wait for the first push after gateway restart or rollback; gateway-origin records can join immediately. Filters do not change the selected source, and a follow stream stays in one cursor space. Legacy gateway history is memory-only, bounded to 2,000 log lines and 50 events / 1 MiB per sandbox and 64 MiB per replica. Inspect `openshell_gateway_legacy_log_sandboxes`, `openshell_gateway_legacy_log_buffer_bytes` and `openshell_gateway_legacy_log_reads_total{operation}` to identify fallback use. An accepted supervisor supporting log retrieval retires its legacy buffer and fences late pushes; legacy rollback reopens ingestion. Restart retired watches without their old cursor. Gateway restart or capacity eviction also loses that history. Without gateway history, a missing supervisor returns `UNAVAILABLE`. Upgrade all gateways before supervisors and roll back supervisors first; new supervisors do not push to old gateways. Provisioning watches continue reporting status while log ownership is unavailable.
+
+Validate locally with the testkit task `mise run e2e:kubernetes:logging-compatibility` against an existing disposable Helm release. Set `OPENSHELL_TEST_KUBECONFIG`, `OPENSHELL_TEST_KUBE_NAMESPACE`, `OPENSHELL_TEST_KUBE_RELEASE`, and `OPENSHELL_TEST_DISPOSABLE_GATEWAY=1`, and select the gateway with `OPENSHELL_GATEWAY`. Run against dedicated and shared-supervisor fixtures to test supervisor history/follow/resume, legacy ingestion, gateway priority and filters. `mise run e2e:kubernetes:logging` runs the destructive testkit suite for gateway and supervisor restarts and mirror recovery on a disposable shared-supervisor release. These tasks do not provision a fixture; see `TESTING.md` for setup and container-restart hook requirements.
+
+Scrape each supervisor's `openshell_supervisor_sandboxes_managed` gauge for admitted sandbox count, including starting/removing instances until release and excluding unclaimed warm runtimes. Use `openshell_supervisor_log_written_records_total` and `openshell_supervisor_log_written_bytes_total` for live logging volume. Inspect gateway `openshell_log_forward_records_total{kind,outcome,stage,code}` with queue depth and in-flight gauges to locate forwarding pressure. `sent` means handed to the owning supervisor control-stream queue, without a receipt/storage acknowledgment. Compare it with supervisor `log_forward_received_total` and `log_records_total{origin="forwarded"}`. An `unconfirmed` peer-transport outcome may already have reached the supervisor; do not add forwarding failures, supervisor drops, and reader skips as unique losses. See the published [Metrics](https://docs.nvidia.com/openshell/latest/observability/metrics) guide and the gateway/supervisor README logging catalogs for collection and aggregation guidance.
+
+Inspect supervisor console output, its shorthand/OCSF files, and the history directory (default `/var/log/history/<sandbox-id>/`). The supervisor's `--log-dir` / `OPENSHELL_LOG_DIR` selects the shared root for native rotated files and the `history/` subdirectory in either dedicated or shared mode. Kubernetes history uses the supervisor Pod's emptyDir, retaining files across in-place container restarts but not Pod deletion. Docker, Podman, and VM persistence requires a compatible driver version from `ai-openshell/desktop` and its configured log mount. Verify the actual backing mount. `OPENSHELL_SUPERVISOR_LOG_SETTINGS` configures quotas, inactive retention, and mirror bounds. The sandbox memory mirror provides best-effort authenticated recovery; `[RECOVERED/UNVERIFIED]` records do not prove freshness or completeness. `--metrics-bind-address` optionally exposes `/metrics` on an operator-controlled interface. Use native compute-platform events for events emitted before supervisor attachment, and collect workload stdout/stderr separately. Gateway forwarding drops are counted by `openshell_log_forward_dropped_total{reason}`; supervisor read warnings also report local capture loss and reader lag. See the published Accessing Logs documentation for retention and collection limits.

@@ -462,6 +462,11 @@ pub(super) struct RelayOptions<'a> {
     pub(super) middleware_session: Option<openshell_supervisor_middleware::WebSocketSession>,
     pub(super) middleware_context: Option<&'a L7EvalContext>,
     pub(super) deny_uninspected_credentials: bool,
+    /// Whether the endpoint opted into WebSocket credential rewriting. The
+    /// placeholder checks fire only when it is on: with rewriting off a
+    /// marker in a text message is inert text and forwards unchanged, while
+    /// rewriting on with no usable resolver keeps failing closed.
+    pub(super) credential_rewrite: bool,
 }
 
 /// Relay an upgraded WebSocket connection with optional client text inspection,
@@ -628,6 +633,7 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut fragments = FragmentState::None;
+    let mut binary_decision = None;
     let mut close_seen = false;
     loop {
         let assembly = match &fragments {
@@ -826,6 +832,16 @@ where
                         WebSocketTerminationCause::PolicyDenial,
                         miette!("websocket binary frame denied for credentialed endpoint"),
                     ));
+                }
+                if let Some(inspector) = &options.inspector {
+                    check_binary_message(
+                        host,
+                        port,
+                        options.policy_name,
+                        inspector,
+                        &mut binary_decision,
+                    )?;
+                    ensure_generation_current(host, port, options)?;
                 }
                 let initial_size = usize::try_from(frame.payload_len).unwrap_or(usize::MAX);
                 let coverage = options
@@ -1260,14 +1276,22 @@ where
     let resolver = live_resolver
         .as_ref()
         .map_or(options.resolver, |(resolver, _)| resolver.as_deref());
-    if options.deny_uninspected_credentials
+    // Rewriting on with no usable resolver (detached or revoked credentials)
+    // keeps failing closed, exactly as before. With rewriting off the
+    // message's markers are inert: nothing resolves them, so the text
+    // forwards unchanged.
+    if options.credential_rewrite
+        && options.deny_uninspected_credentials
         && resolver.is_none()
         && contains_reserved_credential_marker(&text)
     {
         emit_uninspected_credential_denial(host, port, options.policy_name, "websocket-text");
         return Err(terminate(
             WebSocketTerminationCause::PolicyDenial,
-            miette!("websocket credential placeholder denied because rewrite is disabled"),
+            miette!(
+                "websocket credential placeholder denied: rewriting is enabled \
+                 but no usable credentials are available to resolve it",
+            ),
         ));
     }
 
@@ -1342,7 +1366,7 @@ where
                     )
                 }
             })?
-    } else if contains_reserved_credential_marker(&text) {
+    } else if options.credential_rewrite && contains_reserved_credential_marker(&text) {
         return Err(terminate(
             WebSocketTerminationCause::MiddlewareFailure,
             miette!("websocket credential placeholder resolution failed"),
@@ -1407,6 +1431,75 @@ fn emit_uninspected_credential_denial(host: &str, port: u16, policy_name: &str, 
     crate::l7::emit_uninspected_credential_finding(host, policy_name, surface);
 }
 
+fn check_binary_message(
+    host: &str,
+    port: u16,
+    policy_name: &str,
+    inspector: &InspectionOptions<'_>,
+    cached: &mut Option<(String, L7Decision)>,
+) -> WebSocketRelayResult<()> {
+    // The grant depends only on the upgrade and the tunnel's pinned policy.
+    let (target, decision) = if let Some(entry) = cached {
+        entry
+    } else {
+        // The forward proxy retains the raw path for credential binding.
+        // Match the same redacted GET target that authorized the upgrade.
+        let target = openshell_core::secrets::redact_target_for_policy(&inspector.target)
+            .map_err(|error| terminate(WebSocketTerminationCause::PolicyDenial, miette!(error)))?;
+        let upgrade = L7RequestInfo {
+            is_websocket: true,
+            action: "GET".into(),
+            target,
+            query_params: inspector.query_params.clone(),
+            graphql: None,
+            jsonrpc: None,
+        };
+        let policies = inspector
+            .engine
+            .websocket_upgrade_only_policies(&inspector.ctx.policy_context(), &upgrade)
+            .map_err(|error| {
+                let cause = if error.is::<crate::policy_types::StalePolicyGeneration>() {
+                    WebSocketTerminationCause::PolicyReload
+                } else {
+                    WebSocketTerminationCause::PolicyDenial
+                };
+                terminate(cause, error)
+            })?;
+        let decision = if policies.is_empty() {
+            L7Decision::allow(Vec::new())
+        } else {
+            L7Decision::deny(
+                "WebSocket read-only access permits the upgrade only",
+                policies,
+            )
+        };
+        cached.insert((upgrade.target, decision))
+    };
+    if decision.allowed {
+        return Ok(());
+    }
+    let enforce = inspector.enforcement == EnforcementMode::Enforce;
+    emit_websocket_l7_event(
+        host,
+        port,
+        websocket_rule(policy_name, Some(decision))
+            .with_policy_generation(inspector.engine.captured_generation()),
+        Some(decision),
+        "WEBSOCKET_BINARY",
+        target,
+        if enforce { "deny" } else { "audit" },
+        &decision.reason,
+        None,
+    );
+    if enforce {
+        return Err(terminate(
+            WebSocketTerminationCause::PolicyDenial,
+            miette!("websocket binary message denied by policy"),
+        ));
+    }
+    Ok(())
+}
+
 fn inspect_websocket_text_message(
     host: &str,
     port: u16,
@@ -1419,6 +1512,7 @@ fn inspect_websocket_text_message(
     }
 
     let request_info = L7RequestInfo {
+        is_websocket: true,
         action: "WEBSOCKET_TEXT".to_string(),
         target: inspector.target.clone(),
         query_params: inspector.query_params.clone(),
@@ -1444,7 +1538,8 @@ fn inspect_websocket_text_message(
         websocket_rule(policy_name, Some(&l7_decision))
             .with_policy_generation(inspector.engine.captured_generation()),
         Some(&l7_decision),
-        &request_info,
+        &request_info.action,
+        &request_info.target,
         decision,
         &l7_decision.reason,
         None,
@@ -1467,19 +1562,13 @@ fn inspect_graphql_websocket_message(
 ) -> WebSocketRelayResult<()> {
     match classify_graphql_websocket_message(text) {
         GraphqlWebSocketMessage::Control { message_type } => {
-            let request_info = L7RequestInfo {
-                action: "WEBSOCKET_CONTROL".to_string(),
-                target: inspector.target.clone(),
-                query_params: inspector.query_params.clone(),
-                graphql: None,
-                jsonrpc: None,
-            };
             emit_websocket_l7_event(
                 host,
                 port,
                 websocket_rule(policy_name, None),
                 None,
-                &request_info,
+                "WEBSOCKET_CONTROL",
+                &inspector.target,
                 "allow",
                 &format!("GraphQL WebSocket control message {message_type}"),
                 None,
@@ -1491,6 +1580,7 @@ fn inspect_graphql_websocket_message(
             graphql,
         } => {
             let request_info = L7RequestInfo {
+                is_websocket: true,
                 action: "WEBSOCKET_TEXT".to_string(),
                 target: inspector.target.clone(),
                 query_params: inspector.query_params.clone(),
@@ -1532,7 +1622,8 @@ fn inspect_graphql_websocket_message(
                         .with_policy_generation(inspector.engine.captured_generation())
                 },
                 Some(&l7_decision),
-                &request_info,
+                &request_info.action,
+                &request_info.target,
                 decision,
                 &reason,
                 Some(&graphql),
@@ -2108,7 +2199,8 @@ fn emit_websocket_l7_event(
     port: u16,
     rule: FirewallRule,
     l7_decision: Option<&L7Decision>,
-    request_info: &L7RequestInfo,
+    action: &str,
+    target: &str,
     decision: &str,
     reason: &str,
     graphql: Option<&crate::l7::graphql::GraphqlRequestInfo>,
@@ -2139,8 +2231,7 @@ fn emit_websocket_l7_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .firewall_rule_value(rule);
     let event = builder.message(format!(
-        "WEBSOCKET_L7_REQUEST {decision} {} {host}:{port}{}{} reason={reason}",
-        request_info.action, request_info.target, summary
+        "WEBSOCKET_L7_REQUEST {decision} {action} {host}:{port}{target}{summary} reason={reason}"
     ));
     let event = match l7_decision {
         Some(l7_decision) => event
@@ -2597,6 +2688,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: false,
+            credential_rewrite: true,
         }
     }
 
@@ -2627,6 +2719,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: false,
+            credential_rewrite: true,
         };
         let result = relay_client_to_server(
             &mut relay_read,
@@ -2936,6 +3029,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: false,
+            credential_rewrite: true,
         };
         let result = relay_client_to_server(
             &mut relay_read,
@@ -3018,6 +3112,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: true,
+            credential_rewrite: false,
         };
         let result = relay_client_to_server(
             &mut relay_read,
@@ -3079,6 +3174,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: true,
+            credential_rewrite: false,
         };
         let result = relay_client_to_server(
             &mut relay_read,
@@ -3126,6 +3222,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: false,
+            credential_rewrite: true,
         };
         let reached_write = tokio::sync::Barrier::new(2);
         let release_write = tokio::sync::Barrier::new(2);
@@ -3188,6 +3285,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: true,
+            credential_rewrite: false,
         };
         let result = relay_client_to_server(
             &mut relay_read,
@@ -3212,8 +3310,24 @@ network_policies:
         resolver: Option<&SecretResolver>,
         enforcement: EnforcementMode,
     ) -> Result<Vec<u8>> {
-        let engine = OpaEngine::from_strings(TEST_POLICY, GRAPHQL_WS_POLICY)
-            .expect("GraphQL WebSocket policy should load");
+        run_client_to_server_with_policy(
+            input,
+            resolver,
+            enforcement,
+            GRAPHQL_WS_POLICY,
+            "/graphql",
+        )
+        .await
+    }
+
+    async fn run_client_to_server_with_policy(
+        input: Vec<u8>,
+        resolver: Option<&SecretResolver>,
+        enforcement: EnforcementMode,
+        policy: &str,
+        target: &str,
+    ) -> Result<Vec<u8>> {
+        let engine = OpaEngine::from_strings(TEST_POLICY, policy).expect("WebSocket policy");
         let network_input = NetworkInput {
             host: "realtime.graphql.test".into(),
             port: 443,
@@ -3222,12 +3336,12 @@ network_policies:
             ancestors: vec![],
             cmdline_paths: vec![],
         };
-        let generation = engine
-            .evaluate_network_action_with_generation(&network_input)
-            .expect("network action should evaluate")
-            .1;
+        let authorization = engine
+            .authorize_egress(&network_input)
+            .expect("network policy");
+        let config = crate::l7::parse_l7_config(&authorization.endpoint_configs[0]).unwrap();
         let tunnel_engine = engine
-            .clone_engine_for_tunnel(generation)
+            .clone_engine_for_tunnel(authorization.generation)
             .expect("tunnel engine");
         let ctx = L7EvalContext {
             host: "realtime.graphql.test".into(),
@@ -3251,19 +3365,20 @@ network_policies:
             resolver,
             generation_guard: Some(tunnel_engine.generation_guard()),
             provider_credentials: None,
-            target: "/graphql",
+            target,
             inspector: Some(InspectionOptions {
                 engine: &tunnel_engine,
                 ctx: &ctx,
                 enforcement,
-                target: "/graphql".to_string(),
+                target: target.into(),
                 query_params: HashMap::new(),
-                graphql_policy: true,
+                graphql_policy: config.websocket_graphql_policy,
             }),
             compression: WebSocketCompression::None,
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: false,
+            credential_rewrite: true,
         };
         let result = relay_client_to_server(
             &mut relay_read,
@@ -3278,7 +3393,10 @@ network_policies:
         let mut output = Vec::new();
         upstream_read.read_to_end(&mut output).await.unwrap();
         if let Err(termination) = result {
-            assert!(output.is_empty(), "rejected GraphQL frame reached upstream");
+            assert!(
+                output.is_empty(),
+                "rejected WebSocket frame reached upstream"
+            );
             return Err(termination.error);
         }
         Ok(output)
@@ -3304,6 +3422,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: false,
+            credential_rewrite: true,
         };
         let result = relay_client_to_server(
             &mut relay_read,
@@ -3861,6 +3980,7 @@ network_policies:
                     middleware_session: None,
                     middleware_context: None,
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -4279,6 +4399,7 @@ network_policies:
                     middleware_session: Some(session),
                     middleware_context: None,
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -4407,6 +4528,7 @@ network_policies:
                     middleware_session: Some(session),
                     middleware_context: None,
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -4478,6 +4600,7 @@ network_policies:
                     middleware_session: Some(session),
                     middleware_context: None,
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -5082,6 +5205,7 @@ network_policies:
                     middleware_session: Some(session),
                     middleware_context: Some(&ctx),
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -5223,6 +5347,7 @@ network_policies:
                     middleware_session: Some(session),
                     middleware_context: None,
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -5399,6 +5524,7 @@ network_policies:
                     middleware_session: Some(session),
                     middleware_context: None,
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -5503,6 +5629,7 @@ network_policies:
                     middleware_session: Some(session),
                     middleware_context: None,
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -5814,6 +5941,82 @@ network_policies:
     }
 
     #[tokio::test]
+    async fn read_only_websocket_closes_before_forwarding_a_single_binary_frame() {
+        // A broader read-write REST endpoint admits the same GET, but it does
+        // not serve WebSocket traffic, so it must not lift the limit.
+        for fallback in [
+            "",
+            "- {host: feed.test, port: 443, path: /**, protocol: rest, access: read-write, enforcement: enforce}",
+        ] {
+            read_only_websocket_refuses_binary(fallback).await;
+        }
+    }
+
+    async fn read_only_websocket_refuses_binary(fallback: &str) {
+        let policy = format!(
+            "
+network_policies:
+  feed:
+    endpoints:
+      - {{host: feed.test, port: 443, path: /feed, protocol: websocket, access: read-only, enforcement: enforce}}
+      {fallback}
+    binaries: [{{path: /usr/bin/node}}]
+"
+        );
+        let engine = OpaEngine::from_strings(TEST_POLICY, &policy).expect("WebSocket policy");
+        let tunnel = engine
+            .clone_engine_for_tunnel(engine.current_generation())
+            .expect("tunnel engine");
+        let ctx = L7EvalContext {
+            host: "feed.test".into(),
+            port: 443,
+            policy_name: "feed".into(),
+            binary_path: "/usr/bin/node".into(),
+            ..Default::default()
+        };
+        let options = RelayOptions {
+            policy_name: &ctx.policy_name,
+            generation_guard: Some(tunnel.generation_guard()),
+            inspector: Some(InspectionOptions {
+                engine: &tunnel,
+                ctx: &ctx,
+                enforcement: EnforcementMode::Enforce,
+                target: "/feed".into(),
+                query_params: HashMap::new(),
+                graphql_policy: false,
+            }),
+            ..relay_options_with_budget(WebSocketAssemblyBudget::default())
+        };
+        let (mut client, mut relay_client) = tokio::io::duplex(128);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(128);
+        client
+            .write_all(&masked_frame(true, OPCODE_BINARY, b"data"))
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+
+        relay_with_options(
+            &mut relay_client,
+            &mut relay_upstream,
+            Vec::new(),
+            &ctx.host,
+            ctx.port,
+            options,
+        )
+        .await
+        .expect_err("read-only access must reject the binary message");
+
+        assert_eq!(
+            read_one_frame(&mut client).await,
+            unmasked_frame(OPCODE_CLOSE, &1008u16.to_be_bytes())
+        );
+        let close = read_one_frame(&mut upstream).await;
+        assert_eq!(close[0] & 0x0f, OPCODE_CLOSE);
+        assert_eq!(decode_masked_payload(&close), 1008u16.to_be_bytes());
+        assert_eq!(upstream.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn binary_frame_passes_through_unchanged() {
         let frame = masked_frame(true, OPCODE_BINARY, &[0, 1, 2, 3, 255]);
 
@@ -5822,6 +6025,76 @@ network_policies:
             .expect("binary frame should pass through");
 
         assert_eq!(output, frame);
+    }
+
+    #[tokio::test]
+    async fn binary_messages_use_the_presets_that_granted_the_upgrade() {
+        use tracing::instrument::WithSubscriber as _;
+
+        let _lock = openshell_otel_test_support::tracing_test_lock().await;
+        let capture = crate::test_support::request_tracing::request_tracing(None);
+        let primary =
+            "{host: realtime.graphql.test, port: 443, protocol: websocket, access: read-only}";
+        let placeholder = "/items/openshell:resolve:env:v9_TEST";
+        for (target, path, readonly_only) in [
+            ("/graphql", "/graphql", false),
+            ("/graphql", "/elsewhere", true),
+            (placeholder, placeholder, true),
+        ] {
+            let explicit = format!(
+                "{{host: realtime.graphql.test, port: 443, protocol: websocket, rules: [{{allow: {{method: GET, path: {path}}}}}]}}"
+            );
+            for (first, second) in [(primary, explicit.as_str()), (explicit.as_str(), primary)] {
+                let policy = format!(
+                    "
+network_policies:
+  graphql_ws:
+    endpoints: [{first}, {second}]
+    binaries: [{{path: /usr/bin/node}}]
+"
+                );
+                let frames = [
+                    masked_frame(false, OPCODE_BINARY, b"one"),
+                    masked_frame(true, OPCODE_CONTINUATION, b"two"),
+                ]
+                .concat();
+                for mode in [EnforcementMode::Enforce, EnforcementMode::Audit] {
+                    let result = run_client_to_server_with_policy(
+                        frames.clone(),
+                        None,
+                        mode,
+                        &policy,
+                        target,
+                    )
+                    .with_subscriber(capture.subscriber())
+                    .await;
+                    if readonly_only && mode == EnforcementMode::Enforce {
+                        let err =
+                            result.expect_err("read-only grant must refuse the first fragment");
+                        assert!(err.to_string().contains("binary message denied by policy"));
+                    } else {
+                        assert_eq!(result.unwrap(), frames);
+                    }
+                }
+            }
+        }
+        let decisions: Vec<_> = capture
+            .events
+            .json_events()
+            .into_iter()
+            .filter_map(|record| {
+                let message = record["message"].as_str()?;
+                if !message.contains(" WEBSOCKET_BINARY ") {
+                    return None;
+                }
+                assert_eq!(record["firewall_rule"]["name"], "graphql_ws");
+                assert!(record["firewall_rule"]["version"].is_string());
+                assert!(!message.contains(placeholder));
+                Some(message.split_whitespace().nth(1).unwrap().to_owned())
+            })
+            .collect();
+        capture.shutdown();
+        assert_eq!(decisions, ["deny", "audit"].repeat(4));
     }
 
     #[tokio::test]
@@ -5840,22 +6113,18 @@ network_policies:
     }
 
     #[tokio::test]
-    async fn credentialed_endpoint_denies_text_placeholder_without_rewrite() {
-        let frame = masked_frame(
-            true,
-            OPCODE_TEXT,
-            br#"{"token":"openshell:resolve:env:API_TOKEN"}"#,
-        );
+    async fn credentialed_endpoint_forwards_text_placeholder_without_rewrite() {
+        let text = br#"{"token":"openshell:resolve:env:API_TOKEN"}"#;
+        let frame = masked_frame(true, OPCODE_TEXT, text);
 
         let (result, output) = run_client_to_server_guarded(frame).await;
 
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("rewrite is disabled")
+        result.expect("marker text must forward with rewriting off");
+        assert_eq!(
+            decode_masked_text_frame(&output),
+            String::from_utf8_lossy(text),
+            "the message must arrive unresolved"
         );
-        assert!(output.is_empty());
     }
 
     #[tokio::test]
@@ -6001,6 +6270,58 @@ network_policies:
             assert!(!message.contains(&payload));
             assert!(!message.contains("secret_len"));
             assert!(!message.contains("payload_len"));
+        }
+    }
+    /// A text message containing reserved credential marker text forwards
+    /// unchanged when WebSocket credential rewriting is off, and the
+    /// connection survives — for a provider-credentialed endpoint
+    /// (`deny_uninspected_credentials`) and for a sandbox with no credentials
+    /// at all. Without a resolver the markers are inert: nothing resolves
+    /// them, so no secret can appear (the WebSocket path of #5832).
+    #[tokio::test]
+    async fn rewrite_off_websocket_forwards_marker_text_unchanged() {
+        let text = "history mentions openshell:resolve:env: and a stale \
+                    openshell:resolve:env:v999_DISCORD_BOT_TOKEN";
+        for deny_uninspected in [true, false] {
+            let input = masked_frame(true, OPCODE_TEXT, text.as_bytes());
+            let (mut client_write, mut relay_read) = tokio::io::duplex(4096);
+            let (mut relay_write, mut upstream_read) = tokio::io::duplex(4096);
+            client_write.write_all(&input).await.unwrap();
+            drop(client_write);
+
+            let mut options = RelayOptions {
+                policy_name: "test-policy",
+                assembly_budget: WebSocketAssemblyBudget::default(),
+                resolver: None,
+                generation_guard: None,
+                provider_credentials: None,
+                target: "/socket",
+                inspector: None,
+                compression: WebSocketCompression::None,
+                middleware_session: None,
+                middleware_context: None,
+                deny_uninspected_credentials: deny_uninspected,
+                credential_rewrite: false,
+            };
+            let result = relay_client_to_server(
+                &mut relay_read,
+                &mut relay_write,
+                "gateway.example.test",
+                443,
+                &mut options,
+            )
+            .await;
+            result.unwrap_or_else(|error| {
+                panic!("marker text must forward with rewriting off (deny={deny_uninspected}): {error:?}")
+            });
+            drop(relay_write);
+            let mut output = Vec::new();
+            upstream_read.read_to_end(&mut output).await.unwrap();
+            assert_eq!(
+                decode_masked_text_frame(&output),
+                text,
+                "the message must arrive unchanged (deny={deny_uninspected})"
+            );
         }
     }
 }

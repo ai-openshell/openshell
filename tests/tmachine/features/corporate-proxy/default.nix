@@ -5,13 +5,7 @@
 # driver sends sandbox egress through, for the corporate-proxy suite.
 { pkgs, tmachineLib, ... }:
 let
-  local = {
-    driverSettings = {
-      https_proxy = "https://host.openshell.internal:3128";
-      proxy_auth_file = "/etc/openshell-test/corporate-proxy/auth";
-      proxy_ca_bundle = "/etc/openshell-test/corporate-proxy/ca.pem";
-      no_proxy = "host.openshell.internal:39443";
-    };
+  common = {
     nativeBuildInputs = [ pkgs.openssl ];
     extraBuild = builtins.readFile ./generate-certs.sh;
     dirs = [
@@ -30,18 +24,13 @@ let
         src = "proxy-chain.pem";
       }
       {
-        path = "etc/openshell-test/corporate-proxy/private/ca-key.pem";
-        src = "ca-key.pem";
-        mode = "0600";
-      }
-      {
         path = "etc/openshell-test/corporate-proxy/private/proxy-key.pem";
         src = "proxy-key.pem";
         mode = "0600";
       }
       {
         path = "etc/openshell-test/corporate-proxy/auth";
-        content = "proxyuser:proxypass\n";
+        content = "proxyuser:proxypass";
       }
       {
         path = "usr/local/libexec/openshell-test/corporate-proxy.py";
@@ -68,9 +57,23 @@ let
       })
     ];
   };
+  local = common // {
+    driverSettings = {
+      https_proxy = "https://host.openshell.internal:3128";
+      proxy_auth_file = "/etc/openshell-test/corporate-proxy/auth";
+      proxy_ca_bundle = "/etc/openshell-test/corporate-proxy/ca.pem";
+      no_proxy = "host.openshell.internal:39443";
+    };
+  };
 in
 {
   name = "corporate-proxy";
   docker = local;
   podman = local;
+  k3s = common // {
+    deployment.values = [ (tmachineLib.chartValues "corporate-proxy") ];
+    namespace = "kube-system";
+    ready = [ "deployment/coredns" ];
+    setup = ./setup.sh;
+  };
 }

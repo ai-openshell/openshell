@@ -302,11 +302,10 @@ impl KubernetesSandboxRuntimeConfig {
 #[serde(rename_all = "kebab-case")]
 pub enum WorkspaceMode {
     /// All sandboxes render into a single statically-configured namespace.
-    /// Resource names use `{workspace}--{name}` for collision avoidance.
+    /// New sandbox resources use deterministic hashed names.
     #[default]
     Shared,
-    /// The driver creates and deletes K8s namespaces on demand using the
-    /// convention `openshell-{gateway_id}-{workspace_name}`.
+    /// The driver manages a namespace per workspace and hashes new names.
     Managed,
     /// Sandboxes render into pre-existing K8s namespaces. The driver has no
     /// namespace create/delete permissions. Platform teams manage namespaces
@@ -349,6 +348,14 @@ where
     validate_provider_spiffe_workload_api_socket_path_value(&value)
         .map_err(serde::de::Error::custom)?;
     Ok(value)
+}
+
+/// Identity used for dynamic SPIFFE provider grants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderSpiffeIdentitySource {
+    WorkloadApi,
+    Gateway,
 }
 
 /// Scope of a shared supervisor deployment.
@@ -447,14 +454,11 @@ fn is_dns_label(value: &str) -> bool {
 /// Each pass may run this many Kubernetes operations concurrently per pool.
 pub const MAX_REFILL_PER_PASS: u32 = 64;
 
-/// Operator limits for template-driven spare capacity. Pools stay off until an
-/// operator sets `enabled`; templates then supply the workload and desired count.
+/// Operator limits for template-driven spare capacity. Templates supply the
+/// workload and desired count.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WarmPoolSettings {
-    pub enabled: bool,
-    /// Increment when changing pool policy or effective runtime configuration.
-    pub revision: u64,
     /// Per-template bound, including provisioning and deleting spares.
     pub max_size: u32,
     pub max_age_secs: u64,
@@ -462,18 +466,31 @@ pub struct WarmPoolSettings {
     /// Pool operations (new spares, resumptions, retirements) started per
     /// template on each reconcile pass. Local pacing, not journal policy.
     pub refill_per_pass: u32,
+    /// Removed settings, accepted so earlier configurations still load.
+    #[serde(rename = "enabled", skip_serializing)]
+    removed_enabled: Option<bool>,
+    #[serde(rename = "revision", skip_serializing)]
+    removed_revision: Option<u64>,
 }
 
 impl Default for WarmPoolSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
-            revision: 1,
             max_size: 16,
             max_age_secs: 3600,
             preparation_timeout_secs: 300,
             refill_per_pass: 4,
+            removed_enabled: None,
+            removed_revision: None,
         }
+    }
+}
+
+impl WarmPoolSettings {
+    /// The configuration still sets `enabled` or `revision`, which are ignored.
+    #[must_use]
+    pub fn has_removed_settings(&self) -> bool {
+        self.removed_enabled.is_some() || self.removed_revision.is_some()
     }
 }
 
@@ -482,23 +499,39 @@ impl Default for WarmPoolSettings {
 pub struct WarmPoolConfig {
     pub name: String,
     pub workspace: String,
-    pub revision: u64,
-    pub target_size: u32,
     pub max_size: u32,
     pub max_age_secs: u64,
     pub preparation_timeout_secs: u64,
     pub refill_per_pass: u32,
+    /// `None` once the template is gone: the pool drains every unclaimed spare.
+    pub desired: Option<ActiveWarmPool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveWarmPool {
+    pub target_size: u32,
     pub spec: openshell_core::proto::compute::v1::DriverSandboxSpec,
 }
 
 impl WarmPoolConfig {
+    #[must_use]
+    pub fn draining(&self) -> bool {
+        self.desired.is_none()
+    }
+
+    #[must_use]
+    pub fn target_size(&self) -> u32 {
+        self.desired
+            .as_ref()
+            .map_or(0, |desired| desired.target_size)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !is_dns_label(&self.name)
             || !is_dns_label(&self.workspace)
-            || self.revision == 0
             || self.max_size == 0
             || self.max_size > 256
-            || self.target_size > self.max_size
+            || self.target_size() > self.max_size
             || !(60..=86_400).contains(&self.max_age_secs)
             || !(30..=3600).contains(&self.preparation_timeout_secs)
             || self.preparation_timeout_secs > self.max_age_secs
@@ -547,7 +580,7 @@ pub struct TrustedSidecarConfig {
 pub struct KubernetesComputeConfig {
     /// Experimental, administrator-approved injected sidecar; absent by default.
     pub trusted_sidecar: Option<TrustedSidecarConfig>,
-    /// Template-driven spare capacity, disabled by default.
+    /// Limits for template-driven spare capacity.
     pub warm_pool: WarmPoolSettings,
     /// Supervise new sandbox generations with one supervisor shared by the
     /// gateway instead of a supervisor Pod per sandbox. Existing generations
@@ -569,8 +602,7 @@ pub struct KubernetesComputeConfig {
     /// renders all sandboxes into `namespace`; `"managed"` creates per-workspace
     /// namespaces on demand; `"operator"` uses pre-provisioned namespaces.
     pub workspace_mode: WorkspaceMode,
-    /// Stable gateway identity used in managed-mode namespace naming
-    /// (`openshell-{gateway_id}-{workspace}`). Propagated from
+    /// Stable Kubernetes ownership and naming identity from
     /// `gateway_jwt.gateway_id`.
     pub gateway_id: String,
     pub namespace: String,
@@ -736,7 +768,11 @@ pub struct KubernetesComputeConfig {
     /// this token within a few seconds of pod start, so any value at
     /// the floor is sufficient. Default 3600.
     pub sa_token_ttl_secs: i64,
-    /// SPIFFE Workload API socket path mounted into sandbox pods for dynamic
+    /// Dedicated supervisors default to the Workload API. Shared supervisors
+    /// always request final provider tokens from the gateway.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_spiffe_identity_source: Option<ProviderSpiffeIdentitySource>,
+    /// SPIFFE Workload API socket path mounted into dedicated supervisors for dynamic
     /// provider token grants. Empty disables provider token-grant SPIFFE
     /// material.
     #[serde(
@@ -846,6 +882,7 @@ impl Default for KubernetesComputeConfig {
             allowed_pod_annotations: Vec::new(),
             allowed_pod_labels: Vec::new(),
             sa_token_ttl_secs: 3600,
+            provider_spiffe_identity_source: None,
             provider_spiffe_workload_api_socket_path: String::new(),
             sandbox_uid: None,
             sandbox_gid: None,
@@ -856,22 +893,14 @@ impl Default for KubernetesComputeConfig {
 impl KubernetesComputeConfig {
     pub fn validate_warm_pools(&self) -> Result<(), String> {
         let pool = &self.warm_pool;
-        if pool.enabled
-            && self.shared_supervisor.is_none()
-            && self.sandbox_runtime.boundary_port == crate::sandbox_runtime::CONTROL_HEALTH_PORT
-        {
-            return Err("dedicated warm supervisors reserve port 5501 for readiness; choose another sandbox_runtime.boundary_port".into());
-        }
-        if pool.revision == 0
-            || pool.revision == u64::MAX
-            || pool.max_size == 0
+        if pool.max_size == 0
             || pool.max_size > 256
             || !(60..=86_400).contains(&pool.max_age_secs)
             || !(30..=3600).contains(&pool.preparation_timeout_secs)
             || pool.preparation_timeout_secs > pool.max_age_secs
             || !(1..=MAX_REFILL_PER_PASS).contains(&pool.refill_per_pass)
         {
-            return Err("warm_pool requires a positive revision below u64::MAX, max_size 1..256, age 60..86400s, preparation timeout 30..3600s <= age, and refill_per_pass 1..64".into());
+            return Err("warm_pool requires max_size 1..256, age 60..86400s, preparation timeout 30..3600s <= age, and refill_per_pass 1..64".into());
         }
         Ok(())
     }
@@ -991,6 +1020,10 @@ impl KubernetesComputeConfig {
                     return Err(
                         "shared_supervisor requires supervisor_topology=gateway or node".into(),
                     );
+                }
+                if self.sandbox_runtime.boundary_port == crate::sandbox_runtime::CONTROL_HEALTH_PORT
+                {
+                    return Err("dedicated supervisors reserve port 5501 for readiness; choose another sandbox_runtime.boundary_port".into());
                 }
                 Ok(())
             }
@@ -1131,6 +1164,20 @@ impl KubernetesComputeConfig {
         }
     }
 
+    pub(crate) fn dedicated_provider_identity(
+        &self,
+    ) -> Option<crate::sandbox_runtime::ProviderIdentity<'_>> {
+        use crate::sandbox_runtime::ProviderIdentity;
+        if self.provider_spiffe_identity_source == Some(ProviderSpiffeIdentitySource::Gateway) {
+            Some(ProviderIdentity::Gateway)
+        } else {
+            self.provider_spiffe_enabled()
+                .then_some(ProviderIdentity::WorkloadApi(
+                    &self.provider_spiffe_workload_api_socket_path,
+                ))
+        }
+    }
+
     #[must_use]
     pub fn provider_spiffe_enabled(&self) -> bool {
         !self
@@ -1139,7 +1186,40 @@ impl KubernetesComputeConfig {
             .is_empty()
     }
 
+    /// Check cross-table requirements during gateway preflight and startup.
+    pub fn validate_spiffe_broker(
+        &self,
+        configured: bool,
+        gateway_tls: bool,
+    ) -> Result<(), String> {
+        if !configured {
+            if self.provider_spiffe_identity_source == Some(ProviderSpiffeIdentitySource::Gateway) {
+                return Err("provider_spiffe_identity_source=gateway requires openshell.gateway.spiffe_broker".into());
+            }
+            if self.supervisor_topology.is_some() && self.provider_spiffe_enabled() {
+                return Err("shared supervisor SPIFFE grants require spiffe_broker; remove provider_spiffe_workload_api_socket_path from the shared supervisor".into());
+            }
+        }
+        if self.provider_spiffe_identity_source == Some(ProviderSpiffeIdentitySource::Gateway)
+            && self.supervisor_topology.is_none()
+            && (!gateway_tls
+                || crate::sandbox_runtime::gateway_tls_server_name(&self.grpc_endpoint).is_none())
+        {
+            return Err("provider_spiffe_identity_source=gateway requires gateway TLS and an HTTPS grpc_endpoint".into());
+        }
+        Ok(())
+    }
+
     pub fn validate_provider_spiffe_workload_api_socket_path(&self) -> Result<(), String> {
+        match self.provider_spiffe_identity_source {
+            Some(ProviderSpiffeIdentitySource::WorkloadApi) if self.supervisor_topology.is_some() =>
+                return Err("provider_spiffe_identity_source=workload_api requires dedicated supervisors".into()),
+            Some(ProviderSpiffeIdentitySource::WorkloadApi) if !self.provider_spiffe_enabled() =>
+                return Err("provider_spiffe_identity_source=workload_api requires provider_spiffe_workload_api_socket_path".into()),
+            Some(ProviderSpiffeIdentitySource::Gateway) if self.provider_spiffe_enabled() =>
+                return Err("provider_spiffe_identity_source=gateway conflicts with provider_spiffe_workload_api_socket_path".into()),
+            _ => {}
+        }
         validate_provider_spiffe_workload_api_socket_path_value(
             &self.provider_spiffe_workload_api_socket_path,
         )
@@ -1341,7 +1421,7 @@ impl KubernetesComputeConfig {
     /// Resolve the K8s namespace for a workspace.
     ///
     /// - **Shared:** returns the static `namespace` config field.
-    /// - **Managed:** computes `openshell-{gateway_id}-{workspace_name}`.
+    /// - **Managed:** returns the name for a new managed namespace.
     /// - **Operator:** looks up `workspace` in the dynamic allowlist. Fails
     ///   closed if the workspace is not found.
     pub fn namespace_for_workspace(
@@ -1389,12 +1469,20 @@ impl KubernetesComputeConfig {
 
     /// Compute the K8s resource name for a sandbox.
     ///
-    /// - **Shared:** `{workspace}--{name}` (namespace doesn't provide isolation).
+    /// - **Shared:** a deterministic hash of gateway, workspace and sandbox.
     /// - **Managed/Operator:** bare sandbox name (namespace provides isolation).
     #[must_use]
     pub fn kube_resource_name(&self, workspace: &str, name: &str) -> String {
         match self.workspace_mode {
-            WorkspaceMode::Shared => format!("{workspace}--{name}"),
+            WorkspaceMode::Shared => {
+                let digest = openshell_core::naming::dns_name_hash(&[
+                    "kubernetes-shared-sandbox-v1",
+                    &self.gateway_id,
+                    workspace,
+                    name,
+                ]);
+                format!("os-sbx-v1-{digest}")
+            }
             WorkspaceMode::Managed | WorkspaceMode::Operator => name.to_string(),
         }
     }
@@ -1411,21 +1499,6 @@ impl KubernetesComputeConfig {
                     return Err(format!(
                         "gateway_id '{}' is not a valid DNS-1123 label",
                         self.gateway_id
-                    ));
-                }
-                // Workspace names can be up to 19 chars (MAX_ROUTABLE_NAME_LEN
-                // in the server crate). The managed namespace prefix +
-                // workspace must fit within 63 chars.
-                let prefix = managed_namespace_prefix(&self.gateway_id);
-                if prefix.len() + 19 > 63 {
-                    return Err(format!(
-                        "gateway_id '{}' is too long for managed mode; \
-                         the namespace prefix '{}' ({} chars) plus the \
-                         maximum workspace name (19 chars) exceeds the \
-                         63-char K8s namespace limit",
-                        self.gateway_id,
-                        prefix,
-                        prefix.len()
                     ));
                 }
                 if self.managed_ssh_ingress.enabled {
@@ -1471,13 +1544,20 @@ impl KubernetesComputeConfig {
     }
 }
 
+pub(crate) const HASHED_MANAGED_NAMESPACE_PREFIX: &str = "os-ws-v1-";
+
 /// Compute the managed-mode namespace name for a workspace.
 #[must_use]
 pub fn managed_namespace(gateway_id: &str, workspace: &str) -> String {
-    format!("openshell-{gateway_id}-{workspace}")
+    let digest = openshell_core::naming::dns_name_hash(&[
+        "kubernetes-managed-namespace-v1",
+        gateway_id,
+        workspace,
+    ]);
+    format!("{HASHED_MANAGED_NAMESPACE_PREFIX}{digest}")
 }
 
-/// The managed-mode namespace prefix used for SA token validation.
+/// The prefix of readable managed namespaces from earlier versions.
 #[must_use]
 pub fn managed_namespace_prefix(gateway_id: &str) -> String {
     format!("openshell-{gateway_id}-")
@@ -1503,13 +1583,11 @@ pub fn is_dns_1123_label(s: &str) -> bool {
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Validate that a workspace name produces a valid K8s namespace name in
-/// managed mode (combined length <= 63, DNS-1123 compliant).
-pub fn validate_managed_namespace_name(gateway_id: &str, workspace: &str) -> Result<(), String> {
-    let ns = managed_namespace(gateway_id, workspace);
-    if !is_dns_1123_label(&ns) {
+/// Validate the workspace name used in managed namespace labels.
+pub fn validate_managed_namespace_name(workspace: &str) -> Result<(), String> {
+    if !is_dns_1123_label(workspace) {
         return Err(format!(
-            "managed namespace '{ns}' (from workspace '{workspace}') is not a valid DNS-1123 label"
+            "workspace '{workspace}' is not a valid DNS-1123 label"
         ));
     }
     Ok(())
@@ -1668,12 +1746,26 @@ mod tests {
     }
 
     #[test]
-    fn dedicated_warm_boundary_cannot_use_readiness_port() {
+    fn dedicated_boundary_cannot_use_readiness_port() {
         let mut config = KubernetesComputeConfig::default();
+        assert!(config.validate_configuration().is_ok());
         config.sandbox_runtime.boundary_port = crate::sandbox_runtime::CONTROL_HEALTH_PORT;
+        assert!(
+            config
+                .validate_configuration()
+                .unwrap_err()
+                .contains("5501")
+        );
+    }
+
+    #[test]
+    fn removed_warm_pool_settings_still_load() {
+        let config: KubernetesComputeConfig =
+            toml::from_str("[warm_pool]\nenabled = true\nrevision = 3\nmax_size = 2\n").unwrap();
+        assert_eq!(config.warm_pool.max_size, 2);
+        assert!(config.warm_pool.has_removed_settings());
         assert!(config.validate_warm_pools().is_ok());
-        config.warm_pool.enabled = true;
-        assert!(config.validate_warm_pools().unwrap_err().contains("5501"));
+        assert!(toml::from_str::<KubernetesComputeConfig>("[warm_pool]\ntarget = 1\n").is_err());
     }
 
     #[test]
@@ -2230,6 +2322,69 @@ mod tests {
         let cfg: KubernetesComputeConfig = serde_json::from_value(json).unwrap();
         assert_eq!(cfg.supervisor_runtime_class_name, "kata-supervisor");
         assert!(cfg.default_runtime_class_name.is_empty());
+    }
+
+    #[test]
+    fn provider_spiffe_identity_source_validation() {
+        use ProviderSpiffeIdentitySource::{Gateway, WorkloadApi};
+
+        assert!(
+            toml::from_str::<KubernetesComputeConfig>("provider_spiffe_identity_source = 'auto'")
+                .is_err()
+        );
+        let mut cfg: KubernetesComputeConfig =
+            toml::from_str("provider_spiffe_identity_source = 'gateway'").unwrap();
+        assert_eq!(cfg.provider_spiffe_identity_source, Some(Gateway));
+        assert!(
+            cfg.validate_spiffe_broker(false, true)
+                .unwrap_err()
+                .contains("spiffe_broker")
+        );
+        cfg.grpc_endpoint = "http://gateway:8080".into();
+        assert!(
+            cfg.validate_spiffe_broker(true, true)
+                .unwrap_err()
+                .contains("HTTPS")
+        );
+        cfg.grpc_endpoint = "https://gateway:8080".into();
+        assert!(
+            cfg.validate_spiffe_broker(true, false)
+                .unwrap_err()
+                .contains("TLS")
+        );
+        cfg.validate_spiffe_broker(true, true).unwrap();
+        cfg.validate_provider_spiffe_workload_api_socket_path()
+            .unwrap();
+        cfg.provider_spiffe_workload_api_socket_path = "/spiffe/agent.sock".into();
+        assert!(
+            cfg.validate_provider_spiffe_workload_api_socket_path()
+                .unwrap_err()
+                .contains("conflicts")
+        );
+        cfg.provider_spiffe_identity_source = Some(WorkloadApi);
+        cfg.validate_provider_spiffe_workload_api_socket_path()
+            .unwrap();
+        cfg.provider_spiffe_workload_api_socket_path.clear();
+        assert!(
+            cfg.validate_provider_spiffe_workload_api_socket_path()
+                .unwrap_err()
+                .contains("socket_path")
+        );
+        for topology in [SupervisorTopology::Gateway, SupervisorTopology::Node] {
+            cfg.supervisor_topology = Some(topology);
+            cfg.provider_spiffe_identity_source = Some(WorkloadApi);
+            assert!(
+                cfg.validate_provider_spiffe_workload_api_socket_path()
+                    .unwrap_err()
+                    .contains("dedicated")
+            );
+            cfg.provider_spiffe_identity_source = Some(Gateway);
+            cfg.validate_spiffe_broker(true, true).unwrap();
+            cfg.validate_provider_spiffe_workload_api_socket_path()
+                .unwrap();
+            cfg.provider_spiffe_identity_source = None;
+            cfg.validate_spiffe_broker(false, true).unwrap();
+        }
     }
 
     #[test]
@@ -2878,7 +3033,7 @@ mod tests {
         };
         assert_eq!(
             cfg.namespace_for_workspace("team-a", None).unwrap(),
-            "openshell-gw1-team-a"
+            managed_namespace("gw1", "team-a")
         );
     }
 
@@ -2916,7 +3071,20 @@ mod tests {
     #[test]
     fn kube_resource_name_shared_prefixes_workspace() {
         let cfg = KubernetesComputeConfig::default();
-        assert_eq!(cfg.kube_resource_name("ws", "box1"), "ws--box1");
+        assert!(
+            cfg.kube_resource_name("ws", "box1")
+                .starts_with("os-sbx-v1-")
+        );
+    }
+
+    #[test]
+    fn shared_resource_names_are_stable_and_scoped_to_workspace() {
+        let cfg = KubernetesComputeConfig::default();
+        let hashed = cfg.kube_resource_name("ws", "s");
+        assert_eq!(hashed, cfg.kube_resource_name("ws", "s"));
+        assert!(is_dns_1123_label(&hashed));
+        assert_ne!(hashed, cfg.kube_resource_name("other", "s"));
+        assert_ne!(hashed, cfg.kube_resource_name("ws", "t"));
     }
 
     #[test]
@@ -2985,27 +3153,23 @@ mod tests {
     }
 
     #[test]
-    fn validate_workspace_mode_managed_rejects_long_gateway_id() {
-        // prefix = "openshell-{id}-" = 11 + id.len()
-        // 11 + 34 + 19 = 64 > 63 → rejected
+    fn validate_workspace_mode_managed_accepts_dns_label_gateway_id() {
         let cfg = KubernetesComputeConfig {
             workspace_mode: WorkspaceMode::Managed,
-            gateway_id: "a".repeat(34),
-            ..KubernetesComputeConfig::default()
-        };
-        let err = cfg.validate_workspace_mode().unwrap_err();
-        assert!(err.contains("too long for managed mode"), "{err}");
-    }
-
-    #[test]
-    fn validate_workspace_mode_managed_accepts_max_gateway_id() {
-        // 11 + 33 + 19 = 63 → accepted
-        let cfg = KubernetesComputeConfig {
-            workspace_mode: WorkspaceMode::Managed,
-            gateway_id: "a".repeat(33),
+            gateway_id: "a".repeat(63),
             ..KubernetesComputeConfig::default()
         };
         cfg.validate_workspace_mode().unwrap();
+        let workspace = "b".repeat(63);
+        let namespace = managed_namespace(&cfg.gateway_id, &workspace);
+        assert!(namespace.starts_with(HASHED_MANAGED_NAMESPACE_PREFIX));
+        assert!(is_dns_1123_label(&namespace));
+        assert_ne!(namespace, managed_namespace("another-gateway", &workspace));
+        let invalid = KubernetesComputeConfig {
+            gateway_id: "a".repeat(64),
+            ..cfg
+        };
+        assert!(invalid.validate_workspace_mode().is_err());
     }
 
     #[test]
@@ -3097,28 +3261,29 @@ mod tests {
 
     #[test]
     fn managed_namespace_naming() {
-        assert_eq!(
-            managed_namespace("openshell", "default"),
-            "openshell-openshell-default"
-        );
-        assert_eq!(managed_namespace("gw1", "team-a"), "openshell-gw1-team-a");
+        let name = managed_namespace("openshell", "default");
+        assert!(name.starts_with(HASHED_MANAGED_NAMESPACE_PREFIX));
+        assert!(is_dns_1123_label(&name));
+        assert_eq!(name, managed_namespace("openshell", "default"));
+        assert_ne!(name, managed_namespace("gw1", "default"));
+        assert_ne!(name, managed_namespace("openshell", "team-a"));
     }
 
     #[test]
     fn validate_managed_namespace_name_accepts_valid() {
-        validate_managed_namespace_name("gw1", "team-a").unwrap();
+        validate_managed_namespace_name("team-a").unwrap();
     }
 
     #[test]
     fn validate_managed_namespace_name_rejects_invalid_workspace_characters() {
-        let err = validate_managed_namespace_name("gw1", "INVALID").unwrap_err();
+        let err = validate_managed_namespace_name("INVALID").unwrap_err();
         assert!(err.contains("not a valid DNS-1123 label"));
     }
 
     #[test]
     fn validate_managed_namespace_name_rejects_too_long() {
-        let long_workspace = "a".repeat(50);
-        assert!(validate_managed_namespace_name("openshell", &long_workspace).is_err());
+        let long_workspace = "a".repeat(64);
+        assert!(validate_managed_namespace_name(&long_workspace).is_err());
     }
 
     #[test]

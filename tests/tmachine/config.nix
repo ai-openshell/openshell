@@ -54,25 +54,30 @@ let
     inherit (packages) mkPackageLayer;
     # A pinned container image: { name, tag, digest, hash.{aarch64,x86_64} }.
     inherit (guestInputs) image;
+    inherit (library) workload;
     # Core's Ansible tree, for install hooks: "${ansible}/playbooks/...".
     inherit ansible;
+    chartValues = name: "${../../deploy/helm/openshell/ci}/values-${name}.yaml";
+    fixtureValues = name: "${ansible}/playbooks/files/k3s-values-${name}.yaml";
   };
   tmachine = pkgs.callPackage ./. { };
   testRunnerUnwrapped = pkgs.callPackage ../runner { };
   library = import ./lib.nix {
+    distroImages = images;
     inherit
       pkgs
       qemu
-      images
       assemble
       tmachine
       testRunnerUnwrapped
       ;
     inherit (layers) mkInputsDisk applyFeature;
+    inherit (installerLib) deploymentHooks;
   };
-  inherit (library) ansible mkEnvironment mkTmachine;
+  inherit (library) ansible mkTmachine;
 
-  installers = import ./installers.nix {
+  inherit (installerLib) installers;
+  installerLib = import ./installers.nix {
     inherit
       pkgs
       guestInputs
@@ -82,6 +87,7 @@ let
       ;
   };
 
+  python = tmachineLib.workload "e2e-python";
   bases = {
     # The stock distro and the boot layers only, with no runtime or other
     # packages: for testing that installing OpenShell's packages pulls in
@@ -97,6 +103,7 @@ let
     ubuntu-docker-rootful = {
       machine = "ubuntu";
       runtime = "docker";
+      images = [ python ];
       rootless = false;
       layers = [
         layers.boot.ubuntu
@@ -111,11 +118,12 @@ let
         layers.baseK3s
       ];
       runtime = "k3s";
-      images = layers.k3sImages;
+      images = layers.k3sImages ++ [ python ];
     };
     fedora-podman-rootful = {
       machine = "fedora";
       runtime = "podman";
+      images = [ python ];
       rootless = false;
       layers = [
         layers.boot.fedora
@@ -126,6 +134,7 @@ let
     fedora-podman-rootless = {
       machine = "fedora";
       runtime = "podman";
+      images = [ python ];
       rootless = true;
       layers = [
         layers.boot.fedora
@@ -135,9 +144,8 @@ let
     };
   };
   # Features: features/<name>.nix, or features/<name>/default.nix when it has
-  # files beside it. Each is a feature attrset (apply-feature.nix), a
-  # list of them (oidc), or an attrset of them (podman-userns' modes), built
-  # only with tmachineLib; it says nothing about which environments use it.
+  # files beside it. Each is a feature attrset (apply-feature.nix) or a
+  # list of private components (SPIRE), built only with tmachineLib.
   featureFiles = pkgs.lib.filterAttrs (
     file: type:
     (type == "regular" && pkgs.lib.hasSuffix ".nix" file)
@@ -146,58 +154,22 @@ let
   features = pkgs.lib.mapAttrs' (
     file: _:
     pkgs.lib.nameValuePair (pkgs.lib.removeSuffix ".nix" file) (
-      import (./features + "/${file}") { inherit pkgs muslTarget tmachineLib; }
+      import (./features + "/${file}") {
+        inherit
+          pkgs
+          muslTarget
+          gnuTarget
+          tmachineLib
+          ;
+      }
     )
   ) featureFiles;
 
-  # The environments core builds: every base, <base>-<feature> for the bases
-  # each feature is used on, and <podman base>-userns-<mode>. Another
-  # repository lists its own with mkEnvironment and core's features.
-  dockerBases = [ "ubuntu-docker-rootful" ];
-  podmanBases = [
-    "fedora-podman-rootful"
-    "fedora-podman-rootless"
-  ];
-  containerBases = dockerBases ++ podmanBases;
-  featureBases = {
-    additional-ca = containerBases;
-    cdi = containerBases;
-    config-push = dockerBases;
-    corporate-proxy = containerBases;
-    driver-config = containerBases;
-    ipv6 = [ "ubuntu-k3s" ];
-    keycloak = containerBases;
-    mcp-conformance = [ "ubuntu-k3s" ];
-    middleware-http-hooks = dockerBases;
-    oidc = dockerBases;
-    otlp = podmanBases;
-    spiffe = podmanBases;
+  resolve = library.mkResolver {
+    inherit bases features;
+    environments = { };
   };
-  # Expand to the same base + ordered features shape consumers declare.
-  combination = baseName: suffix: selected: {
-    name = baseName + suffix;
-    base = bases.${baseName};
-    features = selected;
-  };
-  combinations =
-    map (base: combination base "" [ ]) (builtins.attrNames bases)
-    ++ pkgs.lib.concatLists (
-      pkgs.lib.mapAttrsToList (
-        feature: baseNames: map (base: combination base "-${feature}" [ features.${feature} ]) baseNames
-      ) featureBases
-    )
-    # Desktop checks destination CA delivery in every Podman userns mode.
-    ++ pkgs.lib.concatMap (
-      base:
-      pkgs.lib.mapAttrsToList (
-        mode: modeFeature:
-        combination base "-userns-${mode}" [
-          modeFeature
-          features.additional-ca
-        ]
-      ) features.podman-userns
-    ) podmanBases;
-  environments = map mkEnvironment combinations;
+  environments = map (environment: resolve { inherit environment; }) (builtins.attrNames bases);
 
   testsuites = [
     {
@@ -233,9 +205,11 @@ in
   package = core.tmachine;
   unwrapped = tmachine;
   inherit (core) config environments;
+  select = library.selectionPackage resolve;
   inherit testRunner testRunnerUnwrapped;
   testRunnerPrebuilt = core.testRunner;
   checks = import ./checks.nix {
+    inherit resolve;
     inherit (core) environments;
     inherit
       assemble
@@ -253,8 +227,18 @@ in
     # The nixpkgs core builds with. Give it to feature files (`pkgs`) so their
     # layers are core's derivations, which core's Cachix has.
     inherit pkgs;
-    inherit (library) ansible mkEnvironment mkTmachine;
-    inherit tmachineLib bases features;
+    inherit (library)
+      ansible
+      mkEnvironment
+      mkTmachine
+      mkResolver
+      selectionPackage
+      ;
+    inherit
+      tmachineLib
+      bases
+      features
+      ;
     # The runner without VM tools, for `openshell-test-runner matrix`.
     testMatrix = testRunnerUnwrapped;
     installers = pkgs.lib.listToAttrs (map (x: pkgs.lib.nameValuePair x.name x) installers);

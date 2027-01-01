@@ -3,8 +3,8 @@
 
 //! Gateway capacity and HA metrics.
 //!
-//! The metric names are an operator-facing contract, documented in
-//! docs/observability/gateway-metrics.mdx. Labels are bounded enums only: never a sandbox,
+//! The metric names are an operator-facing contract. See docs/observability/metrics.mdx
+//! for collection guidance. Labels are bounded enums only: never a sandbox,
 //! channel, endpoint, token, or replica id. The scrape target already identifies the replica.
 //!
 //! Metric handles bind to whichever recorder is current when a macro runs. `run_server`
@@ -13,7 +13,7 @@
 //! handle when the tracked object is created and releases it through the same handle, so a
 //! slot can never drive a series negative.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metrics::{
     Gauge, Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
@@ -26,9 +26,23 @@ use tonic::{Code, Status};
 pub use openshell_otel::OtlpRecorder;
 
 // Gauges
+pub const GATEWAY_MEMBERS: &str = "openshell_server_gateway_members";
+pub const GATEWAY_MEMBERSHIP_STABLE: &str = "openshell_server_gateway_membership_stable";
+pub const GATEWAY_MEMBERSHIP_SNAPSHOT: &str =
+    "openshell_server_gateway_membership_snapshot_timestamp_seconds";
 pub const SUPERVISOR_SESSIONS: &str = "openshell_server_supervisor_sessions";
 pub const SUPERVISOR_HOSTS: &str = "openshell_server_supervisor_hosts";
 pub const SUPERVISOR_HOST_INSTANCES_MAX: &str = "openshell_server_supervisor_host_instances_max";
+pub const SUPERVISOR_POOL_MEMBERS: &str = "openshell_server_supervisor_pool_members";
+pub const SUPERVISOR_POOL_ALLOCATED_SLOTS: &str =
+    "openshell_server_supervisor_pool_allocated_slots";
+pub const SUPERVISOR_POOL_MAX_MEMBERS: &str =
+    "openshell_server_supervisor_pool_max_members_per_gateway";
+pub const SUPERVISOR_POOL_MAX_INSTANCES: &str =
+    "openshell_server_supervisor_pool_max_instances_per_member";
+pub const SUPERVISOR_POOL_DOWNSCALE_SAFE: &str = "openshell_server_supervisor_pool_downscale_safe";
+pub const SUPERVISOR_POOL_SNAPSHOT: &str =
+    "openshell_server_supervisor_pool_snapshot_timestamp_seconds";
 pub const RELAY_PENDING: &str = "openshell_server_relay_pending";
 pub const RELAY_PENDING_CAPACITY: &str = "openshell_server_relay_pending_capacity";
 pub const MUTATION_LOCK_CONNECTIONS_IN_USE: &str =
@@ -72,7 +86,7 @@ const LATENCY_BUCKETS_SECONDS: [f64; 14] = [
 
 /// Only these names render as Prometheus histograms. Every existing `*_duration_seconds` metric
 /// keeps its summary format, so current dashboards are unaffected.
-const BUCKETED_HISTOGRAMS: [&str; 9] = [
+const BUCKETED_HISTOGRAMS: [&str; 11] = [
     RELAY_CLAIM_DURATION_SECONDS,
     PEER_REQUEST_DURATION_SECONDS,
     SUPERVISOR_CONFIG_BUILD_DURATION_SECONDS,
@@ -82,6 +96,8 @@ const BUCKETED_HISTOGRAMS: [&str; 9] = [
     warm_pool::CLAIM_DURATION_SECONDS,
     crate::persistence::metrics::OPERATION_DURATION,
     crate::persistence::metrics::POOL_WAIT,
+    "openshell_log_forward_queue_wait_seconds",
+    "openshell_log_forward_duration_seconds",
 ];
 
 /// Existing Prometheus summaries that already use explicit OTLP buckets.
@@ -103,15 +119,17 @@ pub const OTLP_HISTOGRAM_BUCKETS: &[openshell_otel::HistogramBuckets] = &[
 pub enum RelayKind {
     Ssh,
     Tcp,
+    Logs,
 }
 
 impl RelayKind {
-    pub const ALL: [Self; 2] = [Self::Ssh, Self::Tcp];
+    pub const ALL: [Self; 3] = [Self::Ssh, Self::Tcp, Self::Logs];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Ssh => "ssh",
             Self::Tcp => "tcp",
+            Self::Logs => "logs",
         }
     }
 }
@@ -352,6 +370,7 @@ pub fn describe_and_initialize(
         "Configured database backend; always one for this process."
     );
     gauge!("openshell_server_database_info", "backend" => database_backend).set(1.0);
+    crate::record_forwarder::describe_metrics();
     describe_gauge!(
         SUPERVISOR_SESSIONS,
         Unit::Count,
@@ -367,6 +386,51 @@ pub fn describe_and_initialize(
         Unit::Count,
         "Most sandbox instances placed on one shared supervisor this gateway replica serves."
     );
+    for (name, description) in [
+        (
+            GATEWAY_MEMBERS,
+            "Live gateway replicas in database-backed discovery. Replicated on each gateway; do not sum replicas.",
+        ),
+        (
+            GATEWAY_MEMBERSHIP_STABLE,
+            "One after gateway membership has remained unchanged for 30 seconds; zero after changes or failed refreshes.",
+        ),
+        (
+            SUPERVISOR_POOL_MEMBERS,
+            "Live shared supervisor members across the pool, including leaving members. Replicated on each gateway; do not sum replicas.",
+        ),
+        (
+            SUPERVISOR_POOL_ALLOCATED_SLOTS,
+            "Charged sandbox slots across the pool, including prepared runtimes and reservations. Replicated on each gateway; do not sum replicas.",
+        ),
+        (
+            SUPERVISOR_POOL_MAX_MEMBERS,
+            "Configured maximum shared supervisor members per gateway.",
+        ),
+        (
+            SUPERVISOR_POOL_MAX_INSTANCES,
+            "Configured maximum sandbox slots per shared supervisor.",
+        ),
+        (
+            SUPERVISOR_POOL_DOWNSCALE_SAFE,
+            "One when supervisor membership has settled for 30 seconds and the last successful pool snapshot has no leaving members or unresolved ownership; zero otherwise.",
+        ),
+    ] {
+        describe_gauge!(name, Unit::Count, description);
+        gauge!(name).increment(0.0);
+    }
+    describe_gauge!(
+        GATEWAY_MEMBERSHIP_SNAPSHOT,
+        Unit::Seconds,
+        "Unix timestamp of the last successful gateway membership refresh; zero until initialized or after a failed refresh."
+    );
+    gauge!(GATEWAY_MEMBERSHIP_SNAPSHOT).increment(0.0);
+    describe_gauge!(
+        SUPERVISOR_POOL_SNAPSHOT,
+        Unit::Seconds,
+        "Unix timestamp of the last successfully published pool snapshot; zero before initialization."
+    );
+    gauge!(SUPERVISOR_POOL_SNAPSHOT).increment(0.0);
     describe_gauge!(
         RELAY_PENDING,
         Unit::Count,
@@ -458,9 +522,9 @@ pub fn describe_and_initialize(
         "Unclaimed warm spares across all template pools in the last reconcile pass, by state."
     );
     describe_gauge!(
-        warm_pool::SUSPENDED_POOLS,
+        warm_pool::PAUSED_POOLS,
         Unit::Count,
-        "Template pools this replica cannot refill because its configuration differs from the recorded pool."
+        "Template pools the reconciler lease holder has stopped refilling because it cannot read their runtime trust or namespace."
     );
 
     describe_gauge!(
@@ -511,7 +575,7 @@ pub fn describe_and_initialize(
     for state in warm_pool::STATES {
         gauge!(warm_pool::SPARES, warm_pool::LABEL_STATE => state).increment(0.0);
     }
-    gauge!(warm_pool::SUSPENDED_POOLS).increment(0.0);
+    gauge!(warm_pool::PAUSED_POOLS).increment(0.0);
     if let Some(capacity) = mutation_lock_connections {
         describe_gauge!(
             MUTATION_LOCK_CONNECTIONS_IN_USE,
@@ -583,9 +647,44 @@ impl Drop for GaugeSlot {
     }
 }
 
+pub fn record_gateway_membership(members: usize, stable: bool) {
+    gauge!(GATEWAY_MEMBERS).set(count_as_f64(members));
+    gauge!(GATEWAY_MEMBERSHIP_STABLE).set(f64::from(stable));
+    gauge!(GATEWAY_MEMBERSHIP_SNAPSHOT).set(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64(),
+    );
+}
+
+pub fn invalidate_gateway_membership() {
+    gauge!(GATEWAY_MEMBERSHIP_STABLE).set(0.0);
+    gauge!(GATEWAY_MEMBERSHIP_SNAPSHOT).set(0.0);
+}
+
 pub fn record_supervisor_hosts(hosts: usize, most_instances: usize) {
     gauge!(SUPERVISOR_HOSTS).set(count_as_f64(hosts));
     gauge!(SUPERVISOR_HOST_INSTANCES_MAX).set(count_as_f64(most_instances));
+}
+
+pub fn record_supervisor_pool(
+    members: usize,
+    allocated_slots: usize,
+    limits: openshell_supervisor_control::PoolLimits,
+    downscale_safe: bool,
+) {
+    gauge!(SUPERVISOR_POOL_MEMBERS).set(count_as_f64(members));
+    gauge!(SUPERVISOR_POOL_ALLOCATED_SLOTS).set(count_as_f64(allocated_slots));
+    gauge!(SUPERVISOR_POOL_MAX_MEMBERS).set(count_as_f64(limits.max_members_per_gateway()));
+    gauge!(SUPERVISOR_POOL_MAX_INSTANCES).set(count_as_f64(limits.max_instances_per_member()));
+    gauge!(SUPERVISOR_POOL_DOWNSCALE_SAFE).set(f64::from(downscale_safe));
+    gauge!(SUPERVISOR_POOL_SNAPSHOT).set(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64(),
+    );
 }
 
 pub fn record_relay_rejected(reason: RelayRejection) {
@@ -840,6 +939,56 @@ mod tests {
     }
 
     #[test]
+    fn autoscaling_gateway_membership_metrics_invalidate_without_claiming_a_fresh_empty_pool() {
+        let metrics = MetricsCapture::install();
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "postgres", Some(4));
+        assert_eq!(metrics.value(GATEWAY_MEMBERSHIP_SNAPSHOT), Some(0));
+        assert_eq!(metrics.value(GATEWAY_MEMBERSHIP_STABLE), Some(0));
+        record_gateway_membership(3, true);
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "postgres", Some(4));
+        assert_eq!(metrics.value(GATEWAY_MEMBERS), Some(3));
+        assert_eq!(metrics.value(GATEWAY_MEMBERSHIP_STABLE), Some(1));
+        assert_ne!(metrics.value(GATEWAY_MEMBERSHIP_SNAPSHOT), Some(0));
+        invalidate_gateway_membership();
+        assert_eq!(metrics.value(GATEWAY_MEMBERS), Some(3));
+        assert_eq!(metrics.value(GATEWAY_MEMBERSHIP_STABLE), Some(0));
+        assert_eq!(metrics.value(GATEWAY_MEMBERSHIP_SNAPSHOT), Some(0));
+        record_gateway_membership(2, false);
+        assert_eq!(metrics.value(GATEWAY_MEMBERS), Some(2));
+        assert_eq!(metrics.value(GATEWAY_MEMBERSHIP_STABLE), Some(0));
+        assert_ne!(metrics.value(GATEWAY_MEMBERSHIP_SNAPSHOT), Some(0));
+    }
+
+    #[test]
+    fn pool_metrics_initialize_without_freshness_or_losing_a_prior_snapshot() {
+        let metrics = MetricsCapture::install();
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "postgres", Some(4));
+        assert_eq!(metrics.value(SUPERVISOR_POOL_SNAPSHOT), Some(0));
+        assert_eq!(metrics.value(SUPERVISOR_POOL_ALLOCATED_SLOTS), Some(0));
+        record_supervisor_pool(
+            3,
+            17,
+            openshell_supervisor_control::PoolLimits::new(10, 2).unwrap(),
+            true,
+        );
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "postgres", Some(4));
+        for (metric, expected) in [
+            (SUPERVISOR_POOL_MEMBERS, 3),
+            (SUPERVISOR_POOL_ALLOCATED_SLOTS, 17),
+            (SUPERVISOR_POOL_MAX_MEMBERS, 2),
+            (SUPERVISOR_POOL_MAX_INSTANCES, 10),
+            (SUPERVISOR_POOL_DOWNSCALE_SAFE, 1),
+        ] {
+            assert_eq!(metrics.value(metric), Some(expected));
+        }
+        assert!(
+            !metrics
+                .render()
+                .contains(&format!("{SUPERVISOR_POOL_SNAPSHOT} 0\n"))
+        );
+    }
+
+    #[test]
     fn describe_and_initialize_exports_capacity_and_zero_series() {
         let metrics = MetricsCapture::install();
         describe_and_initialize(RelayCapacity { per_replica: 256 }, "postgres", Some(4));
@@ -908,7 +1057,7 @@ mod tests {
             ("openshell_warm_pool_spares{state=\"ready\"}", 0),
             ("openshell_warm_pool_spares{state=\"pending\"}", 0),
             ("openshell_warm_pool_spares{state=\"retiring\"}", 0),
-            ("openshell_warm_pool_suspended_pools", 0),
+            ("openshell_warm_pool_paused_pools", 0),
         ] {
             assert_eq!(metrics.value(series), Some(expected), "{series}");
         }
@@ -978,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn routed_attempts_have_seven_bounded_success_series_and_keep_counts_on_initialize() {
+    fn routed_attempts_have_bounded_success_series_and_keep_counts_on_initialize() {
         let metrics = MetricsCapture::install();
         for kind in RelayKind::ALL {
             for route in RelayRoute::ALL {
@@ -988,7 +1137,7 @@ mod tests {
         RoutedRequestTimer::relay(RelayKind::Tcp, RelayRoute::Peer).finish(&Ok::<(), Status>(()));
         describe_and_initialize(RelayCapacity { per_replica: 256 }, "sqlite", None);
 
-        for kind in ["ssh", "tcp"] {
+        for kind in ["ssh", "tcp", "logs"] {
             for route in ["local", "peer"] {
                 let series = format!(
                     "openshell_server_routed_request_attempts_total{{operation=\"relay\",route=\"{route}\",relay_kind=\"{kind}\",outcome=\"success\",grpc_code=\"ok\"}}"
@@ -1010,7 +1159,7 @@ mod tests {
                 .lines()
                 .filter(|line| line.starts_with("openshell_server_routed_request_attempts_total{"))
                 .count(),
-            7
+            9
         );
     }
 
@@ -1063,6 +1212,8 @@ mod tests {
 
         histogram!(crate::persistence::metrics::OPERATION_DURATION).record(sample);
         histogram!(crate::persistence::metrics::POOL_WAIT).record(sample);
+        histogram!("openshell_log_forward_queue_wait_seconds").record(sample);
+        histogram!("openshell_log_forward_duration_seconds").record(sample);
         let rendered = metrics.render();
         for name in BUCKETED_HISTOGRAMS {
             assert!(

@@ -21,6 +21,7 @@ use crate::persistence::{
     DRAFT_CHUNK_OBJECT_TYPE, ObjectCursor, ObjectId, ObjectListQuery, ObjectName, ObjectRecord,
     ObjectType, POLICY_OBJECT_TYPE, Store, WriteCondition,
 };
+use crate::record_forwarder::SandboxRecordForwarder;
 use crate::sandbox_index::SandboxIndex;
 use crate::sandbox_watch::SandboxWatchBus;
 #[cfg(test)]
@@ -29,10 +30,10 @@ use crate::supervisor_owner::{
     OWNER_TTL, SupervisorOwnerIndex, copy_sandbox_fence, only_sandbox_fence_changed,
 };
 use crate::supervisor_session::SupervisorSessionRegistry;
-use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, StreamExt};
 #[cfg(any(unix, windows))]
 use hyper_util::rt::TokioIo;
+use openshell_core::driver_utils::{CONDITION_POD_FAILED, POD_FAILED_MESSAGE};
 use openshell_core::extension_protocol::{
     ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
 };
@@ -59,6 +60,7 @@ use openshell_core::proto::{
 use openshell_core::rpc_error::{is_mutation_lock_timeout, rebuild_with_message};
 use openshell_core::telemetry::TelemetryComputeDriver;
 use openshell_core::{ObjectLabels, ObjectWorkspace, SetResourceVersion};
+use openshell_supervisor_control::warm_pool::Leadership;
 use prost::Message;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -1336,7 +1338,7 @@ pub struct ComputeRuntime {
     store: Arc<Store>,
     sandbox_index: SandboxIndex,
     sandbox_watch_bus: SandboxWatchBus,
-    tracing_log_bus: TracingLogBus,
+    record_forwarder: SandboxRecordForwarder,
     supervisor_sessions: Arc<SupervisorSessionRegistry>,
     mutation_locks: Arc<LocalMutationLocks>,
     lifecycle_gates: Arc<LifecycleGateRegistry>,
@@ -1363,6 +1365,8 @@ pub struct ComputeRuntime {
     /// coordinates one for the in-process driver.
     supervisor_host: Option<openshell_supervisor_control::SupervisorHostController>,
     dedicated_warm_supervision: Option<openshell_supervisor_control::SharedSupervision>,
+    /// Set by the reconciler lease loop; shared with every supervision handle.
+    reconciler_leadership: openshell_supervisor_control::warm_pool::ReconcilerLeadership,
     service_route_index: Arc<OnceLock<Arc<crate::service_routing::ServiceRouteIndex>>>,
     lifecycle_changed: Arc<OnceLock<LifecycleChanged>>,
     #[cfg(test)]
@@ -1407,7 +1411,7 @@ impl ComputeRuntime {
         store: Arc<Store>,
         sandbox_index: SandboxIndex,
         sandbox_watch_bus: SandboxWatchBus,
-        tracing_log_bus: TracingLogBus,
+        record_forwarder: SandboxRecordForwarder,
         supervisor_sessions: Arc<SupervisorSessionRegistry>,
     ) -> Result<Self, ComputeError> {
         let gateway = gateway_metadata(ExtensionFamily::Compute);
@@ -1470,7 +1474,7 @@ impl ComputeRuntime {
             store,
             sandbox_index,
             sandbox_watch_bus,
-            tracing_log_bus,
+            record_forwarder,
             supervisor_sessions,
             mutation_locks: Arc::new(LocalMutationLocks::new()),
             lifecycle_gates: Arc::new(LifecycleGateRegistry::default()),
@@ -1486,6 +1490,8 @@ impl ComputeRuntime {
             supervisor_metrics: Arc::new(OnceLock::new()),
             supervisor_host: None,
             dedicated_warm_supervision: None,
+            reconciler_leadership:
+                openshell_supervisor_control::warm_pool::ReconcilerLeadership::default(),
             service_route_index: Arc::new(OnceLock::new()),
             lifecycle_changed: Arc::new(OnceLock::new()),
             #[cfg(test)]
@@ -1510,6 +1516,14 @@ impl ComputeRuntime {
         supervision: Option<openshell_supervisor_control::SharedSupervision>,
     ) -> Self {
         self.dedicated_warm_supervision = supervision;
+        self
+    }
+
+    pub(crate) fn with_reconciler_leadership(
+        mut self,
+        leadership: openshell_supervisor_control::warm_pool::ReconcilerLeadership,
+    ) -> Self {
+        self.reconciler_leadership = leadership;
         self
     }
 
@@ -1653,7 +1667,7 @@ impl ComputeRuntime {
         store: Arc<Store>,
         sandbox_index: SandboxIndex,
         sandbox_watch_bus: SandboxWatchBus,
-        tracing_log_bus: TracingLogBus,
+        record_forwarder: SandboxRecordForwarder,
         supervisor_sessions: Arc<SupervisorSessionRegistry>,
     ) -> Result<Self, ComputeError> {
         let driver = Arc::new(RemoteComputeDriver::new(endpoint.channel));
@@ -1664,7 +1678,7 @@ impl ComputeRuntime {
             store,
             sandbox_index,
             sandbox_watch_bus,
-            tracing_log_bus,
+            record_forwarder,
             supervisor_sessions,
         )
         .await
@@ -4642,6 +4656,7 @@ impl ComputeRuntime {
         let _ = self.restart_authority.set(authority);
         let runtime = Arc::new(self.clone());
         if self.store.is_single_replica() {
+            self.reconciler_leadership.set(Leadership::Sole);
             let deadline_runtime = runtime.clone();
             let deadline_shutdown = shutdown_rx.clone();
             tokio::spawn(async move {
@@ -5460,6 +5475,8 @@ impl ComputeRuntime {
         use lease::LEASE_RENEWAL_INTERVAL;
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.reconciler_leadership
+            .set(Leadership::Lease(guard.resource_version()));
 
         let runtime = self.clone();
         let watch_cancel = cancel_rx.clone();
@@ -5495,6 +5512,8 @@ impl ComputeRuntime {
                 () = tokio::time::sleep(LEASE_RENEWAL_INTERVAL) => {
                     match lease.renew(&mut guard).await {
                         Ok(()) => {
+                            self.reconciler_leadership
+                                .set(Leadership::Lease(guard.resource_version()));
                             debug!(replica = %lease.replica_id(), "renewed reconciler lease");
                         }
                         Err(e) => {
@@ -5510,6 +5529,7 @@ impl ComputeRuntime {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         info!(replica = %lease.replica_id(), "shutdown — releasing reconciler lease");
+                        self.reconciler_leadership.set(Leadership::Standby);
                         if let Err(e) = lease.release(guard).await {
                             warn!(error = %e, "failed to release reconciler lease on shutdown");
                         }
@@ -5524,6 +5544,7 @@ impl ComputeRuntime {
             }
         }
 
+        self.reconciler_leadership.set(Leadership::Standby);
         let _ = cancel_tx.send(true);
         let _ = watch_handle.await;
         let _ = reconcile_handle.await;
@@ -6172,7 +6193,7 @@ impl ComputeRuntime {
             sandbox.id = %sandbox_id,
         );
         async {
-            let result = self.apply_watch_event_inner(event).await;
+            let result = Box::pin(self.apply_watch_event_inner(event)).await;
             if result.is_err() {
                 crate::otel_tracing::mark_error(&tracing::Span::current());
             }
@@ -6196,15 +6217,29 @@ impl ComputeRuntime {
             }
             Some(watch_sandboxes_event::Payload::PlatformEvent(platform_event)) => {
                 if let Some(event) = platform_event.event {
-                    self.tracing_log_bus.platform_event_bus.publish(
+                    let event = public_platform_event_from_driver(&event);
+                    if !self
+                        .supervisor_session_ready(&platform_event.sandbox_id)
+                        .await?
+                    {
+                        // Startup progress must not compete with best-effort
+                        // tracing in the bounded forwarding channel. Persist
+                        // before acknowledging this driver watch observation.
+                        Box::pin(
+                            self.store
+                                .journal_provisioning_event(&platform_event.sandbox_id, &event),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                        return Ok(());
+                    }
+                    self.record_forwarder.platform_event_bus.publish(
                         &platform_event.sandbox_id,
                         openshell_core::proto::SandboxStreamEvent {
                             payload: Some(
-                                openshell_core::proto::sandbox_stream_event::Payload::Event(
-                                    public_platform_event_from_driver(&event),
-                                ),
+                                openshell_core::proto::sandbox_stream_event::Payload::Event(event),
                             ),
-                            // Placeholder: platform_event_bus.publish() stamps the cursor.
+                            // The supervisor assigns its own disk cursor.
                             cursor: String::new(),
                         },
                     );
@@ -7487,6 +7522,11 @@ impl ComputeRuntime {
             if let Ok(endpoint) = ServiceEndpoint::decode(record.payload.as_slice())
                 && endpoint.sandbox_id == sandbox_id
             {
+                let index = self.service_route_index.get();
+                let _route_mutation = match index {
+                    Some(index) => Some(index.begin_mutation().await),
+                    None => None,
+                };
                 let deleted = self
                     .store
                     .delete(ServiceEndpoint::object_type(), endpoint.object_id())
@@ -7494,7 +7534,7 @@ impl ComputeRuntime {
                     .map_err(|e| {
                         format!("delete service endpoint {}: {e}", endpoint.object_id())
                     })?;
-                if deleted && let Some(index) = self.service_route_index.get() {
+                if deleted && let Some(index) = index {
                     index.remove(workspace, &endpoint.sandbox, &endpoint.name);
                 }
             }
@@ -7533,10 +7573,6 @@ impl ComputeRuntime {
     }
 
     fn cleanup_sandbox_state(&self, sandbox_id: &str) {
-        // `tracing_log_bus.close` also clears the platform event bus and leaves
-        // a terminal tombstone in the shared cursor allocator, so late
-        // publishers cannot re-create the buffers this frees (see its docs).
-        self.tracing_log_bus.close(sandbox_id);
         self.sandbox_watch_bus.remove(sandbox_id);
     }
 
@@ -7841,27 +7877,66 @@ fn apply_main_process_exit(sandbox: &mut Sandbox, instance_id: &str, exit_code: 
     // ContainerExited or PodFailed is only a provisional classification:
     // replace it with the canonical process result once its exit code is
     // known. Preserve all other infrastructure errors.
+    let pod_failure = pod_failure_detail(sandbox);
     if has_specific_infrastructure_error(sandbox) {
         let status = sandbox.status.get_or_insert_with(SandboxStatus::default);
         status.main_process_instance_id = instance_id.to_string();
         status.exit_code = Some(exit_code);
     } else {
-        record_main_process_exit(sandbox, instance_id, exit_code);
+        record_main_process_exit(sandbox, instance_id, exit_code, pod_failure.as_deref());
     }
-    record_main_process_termination(sandbox, exit_code);
+    record_main_process_termination(sandbox, exit_code, pod_failure.as_deref());
 }
 
-fn record_main_process_termination(sandbox: &mut Sandbox, exit_code: i32) {
+fn record_main_process_termination(
+    sandbox: &mut Sandbox,
+    exit_code: i32,
+    pod_failure: Option<&str>,
+) {
     record_last_termination(
         sandbox,
         MAIN_PROCESS_EXITED_REASON,
-        format!("Canonical main process exited with status {exit_code}"),
+        with_pod_failure_detail(
+            format!("Canonical main process exited with status {exit_code}"),
+            pod_failure,
+        ),
     );
+}
+
+/// The failed Pod's own reason and message, which the Kubernetes driver puts
+/// in a `PodFailed` Ready condition in place of the generic message. A
+/// main-process result keeps it, since the Pod may already be gone.
+fn pod_failure_detail(sandbox: &Sandbox) -> Option<String> {
+    sandbox
+        .status
+        .as_ref()?
+        .conditions
+        .iter()
+        .find(|condition| {
+            condition.r#type == "Ready"
+                && condition.status.eq_ignore_ascii_case("false")
+                && condition.reason == CONDITION_POD_FAILED
+                && !condition.message.is_empty()
+                && condition.message != POD_FAILED_MESSAGE
+        })
+        .map(|condition| condition.message.clone())
+}
+
+fn with_pod_failure_detail(message: String, pod_failure: Option<&str>) -> String {
+    match pod_failure {
+        Some(detail) => format!("{message} ({detail})"),
+        None => message,
+    }
 }
 
 /// Record a final main-process result: `Completed` for exit code 0,
 /// otherwise `Error`.
-fn record_main_process_exit(sandbox: &mut Sandbox, instance_id: &str, exit_code: i32) {
+fn record_main_process_exit(
+    sandbox: &mut Sandbox,
+    instance_id: &str,
+    exit_code: i32,
+    pod_failure: Option<&str>,
+) {
     let status = sandbox.status.get_or_insert_with(SandboxStatus::default);
     status.main_process_instance_id = instance_id.to_string();
     status.exit_code = Some(exit_code);
@@ -7869,13 +7944,19 @@ fn record_main_process_exit(sandbox: &mut Sandbox, instance_id: &str, exit_code:
         (
             SandboxPhase::Completed,
             "MainProcessCompleted",
-            "Canonical main process completed successfully".to_string(),
+            with_pod_failure_detail(
+                "Canonical main process completed successfully".to_string(),
+                pod_failure,
+            ),
         )
     } else {
         (
             SandboxPhase::Error,
             "MainProcessFailed",
-            format!("Canonical main process exited with status {exit_code}"),
+            with_pod_failure_detail(
+                format!("Canonical main process exited with status {exit_code}"),
+                pod_failure,
+            ),
         )
     };
     set_next_restart_at_ms(status, 0);
@@ -8080,6 +8161,7 @@ fn apply_main_process_restart(
     exited_at_ms: i64,
     now_ms: i64,
 ) {
+    let pod_failure = pod_failure_detail(sandbox);
     let status = sandbox.status.get_or_insert_with(SandboxStatus::default);
     let stable_run = main_process_started_at_ms(status) > 0
         && exited_at_ms.saturating_sub(main_process_started_at_ms(status))
@@ -8106,7 +8188,7 @@ fn apply_main_process_restart(
         },
     );
     sandbox.set_phase(SandboxPhase::Starting as i32);
-    record_main_process_termination(sandbox, exit_code);
+    record_main_process_termination(sandbox, exit_code, pod_failure.as_deref());
 }
 
 /// Connect to an unmanaged remote compute driver that is already listening on
@@ -8195,7 +8277,21 @@ async fn connect_remote_compute_driver_trusting(
                 let trusted = trusted.clone();
                 let refused = refused.clone();
                 async move {
-                    let client = windows_pipe::open_pipe(&connector_pipe).await?;
+                    let client = match windows_pipe::open_pipe(&connector_pipe).await {
+                        Ok(client) => client,
+                        Err(error) => {
+                            // Retrying does not change an access decision, so report it now
+                            // instead of leaving the operator to wait out the startup deadline.
+                            // Windows gives one code for every reason, so the message lists
+                            // what to check rather than naming one cause.
+                            if windows_pipe::is_access_denied(&error) {
+                                *refused.lock().expect("refusal lock") = Some(format!(
+                                    "Windows denied access to the pipe ({error}); check that the pipe's access list allows the gateway's account, that the driver and the gateway run as the same account, and that the pipe grants both read and write access (duplex)"
+                                ));
+                            }
+                            return Err(error);
+                        }
+                    };
                     if let Err(error) = windows_pipe::verify_pipe_owner(&client, &trusted) {
                         *refused.lock().expect("refusal lock") = Some(error.to_string());
                         return Err(error);
@@ -8959,7 +9055,11 @@ fn apply_runtime_termination(
     termination: &DriverRuntimeTermination,
     now_ms: i64,
 ) {
-    let detail = runtime_termination_detail(termination);
+    let pod_failure = pod_failure_detail(sandbox);
+    let detail = with_pod_failure_detail(
+        runtime_termination_detail(termination),
+        pod_failure.as_deref(),
+    );
     let exit_code = termination.exit_code;
     let restart = sandbox
         .spec
@@ -8988,7 +9088,7 @@ fn apply_runtime_termination(
             restart_ready_condition_after(&detail, restart_count, restart_delay_ms(restart_count)),
         );
     } else {
-        record_main_process_exit(sandbox, &instance_id, exit_code);
+        record_main_process_exit(sandbox, &instance_id, exit_code, pod_failure.as_deref());
         if exit_code != 0 {
             upsert_ready_condition(
                 &mut sandbox.status,
@@ -9445,6 +9545,7 @@ fn public_condition_from_driver(condition: &DriverCondition) -> SandboxCondition
 
 fn public_platform_event_from_driver(event: &DriverPlatformEvent) -> PlatformEvent {
     PlatformEvent {
+        provenance: openshell_core::proto::SandboxLogProvenance::Live as i32,
         event_time: event.event_time,
         source: event.source.clone(),
         r#type: event.r#type.clone(),
@@ -10097,7 +10198,7 @@ pub fn new_test_runtime_with_driver(
         store,
         sandbox_index: SandboxIndex::new(),
         sandbox_watch_bus: SandboxWatchBus::new(),
-        tracing_log_bus: TracingLogBus::new(),
+        record_forwarder: SandboxRecordForwarder::new(),
         supervisor_sessions: Arc::new(SupervisorSessionRegistry::new()),
         mutation_locks: Arc::new(LocalMutationLocks::new()),
         lifecycle_gates: Arc::new(LifecycleGateRegistry::default()),
@@ -10113,6 +10214,8 @@ pub fn new_test_runtime_with_driver(
         supervisor_metrics: Arc::new(OnceLock::new()),
         supervisor_host: None,
         dedicated_warm_supervision: None,
+        reconciler_leadership:
+            openshell_supervisor_control::warm_pool::ReconcilerLeadership::default(),
         service_route_index: Arc::new(OnceLock::new()),
         lifecycle_changed: Arc::new(OnceLock::new()),
         #[cfg(test)]
@@ -10400,6 +10503,141 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    const EVICTION_DETAIL: &str = "Evicted: The node was low on resource: memory.";
+
+    fn evicted_sandbox(policy: SandboxRestartPolicy) -> Sandbox {
+        let mut status =
+            make_driver_status(make_driver_condition(CONDITION_POD_FAILED, EVICTION_DETAIL));
+        status.runtime_termination = Some(eviction_termination());
+        let incoming = DriverSandbox {
+            id: "sb-1".to_string(),
+            name: "sandbox-a".to_string(),
+            status: Some(status),
+            ..Default::default()
+        };
+        let mut sandbox = running_sandbox(policy);
+        apply_driver_snapshot(&mut sandbox, &incoming, false, false);
+        sandbox
+    }
+
+    fn ready_message(sandbox: &Sandbox) -> (&str, &str) {
+        let ready = sandbox
+            .status
+            .as_ref()
+            .unwrap()
+            .conditions
+            .iter()
+            .find(|condition| condition.r#type == "Ready")
+            .unwrap();
+        (ready.reason.as_str(), ready.message.as_str())
+    }
+
+    #[test]
+    fn eviction_detail_survives_the_suspension_snapshot() {
+        let mut sandbox = evicted_sandbox(SandboxRestartPolicy::Never);
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+        assert_eq!(
+            ready_message(&sandbox),
+            (CONDITION_POD_FAILED, EVICTION_DETAIL)
+        );
+
+        apply_driver_snapshot(
+            &mut sandbox,
+            &suspended_driver_sandbox("sb-1", "sandbox-a"),
+            false,
+            false,
+        );
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+        assert_eq!(
+            ready_message(&sandbox),
+            (CONDITION_POD_FAILED, EVICTION_DETAIL)
+        );
+    }
+
+    #[test]
+    fn main_process_results_keep_the_eviction_detail() {
+        let mut sandbox = evicted_sandbox(SandboxRestartPolicy::Never);
+        apply_runtime_termination(&mut sandbox, &eviction_termination(), 0);
+        let expected = format!("Sandbox runtime was evicted (exit code 143) ({EVICTION_DETAIL})");
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+        assert_eq!(
+            ready_message(&sandbox),
+            ("MainProcessFailed", expected.as_str())
+        );
+        assert_eq!(last_termination(&sandbox).message, expected);
+
+        let mut sandbox = evicted_sandbox(SandboxRestartPolicy::OnFailure);
+        apply_runtime_termination(&mut sandbox, &eviction_termination(), 0);
+        assert_eq!(sandbox.phase(), SandboxPhase::Starting as i32);
+        assert_eq!(last_termination(&sandbox).message, expected);
+
+        let mut sandbox = evicted_sandbox(SandboxRestartPolicy::Never);
+        apply_main_process_exit(&mut sandbox, "instance-1", 143);
+        let expected = format!("Canonical main process exited with status 143 ({EVICTION_DETAIL})");
+        assert_eq!(
+            ready_message(&sandbox),
+            ("MainProcessFailed", expected.as_str())
+        );
+        assert_eq!(last_termination(&sandbox).message, expected);
+
+        let mut sandbox = pod_failed_sandbox(SandboxRestartPolicy::Never);
+        apply_main_process_exit(&mut sandbox, "instance-1", 143);
+        assert_eq!(
+            ready_message(&sandbox),
+            (
+                "MainProcessFailed",
+                "Canonical main process exited with status 143"
+            )
+        );
+    }
+
+    #[test]
+    fn clean_exit_results_keep_the_eviction_detail() {
+        let ready = format!("Canonical main process completed successfully ({EVICTION_DETAIL})");
+        let clean_eviction = DriverRuntimeTermination {
+            exit_code: 0,
+            ..eviction_termination()
+        };
+        let mut from_driver = evicted_sandbox(SandboxRestartPolicy::Never);
+        apply_runtime_termination(&mut from_driver, &clean_eviction, 0);
+        let mut from_supervisor = evicted_sandbox(SandboxRestartPolicy::Never);
+        apply_main_process_exit(&mut from_supervisor, "instance-1", 0);
+
+        for (mut sandbox, termination) in [
+            (
+                from_driver,
+                format!("Sandbox runtime was evicted (exit code 0) ({EVICTION_DETAIL})"),
+            ),
+            (
+                from_supervisor,
+                format!("Canonical main process exited with status 0 ({EVICTION_DETAIL})"),
+            ),
+        ] {
+            apply_driver_snapshot(
+                &mut sandbox,
+                &suspended_driver_sandbox("sb-1", "sandbox-a"),
+                false,
+                false,
+            );
+            assert_eq!(sandbox.phase(), SandboxPhase::Completed as i32);
+            assert_eq!(
+                ready_message(&sandbox),
+                ("MainProcessCompleted", ready.as_str())
+            );
+            assert_eq!(last_termination(&sandbox).message, termination);
+        }
+    }
+
+    fn eviction_termination() -> DriverRuntimeTermination {
+        DriverRuntimeTermination {
+            cause: DriverRuntimeTerminationCause::Evicted as i32,
+            exit_code: 143,
+            reason: "Evicted".to_string(),
+            finished_at: None,
+            generation: "test-sb-1".to_string(),
+        }
     }
 
     #[test]
@@ -12005,7 +12243,7 @@ mod tests {
             store,
             sandbox_index: SandboxIndex::new(),
             sandbox_watch_bus: SandboxWatchBus::new(),
-            tracing_log_bus: TracingLogBus::new(),
+            record_forwarder: SandboxRecordForwarder::new(),
             supervisor_sessions: Arc::new(SupervisorSessionRegistry::new()),
             mutation_locks: Arc::new(LocalMutationLocks::new()),
             lifecycle_gates: Arc::new(LifecycleGateRegistry::default()),
@@ -12021,6 +12259,8 @@ mod tests {
             supervisor_metrics: Arc::new(OnceLock::new()),
             supervisor_host: None,
             dedicated_warm_supervision: None,
+            reconciler_leadership:
+                openshell_supervisor_control::warm_pool::ReconcilerLeadership::default(),
             service_route_index: Arc::new(OnceLock::new()),
             lifecycle_changed: Arc::new(OnceLock::new()),
             sandbox_update_conflict_hook: Arc::new(
@@ -14531,6 +14771,54 @@ mod tests {
         };
         let error = validate_driver_watch_event_timestamps(&platform_event).unwrap_err();
         assert!(error.contains("platform_event.event_time"));
+    }
+
+    #[tokio::test]
+    async fn driver_progress_is_journaled_without_a_supervisor_or_forwarding_worker() {
+        let store = Arc::new(Store::connect("sqlite::memory:").await.unwrap());
+        store
+            .put_message(&sandbox_record(
+                "startup",
+                "startup",
+                SandboxPhase::Provisioning,
+            ))
+            .await
+            .unwrap();
+        let runtime = new_test_runtime(store.clone()).await;
+        for reason in ["Scheduled", "Pulling", "Pulled"] {
+            runtime
+                .apply_watch_event(WatchSandboxesEvent {
+                    payload: Some(watch_sandboxes_event::Payload::PlatformEvent(
+                        openshell_core::proto::compute::v1::WatchSandboxesPlatformEvent {
+                            sandbox_id: "startup".into(),
+                            event: Some(DriverPlatformEvent {
+                                reason: reason.into(),
+                                metadata: [(
+                                    "openshell.progress.active_step".into(),
+                                    "pulling_image".into(),
+                                )]
+                                .into(),
+                                ..Default::default()
+                            }),
+                        },
+                    )),
+                })
+                .await
+                .unwrap();
+        }
+        let retained = store.provisioning_events("startup").await.unwrap();
+        assert_eq!(
+            retained
+                .iter()
+                .map(|r| r.event.reason.as_str())
+                .collect::<Vec<_>>(),
+            ["Scheduled", "Pulling", "Pulled"]
+        );
+        assert!(
+            retained
+                .iter()
+                .all(|r| r.event.metadata["openshell.progress.active_step"] == "pulling_image")
+        );
     }
 
     #[test]
@@ -18180,105 +18468,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_tombstones_sandbox_log_and_event_buses() {
-        // #5402: cleanup frees the sandbox's log and platform-event buffers.
-        // Resetting the cursor space (`remove`) lets a late publisher re-create
-        // both, and nothing ever frees them again. The delete path must leave a
-        // terminal tombstone in the shared allocator instead.
-        let runtime = test_runtime(ControlledDriver::new()).await;
-        let sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Ready);
-        runtime.store.put_message(&sandbox).await.unwrap();
-
-        let log_line = |message: &str| openshell_core::proto::SandboxLogLine {
-            sandbox_id: "sb-1".to_string(),
-            event_time: openshell_core::time::timestamp_from_millis(1_000).ok(),
-            level: "INFO".to_string(),
-            target: "delete-tombstone".to_string(),
-            message: message.to_string(),
-            source: "sandbox".to_string(),
-            fields: HashMap::new(),
-        };
-        let platform_event = |message: &str| openshell_core::proto::SandboxStreamEvent {
-            payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Event(
-                PlatformEvent {
-                    source: "test".to_string(),
-                    reason: "Delete".to_string(),
-                    message: message.to_string(),
-                    ..Default::default()
-                },
-            )),
-            cursor: String::new(),
-        };
-
-        // Both buses hold buffers before the delete, so cleanup has memory to
-        // reclaim and the assertions below observe a real transition.
-        runtime
-            .tracing_log_bus
-            .publish_external(log_line("before delete"));
-        runtime
-            .tracing_log_bus
-            .platform_event_bus
-            .publish("sb-1", platform_event("before delete"));
-        assert_eq!(runtime.tracing_log_bus.tail("sb-1", 10).len(), 1);
-        assert_eq!(
-            runtime
-                .tracing_log_bus
-                .platform_event_bus
-                .tail("sb-1", 10)
-                .len(),
-            1
-        );
-
-        // The real delete: request, driver acknowledgement, then the Deleted
-        // watch event that owns gateway-side cleanup.
-        runtime
-            .delete_sandbox("default", "sandbox-a")
-            .await
-            .expect("the delete request is accepted");
-        runtime
-            .apply_deleted("sb-1")
-            .await
-            .expect("the deleted watch event completes cleanup");
-
-        assert!(
-            runtime.tracing_log_bus.is_closed("sb-1"),
-            "delete cleanup must tombstone the sandbox's cursor space, not reset it"
-        );
-        assert!(runtime.tracing_log_bus.tail("sb-1", 10).is_empty());
-        assert!(
-            runtime
-                .tracing_log_bus
-                .platform_event_bus
-                .tail("sb-1", 10)
-                .is_empty()
-        );
-
-        // Late publishers: an open PushSandboxLogs stream, a driver event
-        // queued behind the Deleted event, and the gateway tracing layer.
-        runtime
-            .tracing_log_bus
-            .publish_external(log_line("after delete"));
-        runtime
-            .tracing_log_bus
-            .platform_event_bus
-            .publish("sb-1", platform_event("after delete"));
-
-        assert!(
-            runtime.tracing_log_bus.tail("sb-1", 10).is_empty(),
-            "a late log publish must not re-create the buffers cleanup freed"
-        );
-        assert!(
-            runtime
-                .tracing_log_bus
-                .platform_event_bus
-                .tail("sb-1", 10)
-                .is_empty(),
-            "a late platform event must not re-create the buffers cleanup freed"
-        );
-        assert!(runtime.tracing_log_bus.is_closed("sb-1"));
-    }
-
-    #[tokio::test]
     async fn apply_deleted_releases_driver_resources_for_out_of_band_removal() {
         // Regression test for #2352: a container removed without going
         // through OpenShell's own DeleteSandbox (e.g. `podman rm -f`) must
@@ -21226,7 +21415,7 @@ mod tests {
             store,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
@@ -21249,7 +21438,7 @@ mod tests {
             store,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
@@ -21402,6 +21591,96 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[cfg(windows)]
+    #[allow(unsafe_code)] // Builds a security descriptor for the test pipe.
+    async fn a_pipe_whose_access_list_excludes_the_gateway_is_reported_at_once() {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+        use windows::core::w;
+
+        /// Frees the descriptor Windows allocated, on every exit path of the test.
+        struct LocalDescriptor(PSECURITY_DESCRIPTOR);
+        impl Drop for LocalDescriptor {
+            fn drop(&mut self) {
+                if !self.0.0.is_null() {
+                    // SAFETY: the pointer came from
+                    // `ConvertStringSecurityDescriptorToSecurityDescriptorW`, which
+                    // documents `LocalFree` as the way to release it; it is freed once.
+                    unsafe {
+                        let _ = LocalFree(Some(HLOCAL(self.0.0)));
+                    }
+                }
+            }
+        }
+
+        let pipe = unique_test_pipe("denied");
+        // Deny everyone, so the account running this test cannot open the pipe even
+        // though it created it.
+        let mut guard = LocalDescriptor(PSECURITY_DESCRIPTOR::default());
+        // SAFETY: the descriptor is written by Windows and stays alive, and the
+        // attributes point at it, for the whole test; both outlive the pipe. The
+        // guard releases it after the pipe, even if creation or an assertion fails.
+        let mut attributes = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                w!("D:(D;;GA;;;WD)"),
+                SDDL_REVISION_1,
+                &raw mut guard.0,
+                None,
+            )
+            .expect("build a deny-everyone descriptor");
+            SECURITY_ATTRIBUTES {
+                nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap(),
+                lpSecurityDescriptor: guard.0.0,
+                bInheritHandle: false.into(),
+            }
+        };
+        // SAFETY: `attributes` is valid for the call, which copies the descriptor.
+        let _server = unsafe {
+            ServerOptions::new()
+                .first_pipe_instance(true)
+                .create_with_security_attributes_raw(&pipe, (&raw mut attributes).cast())
+        }
+        .expect("create the test pipe");
+
+        let started = Instant::now();
+        let error = connect_remote_compute_driver_trusting(
+            "denied-test",
+            Path::new(&pipe),
+            "S-1-1-0".to_string(),
+        )
+        .await
+        .expect_err("a pipe the gateway cannot open is refused");
+        let message = error.to_string();
+        assert!(message.contains("Windows denied access"), "{message}");
+        assert!(message.contains("access list"), "{message}");
+        assert!(message.contains("duplex"), "{message}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "an access-denied open must not be retried until the 30 s deadline, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn only_access_denied_stops_the_connect_retries() {
+        // A driver that has not created its pipe yet (file not found) must still be waited for.
+        assert!(windows_pipe::is_access_denied(
+            &std::io::Error::from_raw_os_error(5)
+        ));
+        for code in [2, 231, 53] {
+            assert!(
+                !windows_pipe::is_access_denied(&std::io::Error::from_raw_os_error(code)),
+                "os error {code} must keep retrying"
+            );
+        }
+    }
+
     #[test]
     #[cfg(windows)]
     fn the_gateways_own_account_is_a_sid() {
@@ -21547,7 +21826,7 @@ mod tests {
             store,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
@@ -21607,7 +21886,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             store,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
@@ -21874,7 +22153,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             Arc::new(Store::connect("sqlite::memory:").await.unwrap()),
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
@@ -21916,7 +22195,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             store,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
@@ -22168,7 +22447,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
                 store.clone(),
                 SandboxIndex::new(),
                 SandboxWatchBus::new(),
-                TracingLogBus::new(),
+                SandboxRecordForwarder::new(),
                 Arc::new(SupervisorSessionRegistry::new()),
             )
             .await
@@ -22306,7 +22585,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             store.clone(),
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
@@ -22363,7 +22642,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             Arc::new(Store::connect("sqlite::memory:").await.unwrap()),
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
