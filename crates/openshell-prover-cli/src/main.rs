@@ -26,7 +26,7 @@ const MAX_POLICY_BYTES: u64 = 4 * 1024 * 1024;
 #[command(
     name = "openshell-prover",
     about = "Verify OpenShell policy boundaries",
-    version
+    version = openshell_core::VERSION
 )]
 struct Cli {
     #[command(subcommand)]
@@ -291,7 +291,7 @@ fn render_input_error(
     if output == OutputFormat::Json {
         let envelope = Envelope {
             schema_version: 1,
-            prover_version: env!("CARGO_PKG_VERSION"),
+            prover_version: openshell_core::VERSION,
             check: "boundary",
             coverage: None,
             result: "error",
@@ -356,7 +356,7 @@ fn result_envelope(result: &CheckResult, inputs: InputsJson) -> Result<Envelope<
     };
     Ok(Envelope {
         schema_version: 1,
-        prover_version: env!("CARGO_PKG_VERSION"),
+        prover_version: openshell_core::VERSION,
         check: "boundary",
         coverage: Some(coverage_json(coverage)),
         result: result_name,
@@ -537,6 +537,13 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
 
+    #[test]
+    fn command_exposes_version() {
+        let cmd = Cli::command();
+        let version = cmd.get_version().unwrap();
+        assert_eq!(version.to_string(), openshell_core::VERSION);
+    }
+
     struct BrokenWriter;
 
     impl Write for BrokenWriter {
@@ -590,7 +597,7 @@ mod tests {
     fn output_failures_are_reported() {
         let envelope = Envelope {
             schema_version: 1,
-            prover_version: env!("CARGO_PKG_VERSION"),
+            prover_version: openshell_core::VERSION,
             check: "boundary",
             coverage: None,
             result: "within_boundary",
