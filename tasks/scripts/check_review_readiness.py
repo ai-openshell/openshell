@@ -443,6 +443,10 @@ def check_review_readiness(
             add_labels = (ACCEPTED_LABEL,)
             if apply:
                 _add_accepted_label(repository, pr, evidence)
+                # Record the write before independent reviewer checks can fail.
+                if output := os.environ.get("FACTORY_OUTPUT"):
+                    with Path(output).open("a", encoding="utf-8") as stream:
+                        print("accepted=true", file=stream)
     if needs_maintainer_edits(pr, repository):
         raise MaintainerEditsError(
             "Allow edits by maintainers is off, so this PR is not ready for review. "
