@@ -141,81 +141,125 @@ pub async fn authorize_workspace(
     crate::grpc::workspace::validate_workspace_name(workspace)?;
     let workspace = workspace.to_string();
 
+    match workspace_access(store, admin_role, principal, &workspace, min_role).await? {
+        WorkspaceAccess::Granted(grant) => Ok(AuthorizedWorkspace { workspace, grant }),
+        WorkspaceAccess::NotMember => {
+            let Principal::User(user) = principal else {
+                unreachable!("only user principals have workspace memberships")
+            };
+            let workspace_arg = shell_quote_for_hint(&workspace);
+            let subject_arg = shell_quote_for_hint(&user.identity.subject);
+            Err(deny(
+                principal,
+                AuthzDenial::NotWorkspaceMember {
+                    workspace: &workspace,
+                },
+                format!(
+                    "not a member of workspace '{workspace}'; ask a platform admin to run: \
+                     openshell workspace member add --workspace {workspace_arg} \
+                     --subject {subject_arg} --role user"
+                ),
+            ))
+        }
+        WorkspaceAccess::InsufficientRole => {
+            let Principal::User(user) = principal else {
+                unreachable!("only user principals have workspace memberships")
+            };
+            let workspace_arg = shell_quote_for_hint(&workspace);
+            let subject_arg = shell_quote_for_hint(&user.identity.subject);
+            let role = min_role.as_str();
+            Err(deny(
+                principal,
+                AuthzDenial::InsufficientWorkspaceRole {
+                    workspace: &workspace,
+                },
+                format!(
+                    "workspace role '{role}' required in workspace '{workspace}'; ask a \
+                     platform admin to run: openshell workspace member add --workspace \
+                     {workspace_arg} --subject {subject_arg} --role {role}"
+                ),
+            ))
+        }
+        WorkspaceAccess::NotPermitted => Err(deny(
+            principal,
+            AuthzDenial::MethodNotPermitted,
+            "gateway peer and supervisor principals cannot perform workspace operations",
+        )),
+        WorkspaceAccess::Unauthenticated => Err(Status::unauthenticated("authentication required")),
+    }
+}
+
+/// Whether `principal` holds `min_role` in `workspace`, by the rule
+/// [`authorize_workspace`] enforces, without emitting an authorization denial.
+/// An invalid workspace name has no access.
+#[allow(clippy::result_large_err)]
+pub async fn has_workspace_access(
+    store: &Store,
+    admin_role: &str,
+    principal: &Principal,
+    workspace: &str,
+    min_role: MinWorkspaceRole,
+) -> Result<bool, Status> {
+    if crate::grpc::workspace::validate_workspace_name(workspace).is_err() {
+        return Ok(false);
+    }
+    Ok(matches!(
+        workspace_access(store, admin_role, principal, workspace, min_role).await?,
+        WorkspaceAccess::Granted(_)
+    ))
+}
+
+/// Outcome of a workspace access check.
+enum WorkspaceAccess {
+    Granted(AuthGrant),
+    NotMember,
+    InsufficientRole,
+    NotPermitted,
+    Unauthenticated,
+}
+
+#[allow(clippy::result_large_err)]
+async fn workspace_access(
+    store: &Store,
+    admin_role: &str,
+    principal: &Principal,
+    workspace: &str,
+    min_role: MinWorkspaceRole,
+) -> Result<WorkspaceAccess, Status> {
     match principal {
         Principal::User(user) => {
             if is_platform_admin(&user.identity.roles, admin_role) {
-                return Ok(AuthorizedWorkspace {
-                    workspace,
-                    grant: AuthGrant::PlatformAdmin,
-                });
+                return Ok(WorkspaceAccess::Granted(AuthGrant::PlatformAdmin));
             }
 
             let member = store
                 .get_message_by_name::<openshell_core::proto::WorkspaceMember>(
-                    &workspace,
+                    workspace,
                     &user.identity.subject,
                 )
                 .await
                 .map_err(|e| crate::grpc::persistence_error_to_status(e, "membership lookup"))?;
 
             let Some(member) = member else {
-                let workspace_arg = shell_quote_for_hint(&workspace);
-                let subject_arg = shell_quote_for_hint(&user.identity.subject);
-                return Err(deny(
-                    principal,
-                    AuthzDenial::NotWorkspaceMember {
-                        workspace: &workspace,
-                    },
-                    format!(
-                        "not a member of workspace '{workspace}'; ask a platform admin to run: \
-                         openshell workspace member add --workspace {workspace_arg} \
-                         --subject {subject_arg} --role user"
-                    ),
-                ));
+                return Ok(WorkspaceAccess::NotMember);
             };
 
             let member_role = ProtoWorkspaceRole::try_from(member.role)
                 .unwrap_or(ProtoWorkspaceRole::Unspecified);
 
             if !role_satisfies(member_role, min_role) {
-                let workspace_arg = shell_quote_for_hint(&workspace);
-                let subject_arg = shell_quote_for_hint(&user.identity.subject);
-                let role = min_role.as_str();
-                return Err(deny(
-                    principal,
-                    AuthzDenial::InsufficientWorkspaceRole {
-                        workspace: &workspace,
-                    },
-                    format!(
-                        "workspace role '{role}' required in workspace '{workspace}'; ask a \
-                         platform admin to run: openshell workspace member add --workspace \
-                         {workspace_arg} --subject {subject_arg} --role {role}"
-                    ),
-                ));
+                return Ok(WorkspaceAccess::InsufficientRole);
             }
 
-            Ok(AuthorizedWorkspace {
-                workspace,
-                grant: AuthGrant::Member(member_role),
-            })
+            Ok(WorkspaceAccess::Granted(AuthGrant::Member(member_role)))
         }
-        Principal::Operator(_) => Ok(AuthorizedWorkspace {
-            workspace,
-            grant: AuthGrant::PlatformAdmin,
-        }),
-        Principal::Sandbox(_) => Ok(AuthorizedWorkspace {
-            workspace,
-            grant: AuthGrant::Sandbox,
-        }),
+        Principal::Operator(_) => Ok(WorkspaceAccess::Granted(AuthGrant::PlatformAdmin)),
+        Principal::Sandbox(_) => Ok(WorkspaceAccess::Granted(AuthGrant::Sandbox)),
         Principal::Discovery(_)
         | Principal::Peer(_)
         | Principal::Supervisor(_)
-        | Principal::SupervisorRegistration(_) => Err(deny(
-            principal,
-            AuthzDenial::MethodNotPermitted,
-            "gateway peer and supervisor principals cannot perform workspace operations",
-        )),
-        Principal::Anonymous => Err(Status::unauthenticated("authentication required")),
+        | Principal::SupervisorRegistration(_) => Ok(WorkspaceAccess::NotPermitted),
+        Principal::Anonymous => Ok(WorkspaceAccess::Unauthenticated),
     }
 }
 

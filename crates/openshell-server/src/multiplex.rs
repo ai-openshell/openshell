@@ -25,7 +25,9 @@ use openshell_core::{
     Config,
     proto::{Provider, UpdateProviderRequest},
 };
-use openshell_gateway_interceptors::{EvaluationContext, GatewayInterceptorRuntime};
+use openshell_gateway_interceptors::{
+    CurrentStateSource, EvaluationContext, GatewayInterceptorRuntime,
+};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -620,7 +622,19 @@ where
                     };
             }
 
-            let intercepted = match interceptors.evaluate_request(&path, &body, &context).await {
+            let current_state = state.as_deref().map(|state| {
+                crate::grpc::interceptor_current_state::GatewayCurrentState {
+                    state,
+                    principal: principal.as_ref(),
+                }
+            });
+            let current_state = current_state
+                .as_ref()
+                .map(|source| -> &dyn CurrentStateSource { source });
+            let intercepted = match interceptors
+                .evaluate_request_with_current_state(&path, &body, &context, current_state)
+                .await
+            {
                 Ok(intercepted) => intercepted,
                 Err(status) => return Ok(status.into_http()),
             };
@@ -2594,6 +2608,387 @@ mod tests {
         assert_eq!(denied.headers().get("grpc-status").unwrap(), "7");
         assert_eq!(interceptor.validations.load(Ordering::SeqCst), 3);
         assert_eq!(interceptor.observations.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    /// Interceptor with `modify_operation` and `validate` bindings on one RPC.
+    /// It records each evaluation, optionally patches `/name` during
+    /// `modify_operation`, and denies `validate`, so the handler never runs.
+    #[derive(Clone)]
+    struct CurrentStateTestInterceptor {
+        rpc: &'static str,
+        patch_name: Option<&'static str>,
+        evaluations: Arc<Mutex<Vec<InterceptorEvaluation>>>,
+    }
+
+    impl CurrentStateTestInterceptor {
+        fn new(rpc: &'static str, patch_name: Option<&'static str>) -> Self {
+            Self {
+                rpc,
+                patch_name,
+                evaluations: Arc::default(),
+            }
+        }
+
+        async fn serve(&self) -> (GatewayInterceptorRuntime, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let service = self.clone();
+            let task = tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(GatewayInterceptorServer::new(service))
+                    .serve_with_incoming(TcpListenerStream::new(listener))
+                    .await
+                    .unwrap();
+            });
+            let runtime =
+                openshell_gateway_interceptors::initialize(vec![GatewayInterceptorConfig {
+                    name: "current-state-test".into(),
+                    grpc_endpoint: format!("http://{address}"),
+                    ..Default::default()
+                }])
+                .await
+                .unwrap()
+                .unwrap();
+            (runtime, task)
+        }
+
+        fn validations(
+            &self,
+        ) -> Vec<openshell_core::proto::gateway_interceptor::v1::ValidateEvaluation> {
+            use openshell_core::proto::gateway_interceptor::v1::interceptor_evaluation::Phase;
+            self.evaluations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|evaluation| match evaluation.phase.clone() {
+                    Some(Phase::Validate(validate)) => Some(validate),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[tonic::async_trait]
+    impl GatewayInterceptor for CurrentStateTestInterceptor {
+        async fn describe(
+            &self,
+            request: tonic::Request<DescribeRequest>,
+        ) -> Result<tonic::Response<InterceptorManifest>, tonic::Status> {
+            let mut manifest = PostCommitTestInterceptor(self.rpc)
+                .describe(request)
+                .await?
+                .into_inner();
+            manifest.bindings[0].phases = vec![
+                GatewayInterceptorPhase::ModifyOperation.into(),
+                GatewayInterceptorPhase::Validate.into(),
+            ];
+            Ok(tonic::Response::new(manifest))
+        }
+
+        async fn evaluate(
+            &self,
+            request: tonic::Request<InterceptorEvaluation>,
+        ) -> Result<tonic::Response<InterceptorResult>, tonic::Status> {
+            use openshell_core::proto::gateway_interceptor::v1::{
+                JsonPatch, interceptor_evaluation::Phase,
+            };
+            let evaluation = request.into_inner();
+            let validate = matches!(evaluation.phase, Some(Phase::Validate(_)));
+            let mut result = InterceptorResult {
+                allowed: !validate,
+                reason: "recorded".into(),
+                status_code: "PERMISSION_DENIED".into(),
+                ..Default::default()
+            };
+            if let (Some(Phase::ModifyOperation(_)), Some(name)) =
+                (&evaluation.phase, self.patch_name)
+            {
+                result.patches.push(JsonPatch {
+                    op: "replace".into(),
+                    path: "/name".into(),
+                    value: Some(prost_types::Value {
+                        kind: Some(prost_types::value::Kind::StringValue(name.into())),
+                    }),
+                    ..Default::default()
+                });
+            }
+            self.evaluations.lock().unwrap().push(evaluation);
+            Ok(tonic::Response::new(result))
+        }
+
+        async fn snapshot_provider_profiles(
+            &self,
+            request: tonic::Request<ProviderProfileSnapshotRequest>,
+        ) -> Result<tonic::Response<ProviderProfileSnapshot>, tonic::Status> {
+            PostCommitTestInterceptor(CREATE_SANDBOX_RPC)
+                .snapshot_provider_profiles(request)
+                .await
+        }
+    }
+
+    /// Current-state source that records each operation it loads for.
+    struct RecordingCurrentState {
+        operations: Mutex<Vec<Vec<u8>>>,
+        result:
+            fn() -> Result<Option<openshell_gateway_interceptors::CurrentObjects>, tonic::Status>,
+    }
+
+    impl RecordingCurrentState {
+        fn new(
+            result: fn() -> Result<
+                Option<openshell_gateway_interceptors::CurrentObjects>,
+                tonic::Status,
+            >,
+        ) -> Self {
+            Self {
+                operations: Mutex::default(),
+                result,
+            }
+        }
+    }
+
+    impl CurrentStateSource for RecordingCurrentState {
+        fn load<'a>(
+            &'a self,
+            _selector: &'a openshell_gateway_interceptors::RpcSelector,
+            operation: &'a [u8],
+        ) -> openshell_gateway_interceptors::CurrentStateFuture<'a> {
+            self.operations.lock().unwrap().push(operation.to_vec());
+            let result = (self.result)();
+            Box::pin(async move { result })
+        }
+    }
+
+    fn stop_sandbox_frame(name: &str) -> Bytes {
+        grpc_frame(
+            &openshell_core::proto::StopSandboxRequest {
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    "default".to_string(),
+                )),
+                name: name.into(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+    }
+
+    const STOP_SANDBOX_PATH: &str = "/openshell.v1.OpenShell/StopSandbox";
+
+    fn test_context() -> EvaluationContext {
+        EvaluationContext {
+            principal: BTreeMap::new(),
+            validate_current_state: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn current_state_is_not_loaded_without_a_validate_binding() {
+        let (runtime, task) = post_commit_test_runtime("openshell.v1.OpenShell/StopSandbox").await;
+        let source = RecordingCurrentState::new(|| Ok(None));
+        runtime
+            .evaluate_request_with_current_state(
+                STOP_SANDBOX_PATH,
+                &stop_sandbox_frame("dev-1"),
+                &test_context(),
+                Some(&source),
+            )
+            .await
+            .unwrap();
+        assert!(source.operations.lock().unwrap().is_empty());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn current_state_is_loaded_for_the_modified_operation() {
+        use openshell_core::proto::datamodel::v1::ObjectMeta;
+        let interceptor = CurrentStateTestInterceptor::new(
+            "openshell.v1.OpenShell/StopSandbox",
+            Some("patched-target"),
+        );
+        let (runtime, task) = interceptor.serve().await;
+        let source = RecordingCurrentState::new(|| {
+            Ok(Some(openshell_gateway_interceptors::CurrentObjects::from(
+                [(
+                    "sandbox",
+                    ObjectMeta {
+                        id: "sb-2".into(),
+                        name: "patched-target".into(),
+                        ..Default::default()
+                    },
+                )],
+            )))
+        });
+        let status = runtime
+            .evaluate_request_with_current_state(
+                STOP_SANDBOX_PATH,
+                &stop_sandbox_frame("client-target"),
+                &test_context(),
+                Some(&source),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+
+        let operations = source.operations.lock().unwrap().clone();
+        assert_eq!(operations.len(), 1);
+        let loaded =
+            openshell_core::proto::StopSandboxRequest::decode(operations[0].as_slice()).unwrap();
+        assert_eq!(loaded.name, "patched-target");
+        let validations = interceptor.validations();
+        assert_eq!(validations.len(), 1);
+        let current_state = openshell_core::proto_struct::struct_to_json_value(
+            validations[0].current_state.as_ref().unwrap(),
+        );
+        assert_eq!(
+            current_state,
+            serde_json::json!({"sandbox": {"id": "sb-2", "name": "patched-target"}})
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn current_state_load_failure_fails_the_request_before_validate() {
+        let interceptor =
+            CurrentStateTestInterceptor::new("openshell.v1.OpenShell/StopSandbox", None);
+        let (runtime, task) = interceptor.serve().await;
+        let source =
+            RecordingCurrentState::new(|| Err(tonic::Status::internal("store unavailable")));
+        let status = runtime
+            .evaluate_request_with_current_state(
+                STOP_SANDBOX_PATH,
+                &stop_sandbox_frame("dev-1"),
+                &test_context(),
+                Some(&source),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(source.operations.lock().unwrap().len(), 1);
+        assert!(interceptor.validations().is_empty());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn validate_receives_current_metadata_of_touched_objects() {
+        use openshell_core::proto::{
+            AttachSandboxProviderRequest, Provider, Sandbox, SandboxSpec,
+            datamodel::v1::ObjectMeta, open_shell_server::OpenShellServer,
+        };
+
+        let interceptor =
+            CurrentStateTestInterceptor::new("openshell.v1.OpenShell/AttachSandboxProvider", None);
+        let (runtime, task) = interceptor.serve().await;
+        let runtime = Some(runtime);
+        let state = crate::grpc::test_support::test_server_state().await;
+        let labels = || {
+            std::collections::HashMap::from([(
+                "example.com/owner".to_string(),
+                "user-42".to_string(),
+            )])
+        };
+        state
+            .store
+            .put_message(&Sandbox {
+                metadata: Some(ObjectMeta {
+                    id: "sb-1".into(),
+                    name: "dev-1".into(),
+                    workspace: "default".into(),
+                    labels: labels(),
+                    annotations: std::collections::HashMap::from([
+                        ("example.com/note".to_string(), "kept".to_string()),
+                        (
+                            "internal.openshell.ai/runtime-generation".to_string(),
+                            "gateway-owned-value".to_string(),
+                        ),
+                    ]),
+                    ..Default::default()
+                }),
+                spec: Some(SandboxSpec {
+                    providers: vec!["spec-only-provider".into()],
+                    ..Default::default()
+                }),
+                host_key_fingerprint: "SHA256:fingerprint-value".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .put_message(&Provider {
+                metadata: Some(ObjectMeta {
+                    id: "pr-1".into(),
+                    name: "llm".into(),
+                    workspace: "default".into(),
+                    labels: labels(),
+                    ..Default::default()
+                }),
+                r#type: "openai".into(),
+                credentials: std::collections::HashMap::from([(
+                    "OPENAI_API_KEY".into(),
+                    "sk-secret-value".into(),
+                )]),
+                config: std::collections::HashMap::from([("region".into(), "config-value".into())]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let inner = OpenShellServer::new(OpenShellService::new(state.clone()));
+        let mut service = GatewayInterceptorGrpcService::new(inner, runtime, Some(state));
+        let principal = crate::grpc::test_support::authed_request(())
+            .extensions()
+            .get::<Principal>()
+            .unwrap()
+            .clone();
+        let input = AttachSandboxProviderRequest {
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                "default".to_string(),
+            )),
+            sandbox: "dev-1".into(),
+            provider: "llm".into(),
+            ..Default::default()
+        };
+        let request = Request::builder()
+            .uri("/openshell.v1.OpenShell/AttachSandboxProvider")
+            .header("content-type", "application/grpc")
+            .extension(principal)
+            .body(boxed_body_from_bytes(grpc_frame(&input.encode_to_vec())))
+            .unwrap();
+
+        let response = service.ready().await.unwrap().call(request).await.unwrap();
+        assert_eq!(response.headers().get("grpc-status").unwrap(), "7");
+
+        let validations = interceptor.validations();
+        assert_eq!(validations.len(), 1);
+        let current_state = openshell_core::proto_struct::struct_to_json_value(
+            validations[0].current_state.as_ref().unwrap(),
+        );
+        for (kind, id, name) in [("sandbox", "sb-1", "dev-1"), ("provider", "pr-1", "llm")] {
+            let metadata = &current_state[kind];
+            assert_eq!(metadata["id"], id);
+            assert_eq!(metadata["name"], name);
+            assert_eq!(metadata["workspace"], "default");
+            assert_eq!(metadata["labels"]["example.com/owner"], "user-42");
+            assert!(metadata["resourceVersion"].is_string());
+        }
+        assert_eq!(current_state.as_object().unwrap().len(), 2);
+        assert_eq!(
+            current_state["sandbox"]["annotations"]["example.com/note"],
+            "kept"
+        );
+        let rendered = current_state.to_string();
+        for leaked in [
+            "internal.openshell.ai",
+            "gateway-owned-value",
+            "spec-only-provider",
+            "fingerprint-value",
+            "sk-secret-value",
+            "OPENAI_API_KEY",
+            "config-value",
+            "openai",
+        ] {
+            assert!(!rendered.contains(leaked), "current_state leaked {leaked}");
+        }
         task.abort();
     }
 

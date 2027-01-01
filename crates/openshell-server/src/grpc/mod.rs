@@ -4,6 +4,7 @@
 //! gRPC service implementation.
 
 mod auth_rpc;
+pub mod interceptor_current_state;
 mod mutation_audit;
 pub mod mutation_replay;
 pub mod policy;

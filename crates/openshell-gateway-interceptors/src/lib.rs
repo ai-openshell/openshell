@@ -27,7 +27,10 @@ pub(crate) mod runtime;
 pub use plan::{FailurePolicy, Phase, RpcSelector, parse_duration};
 pub use profile_source::{GatewayInterceptorProfileSource, ProviderProfileSourceSnapshot};
 pub use proto_json::ProtoJsonCodec;
-pub use runtime::{EvaluationContext, GatewayInterceptorRuntime, InterceptedRequest};
+pub use runtime::{
+    CurrentObjects, CurrentStateFuture, CurrentStateSource, EvaluationContext,
+    GatewayInterceptorRuntime, InterceptedRequest,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum InterceptorError {
