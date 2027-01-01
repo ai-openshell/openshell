@@ -2459,6 +2459,7 @@ enum PolicyCommands {
         /// Options include allowed-ip=..., allow-encoded-slash, credential
         /// rewrite flags, allow-uninspected-credentials, and
         /// allow-plaintext-credentials.
+        /// IPv6 hosts may be bracketed, such as `[2001:db8::10]:443`.
         #[arg(long = "add-endpoint")]
         add_endpoints: Vec<String>,
 
