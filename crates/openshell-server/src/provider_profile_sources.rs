@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
@@ -263,11 +264,19 @@ struct CachedProviderProfileSource {
     inner: Arc<dyn ProviderProfileSource>,
     cached: ArcSwapOption<CachedSnapshot>,
     max_age: Duration,
+    next_generation: AtomicU64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedProfileVersion {
+    revision: String,
+    generation: u64,
 }
 
 #[derive(Debug)]
 struct CachedSnapshot {
     snapshot: ProviderProfileSnapshot,
+    generation: u64,
     fetched_at: Instant,
     profiles_by_id: BTreeMap<String, Vec<ScopedSnapshotProfile>>,
     validation: Result<(), Status>,
@@ -279,6 +288,7 @@ impl CachedProviderProfileSource {
             inner,
             cached: ArcSwapOption::empty(),
             max_age: refresh_interval.saturating_mul(CACHED_SNAPSHOT_MAX_AGE_INTERVALS),
+            next_generation: AtomicU64::new(0),
         }
     }
 
@@ -303,18 +313,57 @@ impl CachedProviderProfileSource {
                 profiles_by_id.entry(id).or_default().push(profile.clone());
             }
         }
-        let changed = self
-            .cached
-            .load()
+        let previous = self.cached.load();
+        let changed = previous
             .as_ref()
             .is_none_or(|cached| cached.snapshot.revision != snapshot.revision);
+        // Preserve the generation across no-op TTL refreshes of a current,
+        // valid snapshot, but advance it on any revision, validity, or expiry
+        // transition so rollbacks (A -> B -> A) remain distinguishable.
+        let generation = previous
+            .as_ref()
+            .filter(|cached| {
+                !changed
+                    && cached.validation.is_ok()
+                    && validation.is_ok()
+                    && cached.fetched_at.elapsed() <= self.max_age
+            })
+            .map_or_else(
+                || self.next_generation.fetch_add(1, Ordering::Relaxed) + 1,
+                |cached| cached.generation,
+            );
         self.cached.store(Some(Arc::new(CachedSnapshot {
             snapshot,
+            generation,
             fetched_at: Instant::now(),
             profiles_by_id,
             validation: validation.clone(),
         })));
         validation.map(|()| changed)
+    }
+
+    fn snapshot_with_version(
+        &self,
+    ) -> Result<(ProviderProfileSnapshot, CachedProfileVersion), Status> {
+        let cached = self.cached.load();
+        let Some(cached) = cached
+            .as_ref()
+            .filter(|cached| cached.fetched_at.elapsed() <= self.max_age)
+        else {
+            return Err(openshell_core::rpc_error::unavailable(
+                "PROFILE_SOURCE_UNAVAILABLE",
+                format!(
+                    "provider profile source '{}' has no current snapshot",
+                    self.source_id()
+                ),
+                Duration::from_secs(1),
+            ));
+        };
+        let version = CachedProfileVersion {
+            revision: cached.snapshot.revision.clone(),
+            generation: cached.generation,
+        };
+        Ok((cached.snapshot.clone(), version))
     }
 
     fn age(&self) -> Option<Duration> {
@@ -371,21 +420,8 @@ impl ProviderProfileSource for CachedProviderProfileSource {
         _store: &Store,
         _workspace: &str,
     ) -> Result<ProviderProfileSnapshot, Status> {
-        let cached = self.cached.load();
-        let Some(cached) = cached
-            .as_ref()
-            .filter(|cached| cached.fetched_at.elapsed() <= self.max_age)
-        else {
-            return Err(openshell_core::rpc_error::unavailable(
-                "PROFILE_SOURCE_UNAVAILABLE",
-                format!(
-                    "provider profile source '{}' has no current snapshot",
-                    self.source_id()
-                ),
-                Duration::from_secs(1),
-            ));
-        };
-        Ok(cached.snapshot.clone())
+        let (snapshot, _) = self.snapshot_with_version()?;
+        Ok(snapshot)
     }
 }
 
@@ -427,6 +463,7 @@ pub struct EffectiveProviderProfileCatalog {
     profiles: BTreeMap<String, EffectiveProfileEntry>,
     revision: String,
     source_count: usize,
+    cached_versions: BTreeMap<String, CachedProfileVersion>,
 }
 
 impl ProviderProfileSources {
@@ -503,6 +540,37 @@ impl ProviderProfileSources {
             cached,
             refresh_interval: refresh_interval.unwrap_or_default(),
         })
+    }
+
+    /// Read only versions whose cached snapshots are current and valid.
+    pub(crate) fn cached_versions(&self) -> Option<BTreeMap<String, CachedProfileVersion>> {
+        if self.sources.iter().any(|source| {
+            source.source_id() != USER_SOURCE_ID
+                && !self
+                    .cached
+                    .iter()
+                    .any(|cached| cached.source_id() == source.source_id())
+        }) {
+            return None;
+        }
+        self.cached
+            .iter()
+            .map(|source| {
+                let cached = source.cached.load();
+                let cached = cached.as_ref()?;
+                (cached.fetched_at.elapsed() <= source.max_age && cached.validation.is_ok()).then(
+                    || {
+                        (
+                            source.source_id().to_string(),
+                            CachedProfileVersion {
+                                revision: cached.snapshot.revision.clone(),
+                                generation: cached.generation,
+                            },
+                        )
+                    },
+                )
+            })
+            .collect()
     }
 
     /// Refresh every cached source. Returns whether any revision changed.
@@ -598,13 +666,49 @@ impl ProviderProfileSources {
         })])
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_cached_test_snapshot_sequence(
+        snapshots: Vec<(String, Vec<ProviderProfile>)>,
+        fetch_count: Arc<std::sync::atomic::AtomicUsize>,
+        refresh_interval: Duration,
+    ) -> Self {
+        assert!(
+            !snapshots.is_empty(),
+            "test snapshot sequence must not be empty"
+        );
+        let inner: Arc<dyn ProviderProfileSource> = Arc::new(SequencedProviderProfileSource {
+            snapshots: snapshots
+                .into_iter()
+                .map(|(revision, profiles)| ProviderProfileSnapshot {
+                    revision,
+                    profiles: profiles
+                        .into_iter()
+                        .map(|profile| ScopedSnapshotProfile {
+                            scope: ProfileScope::Static,
+                            profile,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            fetch_count,
+        });
+        let cached = Arc::new(CachedProviderProfileSource::new(inner, refresh_interval));
+        let cached_source: Arc<dyn ProviderProfileSource> = cached.clone();
+        Self {
+            sources: vec![cached_source, Arc::new(UserProviderProfileSource)],
+            cached: vec![cached],
+            refresh_interval,
+        }
+    }
+
     pub(crate) async fn snapshot_catalog(
         &self,
         store: &Store,
         workspace: &str,
     ) -> Result<EffectiveProviderProfileCatalog, Status> {
-        let snapshots = self.snapshots(store, workspace).await?;
-        let catalog = build_effective_profiles(snapshots)?;
+        let (snapshots, cached_versions) = self.snapshots(store, workspace).await?;
+        let mut catalog = build_effective_profiles(snapshots)?;
+        catalog.cached_versions = cached_versions;
         debug!(
             catalog_revision = %catalog.revision(),
             source_fetch_count = catalog.source_count(),
@@ -641,10 +745,27 @@ impl ProviderProfileSources {
         &self,
         store: &Store,
         workspace: &str,
-    ) -> Result<Vec<CollectedProviderProfileSnapshot>, Status> {
+    ) -> Result<
+        (
+            Vec<CollectedProviderProfileSnapshot>,
+            BTreeMap<String, CachedProfileVersion>,
+        ),
+        Status,
+    > {
         let mut snapshots = Vec::with_capacity(self.sources.len());
+        let mut cached_versions = BTreeMap::new();
         for source in &self.sources {
-            let snapshot = source.snapshot(store, workspace).await?;
+            let snapshot = if let Some(cached) = self
+                .cached
+                .iter()
+                .find(|cached| cached.source_id() == source.source_id())
+            {
+                let (snapshot, version) = cached.snapshot_with_version()?;
+                cached_versions.insert(source.source_id().to_string(), version);
+                snapshot
+            } else {
+                source.snapshot(store, workspace).await?
+            };
             snapshots.push(CollectedProviderProfileSnapshot {
                 source_id: source.source_id().to_string(),
                 revision: snapshot.revision,
@@ -653,7 +774,7 @@ impl ProviderProfileSources {
                 allow_empty: source.allow_empty(),
             });
         }
-        Ok(snapshots)
+        Ok((snapshots, cached_versions))
     }
 }
 
@@ -699,6 +820,20 @@ impl EffectiveProviderProfileCatalog {
 
     pub(crate) fn source_count(&self) -> usize {
         self.source_count
+    }
+
+    pub(crate) fn cached_versions(&self) -> &BTreeMap<String, CachedProfileVersion> {
+        &self.cached_versions
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            profiles: BTreeMap::new(),
+            revision: String::new(),
+            source_count: 0,
+            cached_versions: BTreeMap::new(),
+        }
     }
 
     #[allow(dead_code)]
@@ -1024,6 +1159,7 @@ fn build_effective_profiles(
         profiles,
         revision: format!("sha256:{:x}", catalog_hasher.finalize()),
         source_count,
+        cached_versions: BTreeMap::new(),
     })
 }
 
@@ -1168,9 +1304,7 @@ impl ProviderProfileSource for SequencedProviderProfileSource {
         _store: &Store,
         _workspace: &str,
     ) -> Result<ProviderProfileSnapshot, Status> {
-        let index = self
-            .fetch_count
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let index = self.fetch_count.fetch_add(1, Ordering::SeqCst);
         Ok(self.snapshots[index.min(self.snapshots.len() - 1)].clone())
     }
 }
@@ -2728,6 +2862,87 @@ mod tests {
             Arc::<SwitchableSource>::clone(inner),
             Duration::from_secs(10),
         )
+    }
+
+    #[tokio::test]
+    async fn cached_versions_track_generations_and_require_current_valid_sources_without_fetching()
+    {
+        let store = crate::persistence::test_store().await;
+        let inner = Arc::new(SwitchableSource::default());
+        let cached = Arc::new(cached_source(&inner));
+        let sources = ProviderProfileSources {
+            sources: vec![cached.clone()],
+            cached: vec![Arc::clone(&cached)],
+            refresh_interval: Duration::from_secs(10),
+        };
+        let marker = |revision: &str, generation: u64| {
+            BTreeMap::from([(
+                "switchable".to_string(),
+                CachedProfileVersion {
+                    revision: revision.to_string(),
+                    generation,
+                },
+            )])
+        };
+        assert_eq!(sources.cached_versions(), None, "not hydrated");
+        assert_eq!(inner.fetches.load(Ordering::SeqCst), 0);
+        cached.refresh(&store).await.unwrap();
+        assert_eq!(sources.cached_versions(), Some(marker("r1", 1)));
+        assert_eq!(
+            sources
+                .snapshot_catalog(&store, "default")
+                .await
+                .unwrap()
+                .cached_versions(),
+            &marker("r1", 1)
+        );
+        assert_eq!(inner.fetches.load(Ordering::SeqCst), 1);
+        // No-op TTL refresh of a current valid snapshot preserves generation.
+        cached.refresh(&store).await.unwrap();
+        assert_eq!(sources.cached_versions(), Some(marker("r1", 1)));
+        assert_eq!(inner.fetches.load(Ordering::SeqCst), 2);
+        // Revision advance and rollback advance the monotonic generation.
+        *inner.revision.lock().unwrap() = "r2".into();
+        cached.refresh(&store).await.unwrap();
+        assert_eq!(sources.cached_versions(), Some(marker("r2", 2)));
+        *inner.revision.lock().unwrap() = "r1".into();
+        cached.refresh(&store).await.unwrap();
+        assert_eq!(sources.cached_versions(), Some(marker("r1", 3)));
+
+        tokio::time::pause();
+        tokio::time::advance(cached.max_age + Duration::from_millis(1)).await;
+        assert_eq!(sources.cached_versions(), None, "expired");
+        cached.refresh(&store).await.unwrap();
+        assert_eq!(
+            sources.cached_versions(),
+            Some(marker("r1", 4)),
+            "post-expiry refresh advances generation"
+        );
+        let snapshot = cached.cached.load_full().unwrap();
+        cached.cached.store(Some(Arc::new(CachedSnapshot {
+            snapshot: snapshot.snapshot.clone(),
+            generation: snapshot.generation,
+            fetched_at: Instant::now(),
+            profiles_by_id: snapshot.profiles_by_id.clone(),
+            validation: Err(Status::failed_precondition("invalid catalog")),
+        })));
+        assert_eq!(sources.cached_versions(), None, "invalid catalog");
+        cached.refresh(&store).await.unwrap();
+        assert_eq!(
+            sources.cached_versions(),
+            Some(marker("r1", 5)),
+            "recovery from invalid catalog advances generation"
+        );
+        assert_eq!(inner.fetches.load(Ordering::SeqCst), 6);
+
+        let uncached = ProviderProfileSources::uncached(vec![inner.clone()]);
+        assert_eq!(uncached.cached_versions(), None, "uncached external source");
+        assert_eq!(inner.fetches.load(Ordering::SeqCst), 6);
+        assert_eq!(
+            ProviderProfileSources::with_default_sources().cached_versions(),
+            Some(BTreeMap::new()),
+            "user profiles are tracked by their persisted object versions"
+        );
     }
 
     #[tokio::test]

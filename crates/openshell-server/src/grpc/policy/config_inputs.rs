@@ -40,6 +40,33 @@ impl SandboxConfigInputs {
     pub fn sandbox(&self) -> &Sandbox {
         &self.sandbox
     }
+
+    /// Provider versions come from store headers, even when the payload lacks metadata.
+    /// A refresh state without hydrated metadata yields `None` to prevent caching.
+    pub(crate) fn provider_versions(
+        &self,
+    ) -> impl Iterator<Item = Option<(&'static str, &str, u64)>> {
+        self.provider_records.iter().flat_map(|record| {
+            let provider = Some((
+                "provider",
+                record.object_id.as_str(),
+                record.resource_version,
+            ));
+            std::iter::once(provider).chain(record.refresh_states.iter().map(|state| {
+                state.metadata.as_ref().map(|meta| {
+                    (
+                        "provider_credential_refresh_state",
+                        meta.id.as_str(),
+                        meta.resource_version,
+                    )
+                })
+            }))
+        })
+    }
+
+    pub(crate) fn catalog(&self) -> &EffectiveProviderProfileCatalog {
+        &self.catalog
+    }
 }
 
 /// Load the inputs both configuration builders share. Independent reads run
