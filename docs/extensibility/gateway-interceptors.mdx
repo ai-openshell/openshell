@@ -107,6 +107,8 @@ Start with the invariant the interceptor must preserve, then identify every gate
 
 To gate sandbox activation, bind `validate` to `CreateSandbox`, `StartSandbox`, and `ResumeSandbox`. Bind `post_commit` to `StopSandbox` and `SuspendSandbox` to observe successful stop and suspend requests.
 
+To guard sandbox templates and workspace membership, bind `validate` to `CreateSandboxTemplate`, `DeleteSandboxTemplate`, `DeleteWorkspace`, `AddWorkspaceMember`, and `RemoveWorkspaceMember`. For example, an interceptor can allow only a specific identity to publish or delete templates, or stop callers from removing the identity that manages a workspace.
+
 The gateway maintains the canonical [interceptable route allowlist](https://github.com/ai-openshell/openshell/blob/main/crates/openshell-gateway-interceptors/src/routes.rs). Read the interceptor manifest and gateway startup diagnostics when selecting bindings. Unknown, streaming, read-only, and non-allowlisted RPCs cannot be intercepted.
 
 Choose a phase by intent:

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::auth::audit::test_support::{assert_boundary_finding, assert_origin, audited};
-use crate::grpc::test_support::{authed_request, test_server_state};
+use crate::grpc::test_support::authed_request;
 use openshell_core::proto::datamodel::v1::ObjectMeta;
 use openshell_core::proto::open_shell_server::OpenShell;
 use openshell_core::proto::{
@@ -35,12 +35,41 @@ pub(super) fn reason(status: &Status) -> String {
         .clone()
 }
 
+/// Interceptable methods fingerprint with gateway key material, so every state
+/// in these tests shares one stable test key.
+fn fingerprint_jwt_config() -> openshell_core::config::GatewayJwtConfig {
+    static DIRECTORY: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("private-key"),
+            b"test-only stable private fingerprint material",
+        )
+        .unwrap();
+        directory
+    });
+    openshell_core::config::GatewayJwtConfig {
+        signing_key_path: DIRECTORY.path().join("private-key"),
+        public_key_path: DIRECTORY.path().join("public"),
+        kid_path: DIRECTORY.path().join("kid"),
+        gateway_id: "test".into(),
+        ttl_secs: None,
+    }
+}
+
+async fn test_server_state() -> Arc<ServerState> {
+    let mut state = crate::grpc::test_support::test_server_state().await;
+    Arc::get_mut(&mut state).unwrap().config.gateway_jwt = Some(fingerprint_jwt_config());
+    state
+}
+
 pub(super) async fn state_for(store: Store) -> Arc<ServerState> {
     let store = Arc::new(store);
     crate::ensure_default_workspace(&store).await.unwrap();
     let compute = crate::compute::new_test_runtime(store.clone()).await;
+    let mut config = openshell_core::Config::new(None).with_credential_drivers(["test-static"]);
+    config.gateway_jwt = Some(fingerprint_jwt_config());
     Arc::new(ServerState::new(
-        openshell_core::Config::new(None).with_credential_drivers(["test-static"]),
+        config,
         store,
         compute,
         crate::sandbox_index::SandboxIndex::new(),
@@ -1392,7 +1421,32 @@ async fn workspace_replacement_blocks_replay_without_reexecuting_member_removal(
 }
 
 #[test]
-fn replay_allowlist_remains_outside_interception_and_ids_have_reviewed_wire_tags() {
+fn interceptable_replay_methods_guard_transformations_and_ids_have_reviewed_wire_tags() {
+    // An interceptable method must record the interceptor-transformed request,
+    // so a retry that an interceptor rewrites differently cannot replay.
+    for (method, protected) in [
+        ("CreateWorkspace", CreateWorkspaceRequest::PROTECTED),
+        ("DeleteWorkspace", DeleteWorkspaceRequest::PROTECTED),
+        ("AddWorkspaceMember", AddWorkspaceMemberRequest::PROTECTED),
+        (
+            "RemoveWorkspaceMember",
+            RemoveWorkspaceMemberRequest::PROTECTED,
+        ),
+        (
+            "CreateSandboxTemplate",
+            CreateSandboxTemplateRequest::PROTECTED,
+        ),
+        (
+            "DeleteSandboxTemplate",
+            DeleteSandboxTemplateRequest::PROTECTED,
+        ),
+    ] {
+        assert_eq!(
+            openshell_gateway_interceptors::routes::INTERCEPTABLE_METHODS.contains(&method),
+            protected,
+            "{method}"
+        );
+    }
     for (method, tag) in [
         ("CreateWorkspace", 3),
         ("DeleteWorkspace", 3),
@@ -1401,7 +1455,6 @@ fn replay_allowlist_remains_outside_interception_and_ids_have_reviewed_wire_tags
         ("CreateSandboxTemplate", 3),
         ("DeleteSandboxTemplate", 4),
     ] {
-        assert!(!openshell_gateway_interceptors::routes::INTERCEPTABLE_METHODS.contains(&method));
         let descriptor = DESCRIPTORS
             .get_message_by_name(&format!("openshell.v1.{method}Request"))
             .unwrap();
@@ -1409,6 +1462,101 @@ fn replay_allowlist_remains_outside_interception_and_ids_have_reviewed_wire_tags
         assert_eq!(field.number(), tag);
         assert_eq!(field.kind(), prost_reflect::Kind::String);
     }
+}
+
+#[tokio::test]
+async fn template_retry_with_a_changed_interceptor_transformation_does_not_replay() {
+    let state = test_server_state().await;
+    let original = DeleteSandboxTemplateRequest {
+        name: "original".into(),
+        workspace_scope: Some(openshell_core::proto::workspace_selector(
+            "default".to_string(),
+        )),
+        allow_missing: true,
+        request_id: uuid::Uuid::new_v4().to_string(),
+    };
+    let intercepted = |effective: DeleteSandboxTemplateRequest| {
+        let mut request = authed_request(effective);
+        request
+            .extensions_mut()
+            .insert(OriginalMutation(original.encode_to_vec()));
+        request
+    };
+    let mut effective = original.clone();
+    effective.name = "transformed".into();
+    run(&state, intercepted(effective.clone())).await.unwrap();
+    assert!(
+        run(&state, intercepted(effective.clone()))
+            .await
+            .unwrap()
+            .metadata()
+            .contains_key("openshell-replayed")
+    );
+    effective.name = "changed-transformation".into();
+    assert_eq!(
+        reason(&run(&state, intercepted(effective)).await.unwrap_err()),
+        "REQUEST_REPLAY_UNAVAILABLE"
+    );
+}
+
+#[tokio::test]
+async fn template_admission_recorded_before_protection_is_unavailable_and_not_reexecuted() {
+    let state = test_server_state().await;
+    let req = DeleteSandboxTemplateRequest {
+        name: "legacy-template".into(),
+        workspace_scope: Some(openshell_core::proto::workspace_selector(
+            "default".to_string(),
+        )),
+        allow_missing: true,
+        request_id: uuid::Uuid::new_v4().to_string(),
+    };
+    run(&state, authed_request(req.clone())).await.unwrap();
+    // Rewrite the admission as a gateway without protection recorded it.
+    let row = state
+        .store
+        .list_by_type_after(OBJECT_TYPE, None, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    let mut admission: Admission = serde_json::from_slice(&row.payload).unwrap();
+    assert!(admission.protection.is_some());
+    admission.protection = None;
+    admission.payload_hash = fingerprint(&req).unwrap();
+    state
+        .store
+        .put_if(
+            OBJECT_TYPE,
+            &row.id,
+            &row.name,
+            &row.workspace,
+            &serde_json::to_vec(&admission).unwrap(),
+            None,
+            WriteCondition::MatchResourceVersion(row.resource_version),
+        )
+        .await
+        .unwrap();
+    let replacement = SandboxWorkloadTemplate {
+        metadata: Some(ObjectMeta {
+            id: "legacy-replacement".into(),
+            name: req.name.clone(),
+            workspace: "default".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.store.put_message(&replacement).await.unwrap();
+    assert_eq!(
+        reason(&run(&state, authed_request(req)).await.unwrap_err()),
+        "REQUEST_REPLAY_UNAVAILABLE"
+    );
+    assert!(
+        state
+            .store
+            .get_message::<SandboxWorkloadTemplate>(replacement.object_id())
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]

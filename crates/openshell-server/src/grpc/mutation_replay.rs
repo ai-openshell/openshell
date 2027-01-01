@@ -733,10 +733,11 @@ async fn restore_resource<
 }
 
 macro_rules! resource_mutation {
-    ($req:ty, $resp:ident, $method:literal, $handler:path, $field:ident, $auth:expr) => {
+    ($req:ty, $resp:ident, $method:literal, $handler:path, $field:ident, $auth:expr, protected = $protected:literal) => {
         impl Mutation for $req {
             type Output = $resp;
             const METHOD: &'static str = $method;
+            const PROTECTED: bool = $protected;
             fn request_id(&self) -> &str {
                 &self.request_id
             }
@@ -766,10 +767,11 @@ macro_rules! resource_mutation {
 }
 
 macro_rules! deletion_mutation {
-    ($req:ty, $resp:ident, $method:literal, $handler:path, $auth:expr) => {
+    ($req:ty, $resp:ident, $method:literal, $handler:path, $auth:expr, protected = $protected:literal) => {
         impl Mutation for $req {
             type Output = $resp;
             const METHOD: &'static str = $method;
+            const PROTECTED: bool = $protected;
             fn request_id(&self) -> &str {
                 &self.request_id
             }
@@ -811,7 +813,8 @@ resource_mutation!(
         let mut scope = global_scope(state, principal)?;
         scope.name.clone_from(&req.name);
         Ok(scope)
-    }
+    },
+    protected = false
 );
 deletion_mutation!(
     DeleteWorkspaceRequest,
@@ -822,7 +825,8 @@ deletion_mutation!(
         let mut scope = global_scope(state, principal)?;
         scope.name.clone_from(&req.name);
         Ok(scope)
-    }
+    },
+    protected = true
 );
 resource_mutation!(
     CreateSandboxTemplateRequest,
@@ -832,7 +836,8 @@ resource_mutation!(
     template,
     async |req: &CreateSandboxTemplateRequest, state: &ServerState, principal: &Principal| {
         template_scope(state, principal, req.workspace_scope.as_ref()).await
-    }
+    },
+    protected = true
 );
 deletion_mutation!(
     DeleteSandboxTemplateRequest,
@@ -841,7 +846,8 @@ deletion_mutation!(
     sandbox::handle_delete_sandbox_template,
     async |req: &DeleteSandboxTemplateRequest, state: &ServerState, principal: &Principal| {
         template_scope(state, principal, req.workspace_scope.as_ref()).await
-    }
+    },
+    protected = true
 );
 resource_mutation!(
     AddWorkspaceMemberRequest,
@@ -857,7 +863,8 @@ resource_mutation!(
             Some(req.role),
         )
         .await
-    }
+    },
+    protected = true
 );
 deletion_mutation!(
     RemoveWorkspaceMemberRequest,
@@ -872,7 +879,8 @@ deletion_mutation!(
             None,
         )
         .await
-    }
+    },
+    protected = true
 );
 
 #[cfg(test)]
