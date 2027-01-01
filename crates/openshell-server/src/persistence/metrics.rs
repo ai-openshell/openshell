@@ -371,6 +371,7 @@ mod tests {
             annotations: std::collections::HashMap::new(),
             expected_resource_version: 0,
             backfill_policy: None,
+            allow_policy_replacement: false,
         };
         let chunk = DraftChunkRecord {
             id: "draft".into(),
