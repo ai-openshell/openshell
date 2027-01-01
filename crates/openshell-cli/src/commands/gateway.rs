@@ -59,8 +59,38 @@ struct ExtensionInfoView {
     required_capabilities: Vec<String>,
 }
 
+type StatusProbe = (
+    &'static str,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    GatewayAuthenticationState,
+);
+
+/// Classify a failed gRPC probe using the HTTP health check.
+///
+/// An HTTP probe that cannot connect is not an error: it leaves `failed` as the status.
+async fn http_fallback_status(
+    server: &str,
+    tls: &TlsOptions,
+    failed: &'static str,
+    grpc_error: String,
+    auth: GatewayAuthenticationState,
+) -> StatusProbe {
+    match http_health_check(server, tls).await {
+        Ok(Some(http)) if http.is_success() => (
+            "connected_http",
+            None,
+            Some(grpc_error),
+            Some(http.to_string()),
+            auth,
+        ),
+        Ok(Some(http)) => (failed, None, Some(grpc_error), Some(http.to_string()), auth),
+        Ok(None) | Err(_) => (failed, None, Some(grpc_error), None, auth),
+    }
+}
+
 /// Show gateway status.
-#[allow(clippy::branches_sharing_code)]
 pub async fn gateway_status(
     gateway_name: &str,
     server: &str,
@@ -70,89 +100,44 @@ pub async fn gateway_status(
 ) -> Result<()> {
     // Build status data before any output.
     let is_bearer = tls.is_bearer_auth();
-    let (status_str, version, error, http_status, authentication): (
-        &str,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        GatewayAuthenticationState,
-    ) = match grpc_client(server, tls).await {
-        Ok(mut client) => match client.health(HealthRequest {}).await {
-            Ok(response) => {
-                let health = response.into_inner();
-                let auth = match auth_preparation_error {
-                    Some(e) => GatewayAuthenticationState::Failed(e.to_string()),
-                    None => gateway_authentication_state(
-                        client
-                            .get_gateway_info(GetGatewayInfoRequest {})
-                            .await
-                            .map(|_| ()),
-                        tls,
-                        server,
-                    ),
-                };
-                ("connected", Some(health.version), None, None, auth)
-            }
+    let (status_str, version, error, http_status, authentication): StatusProbe =
+        match grpc_client(server, tls).await {
+            Ok(mut client) => match client.health(HealthRequest {}).await {
+                Ok(response) => {
+                    let health = response.into_inner();
+                    let auth = match auth_preparation_error {
+                        Some(e) => GatewayAuthenticationState::Failed(e.to_string()),
+                        None => gateway_authentication_state(
+                            client
+                                .get_gateway_info(GetGatewayInfoRequest {})
+                                .await
+                                .map(|_| ()),
+                            tls,
+                            server,
+                        ),
+                    };
+                    ("connected", Some(health.version), None, None, auth)
+                }
+                Err(e) => {
+                    let auth = auth_preparation_error.map_or_else(
+                        || {
+                            GatewayAuthenticationState::Unverified(
+                                "gRPC health check failed".to_string(),
+                            )
+                        },
+                        |err| GatewayAuthenticationState::Failed(err.to_string()),
+                    );
+                    http_fallback_status(server, tls, "error", e.to_string(), auth).await
+                }
+            },
             Err(e) => {
                 let auth = auth_preparation_error.map_or_else(
-                    || {
-                        GatewayAuthenticationState::Unverified(
-                            "gRPC health check failed".to_string(),
-                        )
-                    },
+                    || GatewayAuthenticationState::Unverified("gateway unreachable".to_string()),
                     |err| GatewayAuthenticationState::Failed(err.to_string()),
                 );
-                http_health_check(server, tls).await?.map_or_else(
-                    || ("error", None, Some(e.to_string()), None, auth.clone()),
-                    |http| {
-                        let hs = Some(http.to_string());
-                        if http.is_success() {
-                            (
-                                "connected_http",
-                                None,
-                                Some(e.to_string()),
-                                hs,
-                                auth.clone(),
-                            )
-                        } else {
-                            ("error", None, Some(e.to_string()), hs, auth.clone())
-                        }
-                    },
-                )
+                http_fallback_status(server, tls, "disconnected", e.to_string(), auth).await
             }
-        },
-        Err(e) => {
-            let auth = auth_preparation_error.map_or_else(
-                || GatewayAuthenticationState::Unverified("gateway unreachable".to_string()),
-                |err| GatewayAuthenticationState::Failed(err.to_string()),
-            );
-            http_health_check(server, tls).await?.map_or_else(
-                || {
-                    (
-                        "disconnected",
-                        None,
-                        Some(e.to_string()),
-                        None,
-                        auth.clone(),
-                    )
-                },
-                |http| {
-                    let hs = Some(http.to_string());
-                    if http.is_success() {
-                        (
-                            "connected_http",
-                            None,
-                            Some(e.to_string()),
-                            hs,
-                            auth.clone(),
-                        )
-                    } else {
-                        ("disconnected", None, Some(e.to_string()), hs, auth.clone())
-                    }
-                },
-            )
-        }
-    };
+        };
 
     let json_data = status_to_json(
         gateway_name,
@@ -1567,9 +1552,9 @@ mod tests {
         GatewayAuthenticationState, GatewayInfoView, TlsOptions, format_gateway_select_header,
         format_gateway_select_items, gateway_add, gateway_auth_label, gateway_authentication_state,
         gateway_env_override_warning, gateway_info_to_json, gateway_remote_label,
-        gateway_select_with, gateway_to_json, gateway_type_label, http_health_check,
-        import_local_package_mtls_bundle, mtls_certs_exist_for_gateway, package_managed_tls_dirs,
-        plaintext_gateway_is_remote,
+        gateway_select_with, gateway_to_json, gateway_type_label, http_fallback_status,
+        http_health_check, import_local_package_mtls_bundle, mtls_certs_exist_for_gateway,
+        package_managed_tls_dirs, plaintext_gateway_is_remote,
     };
     use crate::TEST_ENV_LOCK;
     use crate::test_utils::{Environment, with_tmp_xdg, with_tmp_xdg_env};
@@ -2132,6 +2117,26 @@ mod tests {
 
         server.join().expect("server thread");
         assert_eq!(status, Some(StatusCode::OK));
+    }
+
+    #[tokio::test]
+    async fn http_fallback_status_reports_refused_connection_as_disconnected() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let addr = listener.local_addr().expect("listener addr");
+        drop(listener);
+
+        let (status, _, error, http_status, _) = http_fallback_status(
+            &format!("http://{addr}"),
+            &TlsOptions::default(),
+            "disconnected",
+            "refused".to_string(),
+            GatewayAuthenticationState::Unverified("gateway unreachable".to_string()),
+        )
+        .await;
+
+        assert_eq!(status, "disconnected");
+        assert_eq!(error.as_deref(), Some("refused"));
+        assert_eq!(http_status, None);
     }
 
     #[test]
