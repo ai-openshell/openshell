@@ -637,9 +637,9 @@ fn hash_executable(pid: u32, executable: &mut std::fs::File) -> Result<Sha256Dig
         if length == 0 {
             break;
         }
-        digest.update(&buffer[..length]).map_err(crypto_error)?;
+        digest.update(&buffer[..length]);
     }
-    let bytes = digest.finish().map_err(crypto_error)?;
+    let bytes = digest.finalize();
     let mut hex = String::with_capacity(64);
     for byte in bytes {
         write!(&mut hex, "{byte:02x}").expect("writing to String cannot fail");

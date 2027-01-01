@@ -13,14 +13,13 @@ pub struct AwsLc;
 struct Sha256(digest::Context);
 
 impl Digest for Sha256 {
-    fn update(&mut self, bytes: &[u8]) -> Result<(), CryptoError> {
+    fn update(&mut self, bytes: &[u8]) {
         self.0.update(bytes);
-        Ok(())
     }
-    fn finish(self: Box<Self>) -> Result<[u8; 32], CryptoError> {
+    fn finalize(self: Box<Self>) -> [u8; 32] {
         let mut output = [0; 32];
         output.copy_from_slice(self.0.finish().as_ref());
-        Ok(output)
+        output
     }
 }
 
@@ -63,6 +62,11 @@ impl CryptoBackend for AwsLc {
     }
     fn sha256_digest(&self) -> Result<Box<dyn Digest>, CryptoError> {
         Ok(Box::new(Sha256(digest::Context::new(&digest::SHA256))))
+    }
+    fn sha1(&self, data: &[u8]) -> Result<[u8; 20], CryptoError> {
+        let mut output = [0; 20];
+        output.copy_from_slice(digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, data).as_ref());
+        Ok(output)
     }
     fn seal(
         &self,

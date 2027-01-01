@@ -15,7 +15,6 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 
 use crate::endpoint_failure::EndpointFailure;
@@ -64,7 +63,8 @@ pub fn initial_endpoint_status(
     ports.sort_unstable();
     ports.dedup();
 
-    let mut digest = Sha256::new();
+    let mut digest = openshell_crypto::sha256_digest()
+        .expect("sha256 is infallible with a correctly installed backend");
     digest.update(DOMAIN);
     hash_identity_value(&mut digest, host.as_bytes());
     hash_identity_value(&mut digest, path.as_bytes());
@@ -92,7 +92,7 @@ pub fn initial_endpoint_status(
     }
 }
 
-fn hash_identity_value(digest: &mut Sha256, value: &[u8]) {
+fn hash_identity_value(digest: &mut openshell_crypto::Sha256, value: &[u8]) {
     let value_len = u64::try_from(value.len()).unwrap_or(u64::MAX);
     digest.update(value_len.to_be_bytes());
     digest.update(value);

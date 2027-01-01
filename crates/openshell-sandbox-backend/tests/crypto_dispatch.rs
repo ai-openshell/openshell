@@ -9,24 +9,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static FAILURE: AtomicUsize = AtomicUsize::new(0);
 struct Backend(CryptoContext);
-struct FailingDigest;
-impl Digest for FailingDigest {
-    fn update(&mut self, _: &[u8]) -> Result<(), CryptoError> {
-        if FAILURE.load(Ordering::SeqCst) == 2 {
-            Err(CryptoError::Operation)
-        } else {
-            Ok(())
-        }
-    }
-    fn finish(self: Box<Self>) -> Result<[u8; 32], CryptoError> {
-        assert_eq!(
-            FAILURE.load(Ordering::SeqCst),
-            3,
-            "must not finalize a failed update"
-        );
-        Err(CryptoError::Operation)
-    }
-}
 impl CryptoBackend for Backend {
     fn capabilities(&self) -> Capabilities {
         self.0.backend().capabilities()
@@ -40,10 +22,12 @@ impl CryptoBackend for Backend {
     }
     fn sha256_digest(&self) -> Result<Box<dyn Digest>, CryptoError> {
         match FAILURE.load(Ordering::SeqCst) {
-            0 | 4 => self.0.backend().sha256_digest(),
             1 => Err(CryptoError::Operation),
-            _ => Ok(Box::new(FailingDigest)),
+            _ => self.0.backend().sha256_digest(),
         }
+    }
+    fn sha1(&self, data: &[u8]) -> Result<[u8; 20], CryptoError> {
+        self.0.backend().sha1(data)
     }
     fn seal(&self, _: &[u8; 32], _: &[u8], _: &[u8]) -> Result<aead::Sealed, CryptoError> {
         unreachable!()
@@ -90,17 +74,18 @@ fn request_envelope_uses_selected_digest_and_rejects_backend_failures() {
         envelope.payload_digest,
         "6c6d7215ecc2ea064ffeffcefb0a575b2c1387b41e488380c48f9cbcfec062e0"
     );
-    for stage in 1..=3 {
-        FAILURE.store(stage, Ordering::SeqCst);
-        assert!(matches!(
-            RequestEnvelope::new(request()),
-            Err(FrameError::Crypto(CryptoError::Operation))
-        ));
-        assert!(matches!(
-            envelope.validate_payload_digest(),
-            Err(FrameError::Crypto(CryptoError::Operation))
-        ));
-    }
+    // Digest-construction failures still propagate without fallback.
+    // Mid-computation failures no longer exist as an error path: update and
+    // finalize are infallible once a context exists (see the Digest trait).
+    FAILURE.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        RequestEnvelope::new(request()),
+        Err(FrameError::Crypto(CryptoError::Operation))
+    ));
+    assert!(matches!(
+        envelope.validate_payload_digest(),
+        Err(FrameError::Crypto(CryptoError::Operation))
+    ));
     FAILURE.store(4, Ordering::SeqCst);
     assert!(matches!(
         RequestEnvelope::new(request()),

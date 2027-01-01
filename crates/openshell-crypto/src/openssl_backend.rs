@@ -10,7 +10,7 @@ use crate::{
 use openssl::{
     bn::BigNumContext,
     ec::PointConversionForm,
-    hash::{Hasher, MessageDigest},
+    hash::{Hasher, MessageDigest, hash},
     nid::Nid,
     pkey::{Id, PKey, Private},
     pkey_ctx::PkeyCtx,
@@ -33,16 +33,22 @@ pub struct OpenSsl;
 
 struct Sha256(Hasher);
 impl Digest for Sha256 {
-    fn update(&mut self, bytes: &[u8]) -> Result<(), CryptoError> {
-        self.0.update(bytes).map_err(|_| CryptoError::Operation)
-    }
-    fn finish(mut self: Box<Self>) -> Result<[u8; 32], CryptoError> {
+    fn update(&mut self, bytes: &[u8]) {
+        // EVP_DigestUpdate only fails on an internal OpenSSL error; a SHA-256
+        // context the backend itself created cannot hit that in practice.
         self.0
+            .update(bytes)
+            .expect("the OpenSSL backend failed a SHA-256 update");
+    }
+    fn finalize(mut self: Box<Self>) -> [u8; 32] {
+        let digest = self
+            .0
             .finish()
-            .map_err(|_| CryptoError::Operation)?
+            .expect("the OpenSSL backend failed a SHA-256 finalization");
+        digest
             .as_ref()
             .try_into()
-            .map_err(|_| CryptoError::Operation)
+            .expect("the OpenSSL backend returned a digest that is not 32 bytes")
     }
 }
 
@@ -91,6 +97,13 @@ impl CryptoBackend for OpenSsl {
         Ok(Box::new(Sha256(
             Hasher::new(MessageDigest::sha256()).map_err(|_| CryptoError::Operation)?,
         )))
+    }
+    fn sha1(&self, data: &[u8]) -> Result<[u8; 20], CryptoError> {
+        hash(MessageDigest::sha1(), data)
+            .map_err(|_| CryptoError::Operation)?
+            .as_ref()
+            .try_into()
+            .map_err(|_| CryptoError::Operation)
     }
     fn seal(&self, key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Sealed, CryptoError> {
         let mut nonce = [0; 12];
@@ -350,6 +363,15 @@ impl ProtocolBackend for OpenSsl {
 mod tests {
     use super::*;
     use crate::pki::SigningKey;
+
+    #[test]
+    fn sha1_matches_aws_lc() {
+        let data = b"the quick brown fox jumps over the lazy dog";
+        assert_eq!(
+            OpenSsl.sha1(data).unwrap(),
+            crate::aws_lc::AwsLc.sha1(data).unwrap()
+        );
+    }
 
     #[test]
     fn signing_rejects_an_unmapped_algorithm() {

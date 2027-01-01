@@ -95,13 +95,13 @@ pub struct RefreshRequestHash(String);
 impl RefreshRequestHash {
     pub fn from_extension_services(names: &[String]) -> Result<Self, CryptoError> {
         let mut digest = openshell_crypto::sha256_digest()?;
-        digest.update(b"openshell-refresh-v1\0")?;
+        digest.update(b"openshell-refresh-v1\0");
         for name in names {
             let length = u64::try_from(name.len()).unwrap_or(u64::MAX);
-            digest.update(&length.to_be_bytes())?;
-            digest.update(name.as_bytes())?;
+            digest.update(length.to_be_bytes());
+            digest.update(name.as_bytes());
         }
-        Ok(Self(hex::encode(digest.finish()?)))
+        Ok(Self(hex::encode(digest.finalize())))
     }
 
     fn parse(value: String) -> Result<Self, SessionJwtError> {
@@ -148,10 +148,10 @@ impl GatewayRefreshReplay {
 
 fn derive_token_id(rotation_id: Uuid, label: &[u8]) -> Result<Uuid, CryptoError> {
     let mut digest = openshell_crypto::sha256_digest()?;
-    digest.update(b"openshell-refresh-token-v1\0")?;
-    digest.update(rotation_id.as_bytes())?;
-    digest.update(label)?;
-    let digest = digest.finish()?;
+    digest.update(b"openshell-refresh-token-v1\0");
+    digest.update(rotation_id.as_bytes());
+    digest.update(label);
+    let digest = digest.finalize();
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     Ok(Uuid::from_bytes(bytes))

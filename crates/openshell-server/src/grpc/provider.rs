@@ -36,7 +36,6 @@ use openshell_credential_issuer::refresh::CredentialRefresh;
 use openshell_credential_issuer::refresh::{minter, secret_refs};
 use openshell_policy::ProviderPolicyLayer;
 use prost::Message;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use tonic::Status;
 use tracing::warn;
@@ -1840,7 +1839,8 @@ fn derive_workload_credential_handle(
     endpoints.sort();
     endpoints.dedup();
 
-    let mut hasher = Sha256::new();
+    let mut hasher = openshell_crypto::sha256_digest()
+        .expect("sha256 digest is infallible with a correctly installed backend");
     hash_handle_component(&mut hasher, b"openshell-workload-credential-handle-v1");
     hash_handle_component(&mut hasher, sandbox_id.as_bytes());
     hash_handle_component(&mut hasher, provider_id.as_bytes());
@@ -1854,7 +1854,7 @@ fn derive_workload_credential_handle(
     hex::encode(hasher.finalize())
 }
 
-fn hash_handle_component(hasher: &mut Sha256, value: &[u8]) {
+fn hash_handle_component(hasher: &mut openshell_crypto::Sha256, value: &[u8]) {
     hasher.update(value.len().to_le_bytes());
     hasher.update(value);
 }

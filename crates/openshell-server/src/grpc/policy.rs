@@ -104,7 +104,6 @@ use openshell_prover::{
     report::finding_shorthand,
 };
 use prost::Message;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -736,7 +735,7 @@ fn compute_proposal_review_token(
     candidate_effective_policy: &ProtoSandboxPolicy,
     credentials: &CredentialSet,
 ) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = openshell_crypto::sha256_digest().expect("sha256 digest is available");
     hasher.update(b"openshell-proposal-evaluator-v3\0");
     hasher.update(rule_name.as_bytes());
     hasher.update(canonical_rule_bytes(rule));
@@ -774,7 +773,7 @@ fn compute_failed_proposal_evaluation_hash(
     current_effective_policy: &ProtoSandboxPolicy,
     application_error: &str,
 ) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = openshell_crypto::sha256_digest().expect("sha256 digest is available");
     hasher.update(b"openshell-proposal-evaluator-v3-failed\0");
     hasher.update(rule_name.as_bytes());
     hasher.update(canonical_rule_bytes(rule));
@@ -3407,7 +3406,8 @@ async fn compute_provider_env_revision_with_catalog_and_policy_bindings(
     provider_names: &[String],
     policy_bindings: &HashMap<String, Vec<StaticCredentialEndpointBinding>>,
 ) -> Result<u64, Status> {
-    let mut hasher = Sha256::new();
+    let crypto_err = |_| Status::internal("provider env revision hash failed");
+    let mut hasher = openshell_crypto::sha256_digest().map_err(crypto_err)?;
     hasher.update(b"openshell-provider-env-revision-v4");
 
     for provider_name in provider_names {
@@ -3487,7 +3487,8 @@ fn compute_provider_env_revision_from_records_and_policy_bindings(
     policy_bindings: &HashMap<String, Vec<StaticCredentialEndpointBinding>>,
     global_policy: Option<&ProtoSandboxPolicy>,
 ) -> Result<u64, Status> {
-    let mut hasher = Sha256::new();
+    let crypto_err = |_| Status::internal("provider env revision hash failed");
+    let mut hasher = openshell_crypto::sha256_digest().map_err(crypto_err)?;
     hasher.update(b"openshell-provider-env-revision-v4");
 
     for record in records {
@@ -3537,7 +3538,7 @@ fn compute_provider_env_revision_from_records_and_policy_bindings(
 
 fn hash_provider_refresh_states(
     states: &[StoredProviderCredentialRefreshState],
-    hasher: &mut Sha256,
+    hasher: &mut openshell_crypto::Sha256,
 ) -> Result<(), Status> {
     let mut states = states.iter().collect::<Vec<_>>();
     states.sort_by(|left, right| {
@@ -3571,7 +3572,7 @@ fn hash_provider_refresh_states(
 
 fn hash_policy_credential_bindings(
     bindings: &HashMap<String, Vec<StaticCredentialEndpointBinding>>,
-    hasher: &mut Sha256,
+    hasher: &mut openshell_crypto::Sha256,
 ) {
     let mut provider_names: Vec<_> = bindings.keys().collect();
     provider_names.sort();
@@ -3593,7 +3594,7 @@ fn hash_provider_profile_revision(
     catalog: &EffectiveProviderProfileCatalog,
     provider_type: &str,
     profile_workspace: &str,
-    hasher: &mut Sha256,
+    hasher: &mut openshell_crypto::Sha256,
 ) {
     catalog.hash_type_profile_revision_for_scope(provider_type, profile_workspace, hasher);
 }
@@ -7123,7 +7124,7 @@ fn compute_config_revision_with_validation_mode(
     policy_validation_failure_mode: openshell_core::PolicyValidationFailureMode,
     extension_authentication_enabled: bool,
 ) -> u64 {
-    let mut hasher = Sha256::new();
+    let mut hasher = openshell_crypto::sha256_digest().expect("sha256 digest is available");
     hasher.update((policy_source as i32).to_le_bytes());
     hasher.update(policy_validation_failure_mode.as_str().as_bytes());
     hasher.update([u8::from(extension_authentication_enabled)]);
@@ -19340,7 +19341,7 @@ mod tests {
                 .unwrap();
 
         // Reconstruct a v2 token for unchanged inputs and no attached credentials.
-        let mut legacy = Sha256::new();
+        let mut legacy = openshell_crypto::sha256_digest().unwrap();
         legacy.update(b"openshell-proposal-evaluator-v2\0");
         legacy.update(evaluation.rule_name.as_bytes());
         legacy.update(canonical_rule_bytes(&evaluation.rule));
