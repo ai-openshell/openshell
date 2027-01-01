@@ -104,9 +104,9 @@ fn workload_failure(error: spiffe::WorkloadApiError) -> TokenGrantFailure {
             TokenGrantFailureKind::WorkloadIdentityRejected
         }
         WorkloadApiError::Transport(spiffe::transport::TransportError::Status(status)) => {
-            return status_failure(status);
+            return workload_status_failure(status);
         }
-        WorkloadApiError::Transport(spiffe::transport::TransportError::Tonic(_)) => {
+        WorkloadApiError::Transport(spiffe::transport::TransportError::Connect(_)) => {
             TokenGrantFailureKind::Unavailable
         }
         _ => TokenGrantFailureKind::Unclassified,
@@ -131,6 +131,23 @@ fn transport_failure(error: &(dyn std::error::Error + 'static)) -> TokenGrantFai
         cause = error.source();
     }
     failure(TokenGrantFailureKind::Unavailable)
+}
+// Since spiffe 0.19, Workload API transport errors carry the crate's own
+// `GrpcStatusError` instead of `tonic::Status`, so the two error paths are
+// classified separately.
+fn workload_status_failure(status: spiffe::transport::GrpcStatusError) -> TokenGrantFailure {
+    use spiffe::transport::GrpcStatusCode;
+    failure(match status.code() {
+        GrpcStatusCode::PermissionDenied | GrpcStatusCode::Unauthenticated => {
+            TokenGrantFailureKind::WorkloadIdentityRejected
+        }
+        GrpcStatusCode::DeadlineExceeded => TokenGrantFailureKind::Timeout,
+        GrpcStatusCode::Unavailable => TokenGrantFailureKind::Unavailable,
+        GrpcStatusCode::InvalidArgument | GrpcStatusCode::Unimplemented => {
+            TokenGrantFailureKind::Configuration
+        }
+        _ => TokenGrantFailureKind::Unclassified,
+    })
 }
 fn status_failure(status: tonic::Status) -> TokenGrantFailure {
     failure(match status.code() {
@@ -331,8 +348,7 @@ pub async fn fetch(
         .map_err(|_| identity_rejected())?;
         let mut set = spiffe::JwtBundleSet::new();
         set.add_bundle(bundle);
-        openshell_crypto::install_jwt_provider();
-        let verified = spiffe::JwtSvid::parse_and_validate(&svid.svid, &set, &[audience])
+        let verified = openshell_crypto::jwt::validate_svid(&svid.svid, &set, &[audience])
             .map_err(|_| identity_rejected())?;
         if verified.spiffe_id().to_string() != expected {
             return Err(identity_rejected());
@@ -340,7 +356,14 @@ pub async fn fetch(
         Ok(SandboxIdentityAssertion {
             identity: expected.to_string(),
             token: svid.svid.clone(),
-            expires_at: verified.claims().exp(),
+            // `Claims::exp` is a `SystemTime` since spiffe 0.20; the assertion
+            // records the expiry in Unix seconds.
+            expires_at: verified
+                .claims()
+                .exp()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs() as i64)
+                .unwrap_or_default(),
         })
     })
     .await
