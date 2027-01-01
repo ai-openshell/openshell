@@ -1181,7 +1181,11 @@ mod tests {
 
     #[tokio::test]
     async fn peer_notify_requires_push_and_current_session() {
-        let state = test_server_state().await;
+        let mut state = test_server_state().await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .config_delivery_mode = ConfigDeliveryMode::Poll;
         let error = handle_peer_notify_config_update(&state, peer_notify("sandbox", "old-session"))
             .unwrap_err();
         assert_eq!(error.code(), Code::FailedPrecondition);
@@ -1699,7 +1703,11 @@ mod tests {
 
     #[tokio::test]
     async fn poll_mode_leaves_delivery_dormant() {
-        let state = test_server_state().await;
+        let mut state = test_server_state().await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .config_delivery_mode = ConfigDeliveryMode::Poll;
         put_provider(&state, "github").await;
         put_sandbox(&state, "sandbox", &["github"]).await;
         let (mut harness, _) = accepted_session(&state, "sandbox").await;

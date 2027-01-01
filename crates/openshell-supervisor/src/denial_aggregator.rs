@@ -208,3 +208,40 @@ pub struct FlushableL7Sample {
     pub path: String,
     pub count: u32,
 }
+
+/// Default seconds between denial flushes to the gateway.
+///
+/// A flush only happens when denials are buffered, so a short interval adds
+/// gateway calls in proportion to denials, not to idle time.
+pub const DEFAULT_DENIAL_FLUSH_INTERVAL_SECS: u64 = 1;
+
+/// Parse `OPENSHELL_DENIAL_FLUSH_INTERVAL_SECS`. Only positive whole seconds are
+/// accepted; anything else, including `0`, falls back to the default.
+pub fn denial_flush_interval_secs_from_env(value: Option<&str>) -> u64 {
+    value
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_DENIAL_FLUSH_INTERVAL_SECS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denial_flush_interval_uses_positive_values_only() {
+        assert_eq!(
+            denial_flush_interval_secs_from_env(None),
+            DEFAULT_DENIAL_FLUSH_INTERVAL_SECS
+        );
+        assert_eq!(
+            denial_flush_interval_secs_from_env(Some("not-a-number")),
+            DEFAULT_DENIAL_FLUSH_INTERVAL_SECS
+        );
+        assert_eq!(
+            denial_flush_interval_secs_from_env(Some("0")),
+            DEFAULT_DENIAL_FLUSH_INTERVAL_SECS
+        );
+        assert_eq!(denial_flush_interval_secs_from_env(Some("5")), 5);
+    }
+}
