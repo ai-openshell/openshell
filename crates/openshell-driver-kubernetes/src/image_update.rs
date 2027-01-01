@@ -329,7 +329,8 @@ fn validate_image_update_request(
     Ok(())
 }
 
-fn validate_workload_image(image: &str) -> Result<(), KubernetesDriverError> {
+#[allow(clippy::redundant_pub_crate)] // used by the KubeVirt image prep module
+pub(crate) fn validate_workload_image(image: &str) -> Result<(), KubernetesDriverError> {
     // Distribution reference grammar: registry (including a port or bracketed
     // IPv6), lowercase repository path, optional tag and/or algorithm:digest.
     // Validation is syntax only: resolving/pulling the image remains kubelet's

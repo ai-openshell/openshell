@@ -279,6 +279,7 @@ impl KubernetesComputeDriver {
             return Err(KubernetesDriverError::StalePreparation);
         }
         let owner = sandbox_runtime_sandbox_owner_reference(
+            "Sandbox",
             &resource.name,
             &resource.uid,
             &api.resource.api_version,
@@ -432,6 +433,7 @@ impl KubernetesComputeDriver {
         let resource = resource_from_object(object, record)?;
         let names = record.names();
         let owner = sandbox_runtime_sandbox_owner_reference(
+            "Sandbox",
             &resource.name,
             &resource.uid,
             &api.resource.api_version,

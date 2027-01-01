@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Policy for e2e/kubevirt/run-split-image.sh.
+#
+# The lane proves where the workload's writes land: the guest root is an
+# overlay over the driver-prepared image (read-only) and a per-boot
+# emptyDisk (the writable layer). /var/tmp is granted read-write so the lane
+# can write a marker that is on that overlay — not on the workspace PVC — and
+# then show that it is gone after stop/start and never reached the image disk.
+#
+# Everything else the workload's own image needs to run (its binaries,
+# libraries and account database) is listed read-only.
+version: 1
+
+filesystem_policy:
+  include_workdir: false
+  read_only:
+    - /usr
+    - /lib
+    - /lib64
+    - /bin
+    - /sbin
+    - /etc
+    - /proc
+    - /sys
+    - /dev/urandom
+    - /dev/zero
+    - /run/lower
+  read_write:
+    - /var/tmp
+    - /dev/null

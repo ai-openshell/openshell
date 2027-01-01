@@ -1,0 +1,67 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Acceptance policy for e2e/kubevirt/run-demo.sh.
+#
+# The KubeVirt guest boots OpenShell's capability-free boundary, so the
+# policy is an ordinary sandbox policy; this one exercises the network paths:
+#
+# - L4: one.one.one.one:443 is the only raw-TCP allowance; the demo dials
+#   example.org:80 and expects a denial.
+# - L7: on example.com:443 (HTTPS) GET / is allowed and POST / is denied.
+# - Both policies name busybox in their binaries lists. The lane boots an
+#   Alpine workload image (e2e/kubevirt/demo.sh sets
+#   OPENSHELL_KUBEVIRT_WORKLOAD_IMAGE), whose applets (`nc`, `wget`, `sh`) are
+#   busybox, and the supervisor resolves the kernel's executable path — so a
+#   binary-scoped rule must name busybox rather than the applet symlink, at the
+#   path the image actually uses (`/bin/busybox`; usr-merged images use
+#   `/usr/bin/busybox`, and both are listed so the lane works either way).
+#   Naming busybox grants every applet the filesystem policy allows to run,
+#   which is what this lane wants.
+version: 1
+
+# The workload image is now the guest's root filesystem, and Alpine is not
+# usr-merged: its binaries live in /bin and /sbin, which the network baseline
+# paths do not include. List them explicitly (a usr-merged image would not
+# need this).
+filesystem_policy:
+  include_workdir: true
+  read_only:
+    - /bin
+    - /sbin
+    - /usr
+    - /lib
+    - /etc
+    - /proc
+    - /dev/urandom
+  read_write:
+    - /tmp
+    - /dev/null
+
+network_policies:
+  l4_allowed:
+    name: l4-allowed
+    binaries:
+      - path: /bin/busybox
+      - path: /usr/bin/busybox
+    endpoints:
+      - host: one.one.one.one
+        port: 443
+        protocol: tcp
+  l7_https:
+    name: l7-https
+    binaries:
+      - path: /bin/busybox
+      - path: /usr/bin/busybox
+    endpoints:
+      - host: example.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow:
+              method: GET
+              path: /
+        deny_rules:
+          - method: POST
+            path: /
