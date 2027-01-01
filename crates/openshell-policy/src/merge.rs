@@ -9,9 +9,9 @@ use openshell_core::proto::{
 };
 
 use crate::{
-    PolicyViolation, canonicalize_mcp_options, is_provider_rule_name, network_access_preset_to_str,
-    network_enforcement_mode_to_str, network_tls_mode_to_str, restrictive_default_policy,
-    validate_and_canonicalize_sandbox_policy,
+    PolicyViolation, ambiguity::is_rest_websocket_pair, canonicalize_mcp_options,
+    is_provider_rule_name, network_access_preset_to_str, network_enforcement_mode_to_str,
+    network_tls_mode_to_str, restrictive_default_policy, validate_and_canonicalize_sandbox_policy,
 };
 
 const DEFAULT_JSON_RPC_MAX_BODY_BYTES: u32 = 64 * 1024;
@@ -609,10 +609,19 @@ impl std::fmt::Display for PolicyMergeError {
                 host,
                 ports,
                 paths,
-            } => write!(
-                f,
-                "L7 target in rule '{rule_name}' for {host} on ports {ports:?} matches endpoint paths {paths:?}; declare the exact endpoint path"
-            ),
+            } => {
+                write!(
+                    f,
+                    "L7 target in rule '{rule_name}' for {host} on ports {ports:?} matches endpoint paths {paths:?}; "
+                )?;
+                if paths.windows(2).any(|pair| pair[0] == pair[1]) {
+                    f.write_str(
+                        "endpoints that share a path cannot be updated separately, so submit the full policy",
+                    )
+                } else {
+                    f.write_str("declare the exact endpoint path")
+                }
+            }
             Self::L7BinaryScopeMismatch {
                 rule_name,
                 expected,
@@ -2067,7 +2076,12 @@ fn rules_share_endpoint(
     })
 }
 
+/// A REST and a WebSocket endpoint with the same selector are separate
+/// endpoints, so neither absorbs the other's rules.
 fn endpoints_overlap(left: &NetworkEndpoint, right: &NetworkEndpoint) -> bool {
+    if is_rest_websocket_pair(left, right) {
+        return false;
+    }
     if !left.host.eq_ignore_ascii_case(&right.host) {
         return false;
     }
@@ -2094,9 +2108,20 @@ fn find_matching_endpoint_mut<'a>(
     endpoints: &'a mut [NetworkEndpoint],
     target: &NetworkEndpoint,
 ) -> Option<&'a mut NetworkEndpoint> {
-    endpoints
-        .iter_mut()
-        .find(|endpoint| endpoints_overlap(endpoint, target))
+    // Prefer the target's own protocol, so that widening the ports of one
+    // endpoint of a REST and WebSocket pair cannot add its rules to the other.
+    let index = endpoints
+        .iter()
+        .position(|endpoint| {
+            endpoints_overlap(endpoint, target)
+                && protocols_match(&endpoint.protocol, &target.protocol)
+        })
+        .or_else(|| {
+            endpoints
+                .iter()
+                .position(|endpoint| endpoints_overlap(endpoint, target))
+        })?;
+    endpoints.get_mut(index)
 }
 
 /// Resolve one endpoint without changing it, then require the caller to
@@ -7025,6 +7050,96 @@ mod tests {
             }],
         )
         .expect("an endpoint with no protocol carries no inspection contract");
+    }
+
+    #[test]
+    fn rest_and_websocket_sharing_a_selector_stay_separate_endpoints() {
+        let rule = |protocol: &str, method: &str, ports: &[u32]| {
+            rule_with_authorizations(
+                "existing",
+                vec![NetworkEndpoint {
+                    path: "/x".to_string(),
+                    protocol: protocol.to_string(),
+                    ports: ports.to_vec(),
+                    rules: vec![rest_rule(method, "/x")],
+                    ..endpoint("api.example.com", ports[0])
+                }],
+                &["/usr/bin/only"],
+            )
+        };
+        let add = |rule_name: &str, rule: NetworkPolicyRule| PolicyMergeOp::AddRule {
+            rule_name: rule_name.to_string(),
+            rule,
+        };
+        let methods = |policy: &SandboxPolicy, protocol: &str| {
+            policy.network_policies["existing"]
+                .endpoints
+                .iter()
+                .filter(|endpoint| endpoint.protocol == protocol)
+                .flat_map(|endpoint| &endpoint.rules)
+                .map(|rule| rule.allow.as_ref().unwrap().method.clone())
+                .collect::<Vec<_>>()
+        };
+
+        for reverse in [false, true] {
+            let mut rules = [
+                rule("rest", "POST", &[443]),
+                rule("websocket", "GET", &[443]),
+            ];
+            if reverse {
+                rules.reverse();
+            }
+            let [first, second] = rules;
+            let paired = merge_policy(
+                policy_with_rule("existing", first),
+                &[add("existing", second)],
+            )
+            .unwrap();
+            assert!(paired.warnings.is_empty(), "{:?}", paired.warnings);
+            assert_eq!(methods(&paired.policy, "rest"), ["POST"]);
+            assert_eq!(methods(&paired.policy, "websocket"), ["GET"]);
+
+            // Another port must not move WebSocket allows to the REST endpoint.
+            let widened = merge_policy(
+                paired.policy.clone(),
+                &[add(
+                    "existing",
+                    rule("websocket", "WEBSOCKET_TEXT", &[443, 8443]),
+                )],
+            )
+            .unwrap();
+            assert_eq!(methods(&widened.policy, "rest"), ["POST"]);
+            assert_eq!(
+                methods(&widened.policy, "websocket"),
+                ["GET", "WEBSOCKET_TEXT"]
+            );
+
+            // A target names no protocol, so it cannot choose an endpoint.
+            let mut target = l7_target("existing", "api.example.com", &[443], &["/usr/bin/only"]);
+            target.path = Some("/x".to_string());
+            for operation in l7_operations(target) {
+                let error = merge_policy(paired.policy.clone(), &[operation]).unwrap_err();
+                assert!(matches!(error, PolicyMergeError::AmbiguousL7Target { .. }));
+                assert!(
+                    error.to_string().contains("submit the full policy"),
+                    "{error}"
+                );
+            }
+        }
+
+        // A new binary must declare both endpoints before it can use them.
+        let mut pair = rule("rest", "POST", &[443]);
+        pair.endpoints
+            .extend(rule("websocket", "GET", &[443]).endpoints);
+        let mut incoming = rule("rest", "POST", &[443]);
+        incoming.binaries[0].path = "/usr/bin/new".to_string();
+        assert!(matches!(
+            merge_policy(
+                policy_with_rule("existing", pair),
+                &[add("existing", incoming)]
+            ),
+            Err(PolicyMergeError::NewBinaryWouldInheritAuthorization { .. })
+        ));
     }
 
     /// The supervisor picks among matching configs by most-specific path, so a

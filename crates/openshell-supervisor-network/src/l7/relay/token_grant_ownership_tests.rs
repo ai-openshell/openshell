@@ -617,26 +617,36 @@ async fn websocket_upgrade_after_rest_get_switches_grant_on_keepalive() {
 
 #[tokio::test]
 async fn websocket_and_http_share_a_path_with_separate_credential_admission() {
-    for (websocket, rest_fallback, method, allowed) in [
-        (true, true, "GET", true),
-        (false, true, "POST", true),
-        (false, true, "GET", false),
-        (false, true, "WEBSOCKET_TEXT", false),
-        (false, false, "POST", false),
+    const BROADER: Option<&str> = Some("/api/**");
+    const SAME: Option<&str> = Some("/api/responses");
+    for (websocket, rest_path, method, allowed) in [
+        (true, BROADER, "GET", true),
+        (false, BROADER, "POST", true),
+        (false, BROADER, "GET", false),
+        (false, BROADER, "WEBSOCKET_TEXT", false),
+        (true, SAME, "GET", true),
+        (false, SAME, "POST", true),
+        (false, SAME, "GET", false),
+        (false, SAME, "WEBSOCKET_TEXT", false),
+        (false, None, "POST", false),
     ] {
-        let mut ws = route("ws", "/api/responses");
+        // Sorts before `rest`, so declaration order would favor REST on a tie.
+        let mut ws = route("a-ws", "/api/responses");
         ws.protocol = "websocket";
         ws.method = "*";
-        let mut rest = route("rest", "/api/**");
-        rest.method = "POST";
-        let routes = if rest_fallback {
-            vec![rest, ws]
-        } else {
-            vec![ws]
-        };
+        let mut routes = vec![ws];
+        if let Some(path) = rest_path {
+            let mut rest = route("rest", path);
+            rest.method = "POST";
+            routes.push(rest);
+        }
+        let rest_path = rest_path.unwrap_or("/api/**");
         let fixture = Fixture::new(
             &routes,
-            &[("/api/**", "rest", "rest"), ("/api/responses", "ws", "ws")],
+            &[
+                (rest_path, "rest", "rest"),
+                ("/api/responses", "a-ws", "ws"),
+            ],
             routes.len(),
         );
         let configs = fixture.configs.clone();
@@ -710,9 +720,9 @@ async fn websocket_and_http_share_a_path_with_separate_credential_admission() {
                     if websocket {
                         "/api/responses"
                     } else {
-                        "/api/**"
+                        rest_path
                     },
-                    if websocket { "ws" } else { "rest" },
+                    if websocket { "a-ws" } else { "rest" },
                 ),
                 if websocket { "ws" } else { "rest" },
             )]);

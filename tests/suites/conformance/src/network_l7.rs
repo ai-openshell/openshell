@@ -69,7 +69,8 @@ async fn rest_upgrade_is_refused_in_enforce_and_audit_modes(cx: &mut Context) ->
 }
 
 /// WebSocket upgrades and HTTP POST fallback share a URL through origin-form
-/// and absolute-form requests. A plain GET still needs a REST allow rule.
+/// and absolute-form requests, with a broader REST endpoint or one on the same
+/// path. A plain GET still needs a REST allow rule.
 #[testkit::test]
 async fn websocket_and_http_fallback_share_a_path(cx: &mut Context) -> testkit::Result {
     let server = HttpRecorder::serve(|request| {
@@ -99,15 +100,32 @@ async fn websocket_and_http_fallback_share_a_path(cx: &mut Context) -> testkit::
         rules:
           - allow: {{ method: GET, path: /api/responses }}
           - allow: {{ method: WEBSOCKET_TEXT, path: /api/responses }}
+      - host: {TEST_HOST}
+        port: {port}
+        path: /paired
+        protocol: websocket
+        enforcement: enforce
+        rules:
+          - allow: {{ method: GET, path: /paired }}
+      - host: {TEST_HOST}
+        port: {port}
+        path: /paired
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: {{ method: POST, path: /paired }}
     binaries: {binaries}
 ",
         port = server.port,
         binaries = policy::binaries_yaml(PYTHON_BINARIES),
     ))?;
     let sandbox = cx.python_sandbox("wsht", policy).create_ready().await?;
+    let origin = format!("http://{TEST_HOST}:{}", server.port);
     for target in [
         "/api/responses".to_string(),
-        format!("http://{TEST_HOST}:{}/api/responses", server.port),
+        format!("{origin}/api/responses"),
+        "/paired".to_string(),
+        format!("{origin}/paired"),
     ] {
         for (method, upgrade, expected) in [
             ("GET", true, 101),
@@ -131,7 +149,7 @@ async fn websocket_and_http_fallback_share_a_path(cx: &mut Context) -> testkit::
         }
     }
     testkit::ensure!(
-        server.requests().len() == 4,
+        server.requests().len() == 8,
         "only upgrades and POSTs reach upstream"
     );
     Ok(())

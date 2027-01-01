@@ -19171,12 +19171,15 @@ network_policies:
         const DENY_POST: &str = "deny_rules: [{method: POST, path: /shared}], ";
         const QUERY: &str = r#"{"query":"query { viewer }"}"#;
         let ip = non_loopback_test_ipv4().expect("forward test needs a non-loopback address");
-        for (fallback, deny, method, body, forwarded) in [
-            (GRAPHQL, "", "POST", QUERY, true),
-            (GRAPHQL, DENY_POST, "POST", QUERY, false),
-            (REST, "", "POST", "{}", true),
+        for (path, fallback, deny, method, body, forwarded) in [
+            ("/**", GRAPHQL, "", "POST", QUERY, true),
+            ("/**", GRAPHQL, DENY_POST, "POST", QUERY, false),
+            ("/**", REST, "", "POST", "{}", true),
             // The WebSocket endpoint's GET allow covers only the upgrade.
-            (REST, "", "GET", "", false),
+            ("/**", REST, "", "GET", "", false),
+            // A REST endpoint can also share the WebSocket endpoint's path.
+            ("/shared", REST, "", "POST", "{}", true),
+            ("/shared", REST, "", "GET", "", false),
         ] {
             let listener = TcpListener::bind((ip, 0)).await.unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -19184,7 +19187,7 @@ network_policies:
                 "host: '{ip}', port: {port}, allowed_ips: ['{ip}/32'], enforcement: enforce"
             );
             let endpoints = format!(
-                "      - {{ {destination}, path: /**, {fallback} }}\n      - {{ {destination}, path: /shared, protocol: websocket, {deny}rules: [{{allow: {{method: GET, path: /shared}}}}] }}\n"
+                "      - {{ {destination}, path: {path}, {fallback} }}\n      - {{ {destination}, path: /shared, protocol: websocket, {deny}rules: [{{allow: {{method: GET, path: /shared}}}}] }}\n"
             );
             let request = format!(
                 "{method} http://{ip}:{port}/shared HTTP/1.1\r\nHost: {ip}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
