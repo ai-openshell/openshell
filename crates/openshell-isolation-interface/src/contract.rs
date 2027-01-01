@@ -381,6 +381,10 @@ pub enum RuntimeHelper {
     Sftp,
 }
 
+/// [`RuntimeHelper::Sftp`] argument for clients that send the target before
+/// the link path in `SSH_FXP_SYMLINK`, the reverse of the SFTP specification.
+pub const SFTP_SYMLINK_TARGET_FIRST_ARG: &str = "--symlink-target-first";
+
 /// A shell invocation whose executable must be resolved inside the workload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellSpec {

@@ -130,8 +130,11 @@ impl LocalBoundaryExec {
         let stderr = async_socket(stderr_client)?.into_split().0;
         let input = async_socket(stdin_helper)?;
         let output = async_socket(stdout_helper)?;
+        let symlink_target_first = spec.args.iter().any(|arg| {
+            arg == openshell_isolation_interface::contract::SFTP_SYMLINK_TARGET_FIRST_ARG
+        });
         let worker = tokio::spawn(async move {
-            crate::sftp::serve(tokio::io::join(input, output), root)
+            crate::sftp::serve(tokio::io::join(input, output), root, symlink_target_first)
                 .await
                 .map_err(|error| {
                     let message = format!("{error:?}");
@@ -1208,6 +1211,37 @@ mod tests {
         client.close().await.unwrap();
         assert_eq!(std::fs::read(saved.join("file")).unwrap(), b"modified");
         assert_eq!(std::fs::read(other.join("file")).unwrap(), b"other");
+    }
+
+    #[tokio::test]
+    async fn sftp_symlink_accepts_both_argument_orders() {
+        use openshell_isolation_interface::contract::SFTP_SYMLINK_TARGET_FIRST_ARG;
+
+        for (args, first, second) in [
+            (vec![], "/link", "target.txt"),
+            (
+                vec![SFTP_SYMLINK_TARGET_FIRST_ARG.to_string()],
+                "target.txt",
+                "/link",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let executor = test_executor(true, Some(root.path()));
+            let mut spec = sftp_spec();
+            spec.args = args;
+            let mut session = executor.exec(spec).await.unwrap();
+            let stream = tokio::io::join(session.stdout, session.stdin.take().unwrap());
+            let client = russh_sftp::client::RawSftpSession::new(stream);
+            client.init().await.unwrap();
+
+            // The raw client sends the two paths in the order given.
+            client.symlink(first, second).await.unwrap();
+
+            assert_eq!(
+                std::fs::read_link(root.path().join("link")).unwrap(),
+                std::path::Path::new("target.txt")
+            );
+        }
     }
 
     #[tokio::test]

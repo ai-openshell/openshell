@@ -52,6 +52,7 @@ impl WorkspaceRoot {
 
 struct SftpHandler {
     root: Arc<WorkspaceRoot>,
+    symlink_target_first: bool,
     files: HashMap<SftpHandle, tokio::fs::File>,
     directories: HashMap<SftpHandle, Dir>,
     done: Option<tokio::sync::oneshot::Sender<()>>,
@@ -66,9 +67,14 @@ impl Drop for SftpHandler {
 }
 
 impl SftpHandler {
-    fn new(root: Arc<WorkspaceRoot>, done: tokio::sync::oneshot::Sender<()>) -> Self {
+    fn new(
+        root: Arc<WorkspaceRoot>,
+        symlink_target_first: bool,
+        done: tokio::sync::oneshot::Sender<()>,
+    ) -> Self {
         Self {
             root,
+            symlink_target_first,
             files: HashMap::new(),
             directories: HashMap::new(),
             done: Some(done),
@@ -519,6 +525,12 @@ impl russh_sftp::server::Handler for SftpHandler {
         linkpath: String,
         targetpath: String,
     ) -> Result<Status, Self::Error> {
+        // `russh_sftp` names the paths in specification order.
+        let (linkpath, targetpath) = if self.symlink_target_first {
+            (targetpath, linkpath)
+        } else {
+            (linkpath, targetpath)
+        };
         let (parent, leaf) = self.parent(&linkpath)?;
         symlinkat(OsStr::new(&targetpath), parent, leaf).map_err(status_code)?;
         Ok(ok(id))
@@ -548,12 +560,16 @@ impl russh_sftp::server::Handler for SftpHandler {
     }
 }
 
-pub(crate) async fn serve<S>(stream: S, root: Arc<WorkspaceRoot>) -> Result<()>
+pub(crate) async fn serve<S>(
+    stream: S,
+    root: Arc<WorkspaceRoot>,
+    symlink_target_first: bool,
+) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let handler = SftpHandler::new(root, done_tx);
+    let handler = SftpHandler::new(root, symlink_target_first, done_tx);
     russh_sftp::server::run_with_config(
         stream,
         handler,
@@ -575,7 +591,8 @@ mod tests {
 
     async fn client_stream(root: &Path) -> tokio::io::DuplexStream {
         let (done_tx, _done_rx) = tokio::sync::oneshot::channel();
-        let handler = SftpHandler::new(Arc::new(WorkspaceRoot::open(root).unwrap()), done_tx);
+        let handler =
+            SftpHandler::new(Arc::new(WorkspaceRoot::open(root).unwrap()), false, done_tx);
         let (client_stream, server_stream) = tokio::io::duplex(1024 * 1024);
         russh_sftp::server::run_with_config(
             server_stream,

@@ -898,6 +898,13 @@ impl russh::server::Handler for SshHandler {
             }
         } else if name == "sftp" {
             session.channel_success(channel)?;
+            let mut args = Vec::new();
+            if sends_symlink_target_first(session.remote_sshid()) {
+                args.push(
+                    openshell_isolation_interface::contract::SFTP_SYMLINK_TARGET_FIRST_ARG
+                        .to_string(),
+                );
+            }
             // The sandbox runtime implements SFTP over the boundary streams so
             // the workload image does not need an sftp-server executable.
             self.start_exec_spec(
@@ -905,7 +912,7 @@ impl russh::server::Handler for SshHandler {
                 session.handle(),
                 openshell_isolation_interface::contract::ExecSpec {
                     program: String::new(),
-                    args: Vec::new(),
+                    args,
                     shell: None,
                     runtime_helper: Some(
                         openshell_isolation_interface::contract::RuntimeHelper::Sftp,
@@ -1515,6 +1522,15 @@ impl SshHandler {
     }
 }
 
+/// Whether the client is known to send the symlink target before the link path
+/// to every server. Unrecognized clients are read in specification order.
+fn sends_symlink_target_first(client_id: &[u8]) -> bool {
+    let client_id = String::from_utf8_lossy(client_id);
+    ["OpenSSH", "paramiko"]
+        .iter()
+        .any(|name| client_id.contains(name))
+}
+
 async fn send_main_output(handle: &Handle, channel: ChannelId, event: MainOutput) -> bool {
     match event {
         MainOutput::Stdout(data) => handle.data(channel, data).await.is_ok(),
@@ -1807,6 +1823,58 @@ mod tests {
                     "exec is not used by direct-tcpip tests".into(),
                 ),
             )
+        }
+    }
+
+    struct RecordingExec(tokio::sync::mpsc::UnboundedSender<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl rpc_test::BoundaryExec for RecordingExec {
+        async fn exec(
+            &self,
+            spec: openshell_isolation_interface::contract::ExecSpec,
+        ) -> std::result::Result<
+            rpc_test::ExecSession,
+            openshell_isolation_interface::contract::BackendError,
+        > {
+            self.0.send(spec.args).expect("test receives exec args");
+            Err(
+                openshell_isolation_interface::contract::BackendError::Unsupported(
+                    "recorded".into(),
+                ),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn sftp_symlink_order_follows_the_client_identification() {
+        use openshell_isolation_interface::contract::SFTP_SYMLINK_TARGET_FIRST_ARG;
+
+        for (client_id, target_first) in [
+            ("SSH-2.0-OpenSSH_10.2p1 Ubuntu-2ubuntu3.8", true),
+            ("SSH-2.0-paramiko_5.1.0", true),
+            ("SSH-2.0-AsyncSSH_2.26.0", false),
+            ("SSH-2.0-WinSCP_release_6.5", false),
+        ] {
+            let (sender, mut args) = tokio::sync::mpsc::unbounded_channel();
+            let client = test_client(
+                None,
+                rpc_test::exec(Arc::new(RecordingExec(sender))),
+                russh::client::Config {
+                    client_id: russh::SshId::Standard(Cow::Borrowed(client_id)),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let channel = client.channel_open_session().await.unwrap();
+            channel.request_subsystem(true, "sftp").await.unwrap();
+
+            let args = args.recv().await.unwrap();
+            assert_eq!(
+                args.iter().any(|arg| arg == SFTP_SYMLINK_TARGET_FIRST_ARG),
+                target_first,
+                "{client_id}"
+            );
         }
     }
 
