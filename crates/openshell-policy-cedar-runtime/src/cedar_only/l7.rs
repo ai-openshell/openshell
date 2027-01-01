@@ -248,8 +248,8 @@ impl CedarL7TunnelEngine {
             };
             // Same as the YAML path: calls and response frames are only ever
             // allowed in a POST, so a body carried by any other method is
-            // denied before Cedar sees it. An MCP receive stream (a GET with
-            // no body) is unaffected.
+            // denied before Cedar sees it. An MCP receive stream or session
+            // termination (a GET or DELETE with no body) is unaffected.
             if (!info.calls.is_empty() || info.has_response)
                 && !request.action.eq_ignore_ascii_case("POST")
             {
@@ -278,6 +278,7 @@ impl CedarL7TunnelEngine {
             }
             base.jsonrpc_receive_stream = info.receive_stream;
             base.jsonrpc_response = info.has_response;
+            base.mcp_session_termination = info.mcp_session_termination;
         }
 
         let Some(graphql) = &request.graphql else {
@@ -373,7 +374,12 @@ impl CedarL7TunnelEngine {
         Ok(match evaluation.decision {
             Decision::Allow { matched_policies } => L7Decision::allow(matched_policies),
             Decision::Deny { matched_policies } => {
-                L7Decision::deny("denied by Cedar HttpRequest policy", matched_policies)
+                let reason = if l7_request.mcp_session_termination {
+                    "MCP session termination denied by Cedar HttpRequest policy"
+                } else {
+                    "denied by Cedar HttpRequest policy"
+                };
+                L7Decision::deny(reason, matched_policies)
             }
         })
     }

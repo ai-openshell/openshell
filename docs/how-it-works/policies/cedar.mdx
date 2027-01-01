@@ -262,7 +262,7 @@ Fields that do not apply to a request are empty strings, `false`, or empty sets.
 |---|---|
 | REST | `method`, `path` |
 | JSON-RPC | `jsonrpc_method`, `jsonrpc_response` |
-| MCP | `jsonrpc_method`, `mcp_tool`, `mcp_method_class`, `jsonrpc_receive_stream`, `jsonrpc_response` |
+| MCP | `jsonrpc_method`, `mcp_tool`, `mcp_method_class`, `jsonrpc_receive_stream`, `jsonrpc_response`, `mcp_session_termination` |
 | GraphQL | `graphql_operation_type`, `graphql_operation_name`, `graphql_fields` |
 | WebSocket | `method`, `path` |
 | GraphQL over WebSocket | `method`, `path`, and the GraphQL fields |
@@ -329,7 +329,7 @@ When a key repeats, as in `?tag=foo-a&tag=foo-b`, OpenShell evaluates the reques
 
 ### MCP
 
-`mcp_tool` is the tool name of a `tools/call` request. `mcp_method_class` is `available` for a core method of the selected MCP revision, and `extension` for any other method. An MCP endpoint does not allow its receive stream or client response frames by itself, so permit them explicitly. The endpoint accepts the YAML default revision, `2025-11-25`, unless the policy API supplies other revisions.
+`mcp_tool` is the tool name of a `tools/call` request. `mcp_method_class` is `available` for a core method of the selected MCP revision, and `extension` for any other method. An MCP endpoint does not allow its receive stream, client response frames, or session termination by itself, so permit them explicitly. `mcp_session_termination` is true for a `DELETE` that [ends an MCP session](/how-it-works/policies/schema#end-an-mcp-session). Only a `permit` that reads this field can allow that request, so a broader `permit`, such as one for every `DELETE`, does not. Every matching `forbid` still applies. The endpoint accepts the YAML default revision, `2025-11-25`, unless the policy API supplies other revisions.
 
 ```cedar
 @protocol("mcp")
@@ -352,7 +352,9 @@ permit (
 )
 when {
     context.path == "/mcp"
-    && ((context.method == "GET" && context.jsonrpc_receive_stream) || context.jsonrpc_response)
+    && ((context.method == "GET" && context.jsonrpc_receive_stream)
+        || context.jsonrpc_response
+        || context.mcp_session_termination)
 };
 ```
 

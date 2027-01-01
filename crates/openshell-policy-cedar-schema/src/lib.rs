@@ -88,6 +88,9 @@ pub mod context_fields {
     /// `Bool`: the body carries client-to-server JSON-RPC response frames.
     /// `HttpRequest`-only.
     pub const JSONRPC_RESPONSE: &str = "jsonrpc_response";
+    /// `Bool`: an MCP DELETE that ends the client's session.
+    /// `HttpRequest`-only.
+    pub const MCP_SESSION_TERMINATION: &str = "mcp_session_termination";
     /// MCP `tools/call` tool name. `HttpRequest`-only.
     pub const MCP_TOOL: &str = "mcp_tool";
     /// MCP method classification: `"available"`, `"extension"`, or `""`.

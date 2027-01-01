@@ -91,6 +91,7 @@ fn request_context_fields_are_declared_only_on_http_request() {
         context_fields::JSONRPC_METHOD,
         context_fields::JSONRPC_RECEIVE_STREAM,
         context_fields::JSONRPC_RESPONSE,
+        context_fields::MCP_SESSION_TERMINATION,
         context_fields::MCP_TOOL,
         context_fields::MCP_METHOD_CLASS,
         context_fields::GRAPHQL_OPERATION_TYPE,

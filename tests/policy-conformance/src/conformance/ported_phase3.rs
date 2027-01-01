@@ -1619,6 +1619,88 @@ fn ported_route_selected_jsonrpc_and_rest() {
     });
 }
 
+/// An MCP client's request to end its session, with an optional `body`.
+fn mcp_session_termination(version: &str, body: &str) -> String {
+    format!(
+        "DELETE /mcp HTTP/1.1\r\nHost: mcp.example.test:8000\r\nMCP-Protocol-Version: {version}\r\nMCP-Session-Id: session-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[test]
+fn mcp_session_termination_is_forwarded_only_without_a_body() {
+    const NAMED_DENIAL: &str = "MCP session termination";
+    let ctx = l7_ctx("mcp.example.test", 8000, PYTHON);
+    let (yaml, without_permit) = jsonrpc_and_rest("mcp", "enforce");
+    let mut cedar = without_permit.clone();
+    // YAML MCP endpoints admit session termination implicitly; Cedar needs
+    // a permit, as for the receive stream.
+    cedar.push_str(&http(
+        "mcp.example.test",
+        8000,
+        r#"@path("/mcp")"#,
+        "permit",
+        &format!(
+            r#"{} && context.path == "/mcp" && context.mcp_session_termination"#,
+            binary(PYTHON)
+        ),
+    ));
+    let end_session = |version, body| {
+        exchange(
+            ctx.clone(),
+            mcp_session_termination(version, body),
+            Some(NAMED_DENIAL),
+        )
+    };
+    assert_parity(&Scenario {
+        name: "MCP session termination",
+        host: "mcp.example.test",
+        yaml: &yaml,
+        cedar: &cedar,
+        cases: vec![
+            same_probe("empty DELETE", end_session("2025-11-25", "")),
+            same_probe(
+                "DELETE with a body",
+                end_session(
+                    "2025-11-25",
+                    r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+                ),
+            ),
+            same_probe("sessionless DELETE", end_session("2026-07-28", "")),
+        ],
+    });
+    let host_wide_delete = without_permit.clone()
+        + &http(
+            "mcp.example.test",
+            8000,
+            r#"@path("/mcp")"#,
+            "permit",
+            r#"context.method == "DELETE""#,
+        );
+    for (name, cedar) in [
+        (
+            "MCP session termination without a Cedar permit",
+            without_permit,
+        ),
+        (
+            "MCP session termination with a host-wide Cedar DELETE permit",
+            host_wide_delete,
+        ),
+    ] {
+        assert_parity(&Scenario {
+            name,
+            host: "mcp.example.test",
+            yaml: &yaml,
+            cedar: &cedar,
+            cases: vec![diverges_probe(
+                "empty DELETE",
+                end_session("2025-11-25", ""),
+                "YAML MCP endpoints admit session termination implicitly",
+            )],
+        });
+    }
+}
+
 /// `graphql_and_rest_route_configs(enforcement)`: a GraphQL endpoint at
 /// `/graphql` allowing only `query { viewer }`, and a REST endpoint at
 /// `/api/**`, on `graphql.example.test:8000`.

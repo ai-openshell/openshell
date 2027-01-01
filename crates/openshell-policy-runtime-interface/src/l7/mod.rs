@@ -1879,6 +1879,7 @@ pub fn jsonrpc_policy_input(info: &jsonrpc::JsonRpcRequestInfo) -> serde_json::V
         "mcp_method_classification": call
             .and_then(|call| call.mcp_classification),
         "receive_stream": info.receive_stream,
+        "mcp_session_termination": info.mcp_session_termination,
         "has_response": info.has_response,
         // Rust keeps the inspection failure kind typed. Rego's stable boundary is
         // still the original diagnostic string or null.

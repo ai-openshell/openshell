@@ -12758,36 +12758,48 @@ network_policies:
         // Share the proxy's identity cache across requests from this client binary
         // so each profile does not hash the entire test executable again.
         let identity_cache = Arc::new(BinaryIdentityCache::new());
-        for (body, mcp_headers, response_content_type, response_body) in [
+        for (method, body, mcp_headers, response_content_type, response_body) in [
             (
+                "POST",
                 r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
                 "",
                 "application/json",
                 r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"test","version":"1"}}}"#,
             ),
             (
+                "POST",
                 r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
                 "MCP-Protocol-Version: 2025-11-25\r\n",
                 "application/json",
                 r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#,
             ),
             (
+                "POST",
                 r#"{"jsonrpc":"2.0","id":3,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
                 "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: server/discover\r\n",
                 "application/json",
                 r#"{"jsonrpc":"2.0","id":3,"result":{"supportedVersions":["2026-07-28"],"capabilities":{},"ttlMs":0,"cacheScope":"private"}}"#,
             ),
             (
+                "POST",
                 r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
                 "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: echo\r\n",
                 "application/json",
                 r#"{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"hello"}]}}"#,
             ),
             (
+                "POST",
                 r#"{"jsonrpc":"2.0","id":5,"method":"subscriptions/listen","params":{"notifications":{"toolsListChanged":true},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
                 "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: subscriptions/listen\r\n",
                 "text/event-stream",
                 "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n",
+            ),
+            (
+                "DELETE",
+                "",
+                "MCP-Protocol-Version: 2025-11-25\r\nMCP-Session-Id: session-1\r\n",
+                "application/json",
+                "",
             ),
         ] {
             let upstream_listener = TcpListener::bind((upstream_ip, 0))
@@ -12876,7 +12888,7 @@ network_policies:
             let proxy_address = proxy_listener.local_addr().unwrap();
             let target = format!("http://{upstream_ip}:{upstream_port}/mcp");
             let request = format!(
-                "POST {target} HTTP/1.1\r\nHost: {upstream_ip}:{upstream_port}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{mcp_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "{method} {target} HTTP/1.1\r\nHost: {upstream_ip}:{upstream_port}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{mcp_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len(),
             );
             let client = tokio::spawn(async move {
@@ -12898,7 +12910,7 @@ network_policies:
             Box::pin(tokio::time::timeout(
                 std::time::Duration::from_secs(30),
                 Box::pin(handle_forward_proxy(
-                    "POST",
+                    method,
                     &target,
                     request.as_bytes(),
                     request.len(),
@@ -12942,7 +12954,7 @@ network_policies:
                 response_headers.contains(&format!("Content-Type: {response_content_type}\r\n"))
             );
             let forwarded = upstream.await.expect("join MCP upstream");
-            assert!(forwarded.starts_with("POST /mcp HTTP/1.1\r\n"));
+            assert!(forwarded.starts_with(&format!("{method} /mcp HTTP/1.1\r\n")));
             if mcp_headers.is_empty() {
                 assert!(
                     !forwarded
@@ -14438,6 +14450,7 @@ network_policies:
                 calls: Vec::new(),
                 is_batch: false,
                 receive_stream: false,
+                mcp_session_termination: false,
                 has_response: true,
                 mcp_revision: None,
                 mcp_http_metadata: None,
