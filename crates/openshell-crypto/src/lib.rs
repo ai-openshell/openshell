@@ -15,6 +15,7 @@ mod aws_lc;
 mod openssl_backend;
 #[cfg(feature = "openssl")]
 pub use openssl_backend::OpenSsl;
+pub mod fips;
 pub mod jwt;
 pub mod pki;
 pub mod tls;
