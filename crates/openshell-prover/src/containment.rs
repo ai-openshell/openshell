@@ -582,9 +582,14 @@ fn solve_network_mode(
         }
         SatResult::Sat => solver
             .get_model()
-            .and_then(|model| counterexample_from_model(&model, &action, binary_identity_required))
-            .filter(|counterexample| {
-                counterexample_satisfies_predicate(boundary, candidate, counterexample)
+            .and_then(|model| {
+                network_witness_from_model(
+                    &model,
+                    &action,
+                    boundary,
+                    candidate,
+                    binary_identity_required,
+                )
             })
             .map_or_else(
                 || {
@@ -1035,47 +1040,87 @@ fn methods_match(action: &SymbolicAction, methods: &[&str], path: &str) -> Bool 
     ])
 }
 
+/// Turn a satisfying model into a request that replays against the predicate.
+///
+/// Which model Z3 returns is version-dependent, and some versions pick
+/// characters the runtime never presents to policy, such as the path
+/// "/v1/\0/". Replace those characters with a letter and replay the result
+/// against the full predicate, so a repair that loses the expansion is rejected
+/// rather than reported. The boundary may already allow one letter, so try each.
+fn network_witness_from_model(
+    model: &z3::Model,
+    action: &SymbolicAction,
+    boundary: &ContainmentPolicy,
+    candidate: &ContainmentPolicy,
+    binary_identity_required: bool,
+) -> Option<Counterexample> {
+    ('a'..='z')
+        .filter_map(|letter| {
+            counterexample_from_model(model, action, binary_identity_required, letter)
+        })
+        .find(|counterexample| {
+            counterexample_satisfies_predicate(boundary, candidate, counterexample)
+        })
+}
+
 fn counterexample_from_model(
     model: &z3::Model,
     action: &SymbolicAction,
     binary_identity_required: bool,
+    letter: char,
 ) -> Option<Counterexample> {
     let port = model.eval(&action.port, true)?.as_u64()?;
     let layer = model_string_exact(model, &action.layer)?;
     let binary = if binary_identity_required {
-        let binary = model_string_exact(model, &action.binary)?;
-        if !is_canonical_runtime_binary_path(&binary) {
-            return None;
-        }
-        Some(binary)
+        Some(model_string_usable(
+            model,
+            &action.binary,
+            letter,
+            is_plain_path_character,
+            is_canonical_runtime_binary_path,
+        )?)
     } else {
         None
     };
     let ancestor_binary = if binary_identity_required {
-        let binary = model_string_exact(model, &action.ancestor_binary)?;
-        if !is_canonical_runtime_binary_path(&binary) {
-            return None;
-        }
-        Some(binary)
+        Some(model_string_usable(
+            model,
+            &action.ancestor_binary,
+            letter,
+            is_plain_path_character,
+            is_canonical_runtime_binary_path,
+        )?)
     } else {
         None
     };
-    let host = model_string_exact(model, &action.host)?;
-    if !is_canonical_dns_host(&host) {
-        return None;
-    }
+    let host = model_string_usable(
+        model,
+        &action.host,
+        letter,
+        is_plain_host_character,
+        is_canonical_dns_host,
+    )?;
     let protocol = if layer == LAYER_L4 {
         Protocol::L4
     } else {
         Protocol::Rest
     };
     let (method, path) = if protocol == Protocol::Rest {
-        let method = model_string_exact(model, &action.method)?;
-        let path = model_string_exact(model, &action.path)?;
-        if !is_http_method(&method) || !is_canonical_rest_path(&path) {
-            return None;
-        }
-        (Some(method), Some(path))
+        let method = model_string_usable(
+            model,
+            &action.method,
+            letter,
+            is_plain_path_character,
+            is_http_method,
+        )?;
+        let path = model_string_usable(
+            model,
+            &action.path,
+            letter,
+            is_plain_path_character,
+            is_canonical_rest_path,
+        )?;
+        (Some(method.to_ascii_uppercase()), Some(path))
     } else {
         (None, None)
     };
@@ -1108,6 +1153,59 @@ fn model_string_exact(model: &z3::Model, value: &Z3String) -> Option<String> {
     }
     let reconstructed = Z3String::from_str(&decoded).ok()?;
     (evaluated.eq(reconstructed).simplify().as_bool() == Some(true)).then_some(decoded)
+}
+
+fn is_plain_path_character(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '/' | '.' | '-' | '_')
+}
+
+fn is_plain_host_character(character: char) -> bool {
+    character.is_ascii_lowercase()
+        || character.is_ascii_digit()
+        || matches!(character, '.' | '-' | '_')
+}
+
+/// Read a model string that passes `usable`, repairing it only when the exact
+/// value does not.
+fn model_string_usable(
+    model: &z3::Model,
+    value: &Z3String,
+    letter: char,
+    keep: fn(char) -> bool,
+    usable: fn(&str) -> bool,
+) -> Option<String> {
+    model_string_exact(model, value)
+        .filter(|text| usable(text))
+        .or_else(|| model_string_readable(model, value, letter, keep).filter(|text| usable(text)))
+}
+
+/// Read a model string with every character that fails `keep` replaced by
+/// `letter`, including the `\u{..}` escapes Z3 uses for control and
+/// non-ASCII characters. The result is only a candidate witness: callers must
+/// replay it against the predicate before reporting it.
+fn model_string_readable(
+    model: &z3::Model,
+    value: &Z3String,
+    letter: char,
+    keep: fn(char) -> bool,
+) -> Option<String> {
+    let serialized = model.eval(value, true)?.as_string()?;
+    let mut unescaped = String::with_capacity(serialized.len());
+    let mut rest = serialized.as_str();
+    while let Some(start) = rest.find("\\u{") {
+        unescaped.push_str(&rest[..start]);
+        unescaped.push(letter);
+        rest = rest[start..]
+            .find('}')
+            .map_or("", |end| &rest[start + end + 1..]);
+    }
+    unescaped.push_str(rest);
+    Some(
+        unescaped
+            .chars()
+            .map(|character| if keep(character) { character } else { letter })
+            .collect(),
+    )
 }
 
 fn counterexample_satisfies_predicate(
@@ -3500,6 +3598,97 @@ network_policies:
                 );
             }
         }
+    }
+
+    #[test]
+    fn unusable_model_text_is_repaired_and_replayed() {
+        let policy = |selector: &str, rule_paths: &[&str]| {
+            let mut rules = String::new();
+            for path in rule_paths {
+                write!(rules, "{{ allow: {{ method: GET, path: '{path}' }} }}, ").unwrap();
+            }
+            parse(&format!(
+                "version: 1\nnetwork_policies:\n  n:\n    endpoints:\n      - host: '*.example.com'\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        path: '{selector}'\n        rules: [{rules}]\n    binaries: [{{ path: /usr/bin/g++ }}]\n"
+            ))
+        };
+        let candidate = policy("/v1/*", &["/**"]);
+        let every_letter: Vec<_> = ('a'..='z')
+            .map(|letter| format!("/v1/{letter}/**"))
+            .collect();
+        let mut all_repairs_allowed = vec!["/v1/*"];
+        all_repairs_allowed.extend(every_letter.iter().map(String::as_str));
+
+        for (boundary_paths, expected) in [
+            (vec!["/v1/*"], Some("/v1/a/")),
+            (vec!["/v1/*", "/v1/a/**"], Some("/v1/b/")),
+            (all_repairs_allowed, None),
+        ] {
+            let boundary = policy("", &boundary_paths);
+            // Pin the model to the kind of witness Z3 4.8 chooses, a control
+            // character in a path segment, whatever version runs this test.
+            let solver = Solver::new();
+            let action = symbolic_action("repair");
+            assert_action_domain(&solver, &action, true);
+            solver.assert(
+                policy_allows(&candidate, &action, true) & !policy_allows(&boundary, &action, true),
+            );
+            for (value, text) in [
+                (&action.path, "/v1/\u{1}/"),
+                (&action.host, "/.example.com"),
+                (&action.binary, "/usr/bin/g++"),
+                (&action.ancestor_binary, "/usr/bin/g++"),
+            ] {
+                solver.assert(value.eq(Z3String::from_str(text).unwrap()));
+            }
+            assert_eq!(solver.check(), SatResult::Sat);
+            let model = solver.get_model().unwrap();
+
+            let witness = network_witness_from_model(&model, &action, &boundary, &candidate, true);
+            let Some(expected) = expected else {
+                assert!(witness.is_none(), "{witness:?}");
+                continue;
+            };
+            let Some(Counterexample::Network {
+                path, host, binary, ..
+            }) = witness
+            else {
+                panic!("an unreadable path should repair to a replayable witness");
+            };
+            assert_eq!(path.as_deref(), Some(expected));
+            assert!(is_canonical_dns_host(&host), "{host}");
+            assert_eq!(
+                binary.as_deref(),
+                Some("/usr/bin/g++"),
+                "valid text is kept"
+            );
+        }
+    }
+
+    #[test]
+    fn repaired_rest_methods_are_normalized_before_replay() {
+        let policy = |rest_access: &str| {
+            parse(&format!(
+                "version: 1\nnetwork_policies:\n  n:\n    endpoints:\n      - host: api.example.com\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        {rest_access}\n    binaries: [{{ path: /usr/bin/curl }}]\n"
+            ))
+        };
+        let boundary = policy("rules: [{ allow: { method: GET, path: '/**' } }]");
+        let candidate = policy("access: full");
+        let solver = Solver::new();
+        let action = symbolic_action("repair_method");
+        assert_action_domain(&solver, &action, false);
+        solver.assert(
+            policy_allows(&candidate, &action, false) & !policy_allows(&boundary, &action, false),
+        );
+        solver.assert(action.method.eq(Z3String::from_str("HE\u{1}D").unwrap()));
+        solver.assert(action.path.eq(Z3String::from_str("/").unwrap()));
+        assert_eq!(solver.check(), SatResult::Sat);
+        let model = solver.get_model().unwrap();
+
+        let witness = network_witness_from_model(&model, &action, &boundary, &candidate, false);
+        let Some(Counterexample::Network { method, .. }) = witness else {
+            panic!("a later method repair should replay outside the boundary");
+        };
+        assert_eq!(method.as_deref(), Some("HEBD"));
     }
 
     #[test]
