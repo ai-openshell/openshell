@@ -81,6 +81,7 @@ experimental = ["openshell-policy/experimental"]
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
+openshell-crypto = { workspace = true, features = ["aws-lc"] }
 openshell-policy-cedar-runtime = { path = "../openshell-policy-cedar-runtime" }
 openshell-sandbox-backend = { path = "../openshell-sandbox-backend", features = ["test-support"] }
 
