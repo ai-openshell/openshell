@@ -61,7 +61,7 @@ when { context.path like("/repos/*/*/hooks/**", "/") };
             diverges(
                 "HEAD under a GET rule",
                 rest("HEAD", "/repos/nvidia/openshell"),
-                "YAML lets a GET rule allow HEAD; a Cedar policy must list HEAD",
+                "YAML allows HEAD under GET, but Cedar denies HEAD by default when only GET is permitted",
             ),
             same("empty trailing segment", rest("GET", "/repos/")),
             same("no trailing segment", rest("GET", "/repos")),
@@ -88,6 +88,65 @@ when { context.method == "GET" && context.path like("/files/report**", "/") };
 "#,
         "`**` next to a character other than the delimiter",
     );
+}
+
+#[test]
+fn rest_get_deny_rule() {
+    let yaml = r#"
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: full
+        deny_rules:
+          - { method: GET, path: "/admin/**" }
+    binaries:
+      - { path: /usr/bin/curl }
+"#;
+    let head = rest("HEAD", "/admin/x");
+    for (name, methods, head_case) in [
+        (
+            "REST forbid GET",
+            r#"context.method == "GET""#,
+            diverges(
+                "HEAD under /admin",
+                head.clone(),
+                "YAML denies HEAD under GET, but a GET-only Cedar forbid leaves it allowed",
+            ),
+        ),
+        (
+            "REST forbid GET and HEAD",
+            r#"["GET", "HEAD"].contains(context.method)"#,
+            same("HEAD under /admin", head),
+        ),
+    ] {
+        let cedar = format!(
+            r#"
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when {{ context.binary_path == "/usr/bin/curl" }};
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when {{ {methods} && context.path like("/admin/**", "/") }};
+"#
+        );
+        assert_parity(&Scenario {
+            name,
+            host: "api.example.com",
+            yaml,
+            cedar: &cedar,
+            cases: vec![
+                head_case,
+                same("GET under /admin", rest("GET", "/admin/x")),
+                same("HEAD outside /admin", rest("HEAD", "/public/x")),
+                same("POST under /admin", rest("POST", "/admin/x")),
+            ],
+        });
+    }
 }
 
 #[test]
