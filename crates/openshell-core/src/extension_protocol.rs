@@ -47,6 +47,9 @@ pub const COMPUTE_SUSPEND_RESUME: &str = "openshell.compute.suspend-resume";
 pub const COMPUTE_UPDATE_SANDBOX_CONFIGURATION: &str =
     "openshell.compute.update-sandbox-configuration";
 
+/// Driver resolves a running workload from the gateway's sandbox and generation.
+pub const COMPUTE_WORKLOAD_REFERENCE: &str = "openshell.compute.workload-reference";
+
 /// Capability for supervisor middleware that implements HTTP hooks.
 ///
 /// A service selects HTTP hooks for all of its HTTP bindings by
