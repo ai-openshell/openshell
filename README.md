@@ -80,6 +80,9 @@ SDKs connect applications to an OpenShell gateway. They do not install the CLI. 
 ## Community
 
 - **Questions and discussion:** [GitHub Discussions](https://github.com/ai-openshell/openshell/discussions)
+- **Chat:** [#openshell-dev](https://cloud-native.slack.com/archives/C0B6Y8WQHU1) on the CNCF Slack ([request an invite](https://slack.cncf.io/))
+- **Mailing list:** [openshell-community](https://groups.google.com/a/ai-openshell.org/g/openshell-community/about). Join it to receive meeting invites, dial in to meetings, and open the meeting notes and working group documents.
+- **Meetings:** the contributor meeting runs every Tuesday at 9:00 a.m. Pacific Time, with the agenda in the [meeting notes](https://docs.google.com/document/d/11kE1Uc-vH3Bt3ITPcXgsPTo-ZNlTAN3EbyM0MN5zgPc/edit). The [community calendar](https://calendar.google.com/calendar/embed?src=c_07bbcf580bd58bc38da3bf3a15ad1de29126106fcf298200761b66b0327f2046%40group.calendar.google.com&ctz=America%2FLos_Angeles) lists it along with the working group meetings.
 - **Bug reports and feature requests:** [GitHub Issues](https://github.com/ai-openshell/openshell/issues), using the issue templates
 - **Security vulnerabilities:** follow [SECURITY.md](SECURITY.md). Do not open a GitHub issue.
 - **Roadmap:** [OpenShell Roadmap](https://github.com/orgs/NVIDIA/projects/233) and the [RFC board](https://github.com/orgs/NVIDIA/projects/233/views/6)
