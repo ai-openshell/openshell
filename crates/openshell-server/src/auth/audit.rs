@@ -125,7 +125,24 @@ pub fn emit_authentication_failure(
     mechanism: Option<AuthMechanism>,
     reason: AuthFailureReason,
 ) {
-    authentication_failure(path, origin, User::unidentified(), mechanism, reason);
+    authentication_failure(path, origin, User::unidentified(), mechanism, reason, None);
+}
+
+/// Emit an Authentication failure event for a credential the router's
+/// authenticator chain rejected.
+pub fn emit_authentication_rejection(
+    path: &str,
+    origin: &RequestOrigin,
+    rejection: &AuthRejection,
+) {
+    authentication_failure(
+        path,
+        origin,
+        User::unidentified(),
+        Some(rejection.mechanism),
+        rejection.reason,
+        rejection.authenticated_sandbox_id(),
+    );
 }
 
 /// Emit an Authentication failure event for a credential that a handler
@@ -142,6 +159,7 @@ pub fn reject_credential(principal: Option<&Principal>, rejection: AuthRejection
         principal.map_or_else(User::unidentified, principal_user),
         Some(rejection.mechanism),
         rejection.reason,
+        rejection.authenticated_sandbox_id(),
     );
     rejection.status
 }
@@ -152,8 +170,9 @@ fn authentication_failure(
     user: User,
     mechanism: Option<AuthMechanism>,
     reason: AuthFailureReason,
+    sandbox_id: Option<&str>,
 ) {
-    let ctx = crate::gateway_ocsf::context("", "");
+    let ctx = crate::gateway_ocsf::context(sandbox_id.unwrap_or_default(), "");
     let builder = authentication(&ctx, path, origin, user, mechanism)
         .action(ActionId::Denied)
         .disposition(DispositionId::Blocked)
