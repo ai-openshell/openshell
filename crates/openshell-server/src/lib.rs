@@ -14,7 +14,7 @@
 //! external endpoint; it does not switch on driver names.
 
 mod auth;
-mod bus_sweeper;
+mod autoscaling;
 pub mod certgen;
 pub mod cli;
 mod compute;
@@ -31,6 +31,8 @@ mod gateway_ocsf;
 mod gateway_ring;
 mod grpc;
 mod http;
+mod legacy_logs;
+mod log_proxy;
 mod mcp;
 mod middleware;
 mod multiplex;
@@ -44,7 +46,9 @@ mod policy_analysis;
 pub(crate) mod policy_store;
 mod provider_profile_sources;
 mod provider_refresh;
+mod provisioning_journal;
 mod readiness;
+pub mod record_forwarder;
 mod reflection;
 mod refresh_commit;
 mod refresh_store;
@@ -66,7 +70,6 @@ pub mod test_support;
 mod tls;
 #[cfg(test)]
 pub(crate) mod tls_test_utils;
-pub mod tracing_bus;
 mod tracing_setup;
 mod watch_cursor;
 mod ws_tunnel;
@@ -307,10 +310,10 @@ pub use multiplex::{MultiplexService, MultiplexedService};
 pub use otel_tracing::gateway_trace_headers;
 use otel_tracing::supervisor_otlp_headers;
 pub use persistence::Store;
+use record_forwarder::SandboxRecordForwarder;
 use sandbox_index::SandboxIndex;
 use sandbox_watch::SandboxWatchBus;
 pub use tls::TlsAcceptor;
-use tracing_bus::TracingLogBus;
 
 pub(crate) struct ServerStartupConfig {
     pub config: Config,
@@ -355,7 +358,7 @@ pub struct ServerState {
     pub sandbox_watch_bus: SandboxWatchBus,
 
     /// In-memory bus for server process logs.
-    pub tracing_log_bus: TracingLogBus,
+    pub record_forwarder: SandboxRecordForwarder,
 
     /// In-memory anonymous telemetry accounting for active sandbox sessions.
     pub(crate) telemetry: telemetry::TelemetryState,
@@ -641,7 +644,7 @@ impl ServerState {
         compute: ComputeRuntime,
         sandbox_index: SandboxIndex,
         sandbox_watch_bus: SandboxWatchBus,
-        tracing_log_bus: TracingLogBus,
+        record_forwarder: SandboxRecordForwarder,
         supervisor_sessions: Arc<supervisor_session::SupervisorSessionRegistry>,
         oidc_cache: Option<Arc<auth::oidc::JwksCache>>,
     ) -> Self {
@@ -654,7 +657,7 @@ impl ServerState {
             compute,
             sandbox_index,
             sandbox_watch_bus,
-            tracing_log_bus,
+            record_forwarder,
             supervisor_sessions,
             oidc_cache,
             credentials,
@@ -678,7 +681,7 @@ impl ServerState {
         compute: ComputeRuntime,
         sandbox_index: SandboxIndex,
         sandbox_watch_bus: SandboxWatchBus,
-        tracing_log_bus: TracingLogBus,
+        record_forwarder: SandboxRecordForwarder,
         supervisor_sessions: Arc<supervisor_session::SupervisorSessionRegistry>,
         oidc_cache: Option<Arc<auth::oidc::JwksCache>>,
         credentials: credentials::CredentialRuntime,
@@ -694,7 +697,8 @@ impl ServerState {
         let compute = compute.with_child_sandboxes(config.enable_child_sandboxes);
         compute.configure_ssh_identities(credentials.clone());
         let service_route_index = Arc::new(service_routing::ServiceRouteIndex::new(
-            config.service_routing_discriminator().map(str::to_string),
+            config.name.clone(),
+            config.service_routing.service_hostname_format,
         ));
         compute.configure_service_route_index(Arc::clone(&service_route_index));
         let peer_endpoint = derive_peer_endpoint(&config);
@@ -720,7 +724,7 @@ impl ServerState {
             refresh,
             sandbox_index,
             sandbox_watch_bus,
-            tracing_log_bus,
+            record_forwarder,
             telemetry: telemetry::TelemetryState::new(),
             ssh_connections_by_token: Mutex::new(HashMap::new()),
             ssh_connections_by_sandbox: Mutex::new(HashMap::new()),
@@ -837,7 +841,7 @@ fn validate_peer_endpoint_scheme(config: &Config, peer_endpoint: &str) -> Result
 /// Returns an error if the server fails to start or encounters a fatal error.
 pub(crate) async fn run_server(
     startup: ServerStartupConfig,
-    tracing_log_bus: TracingLogBus,
+    record_forwarder: SandboxRecordForwarder,
     compute_drivers: ComputeDriverRegistry,
     metrics_recorder: Option<gateway_metrics::OtlpRecorder>,
 ) -> Result<()> {
@@ -993,7 +997,7 @@ pub(crate) async fn run_server(
         store.clone(),
         sandbox_index.clone(),
         sandbox_watch_bus.clone(),
-        tracing_log_bus.clone(),
+        record_forwarder.clone(),
         supervisor_sessions.clone(),
         shutdown_rx.clone(),
     )
@@ -1067,7 +1071,7 @@ pub(crate) async fn run_server(
         compute,
         sandbox_index,
         sandbox_watch_bus,
-        tracing_log_bus,
+        record_forwarder,
         supervisor_sessions,
         oidc_cache,
         credentials,
@@ -1119,6 +1123,9 @@ pub(crate) async fn run_server(
             validate_peer_endpoint_scheme(&state.config, peer_endpoint)?;
         }
         controller.set_peer_endpoint(state.peer_endpoint.clone().unwrap_or_default());
+        let mut refresh_verifier = Arc::new(
+            auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone()),
+        );
         if let Some(account) = controller.host_account() {
             let client = kube::Client::try_default().await.map_err(|error| {
                 Error::config(format!(
@@ -1126,7 +1133,7 @@ pub(crate) async fn run_server(
                      in-cluster client failed: {error}"
                 ))
             })?;
-            let resolver = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
+            let live = Arc::new(auth::peer::LiveGatewayPeerResolver::new(
                 client,
                 &account.namespace,
                 openshell_supervisor_control::SUPERVISOR_IDENTITY_TOKEN_AUDIENCE.to_string(),
@@ -1134,13 +1141,18 @@ pub(crate) async fn run_server(
                 Vec::new(),
             ));
             let resolver = Arc::new(auth::peer::CachingGatewayPeerResolver::new(
-                resolver,
+                live.clone(),
                 auth::peer::peer_token_cache_ttl_from_env(),
             ));
             state.supervisor_authenticator = Some(Arc::new(
                 auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
                     .with_identity_resolver(resolver, account.identity_required),
             ));
+            // A cached proof could outlive its Pod, so refreshes look it up live.
+            refresh_verifier = Arc::new(
+                auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone())
+                    .with_identity_resolver(live, account.identity_required),
+            );
             info!(
                 namespace = %account.namespace,
                 service_account = %account.service_account,
@@ -1153,6 +1165,18 @@ pub(crate) async fn run_server(
                  token, but the compute driver registered no ServiceAccount for shared supervisors",
             ));
         }
+        controller.set_credential_verifier(Arc::new(move |refresh| {
+            let verifier = refresh_verifier.clone();
+            Box::pin(async move {
+                verifier
+                    .verify(
+                        &refresh.supervisor_token,
+                        Some(refresh.identity_token.as_str()),
+                    )
+                    .await
+                    .map_err(|rejection| rejection.status)
+            })
+        }));
         supervisor_pool::SupervisorPool::new(
             state.store.clone(),
             controller.clone(),
@@ -1165,7 +1189,10 @@ pub(crate) async fn run_server(
                 .enabled
                 .then_some(config.supervisor_app_listener.port),
         )
-        .start(shutdown_rx.clone());
+        .start(
+            shutdown_rx.clone(),
+            Duration::from_secs(u64::from(config.membership_settle_secs)),
+        );
         spawn_supervisor_token_refresh(authority, ttl, controller.clone(), shutdown_rx.clone());
     }
 
@@ -1185,7 +1212,10 @@ pub(crate) async fn run_server(
             state.credentials.clone(),
             state.replica_id.clone(),
         );
-        pool.start(shutdown_rx.clone());
+        pool.start(
+            shutdown_rx.clone(),
+            Duration::from_secs(u64::from(config.membership_settle_secs)),
+        );
         state.dedicated_warm_pool = Some(pool);
     }
 
@@ -1321,11 +1351,18 @@ pub(crate) async fn run_server(
     // first snapshots observe the post-start backend state. Explicitly stopped
     // sandboxes remain stopped.
     ensure_default_workspace(&store).await?;
-    state
-        .service_route_index
-        .rebuild(&state.store)
-        .await
-        .map_err(|error| Error::config(format!("service routing index rebuild failed: {error}")))?;
+    if !service_routing::uses_indexed_fallback(
+        &store,
+        config.service_routing.service_hostname_format,
+    ) {
+        state
+            .service_route_index
+            .rebuild(&state.store)
+            .await
+            .map_err(|error| {
+                Error::config(format!("service routing index rebuild failed: {error}"))
+            })?;
+    }
     grpc::policy::validate_provider_composition_startup_preflight(&state)
         .await
         .map_err(|error| {
@@ -1498,11 +1535,6 @@ pub(crate) async fn run_server(
             store.clone(),
             state.sandbox_watch_bus.clone(),
             sandbox_watch::DEFAULT_STORE_POLL_INTERVAL,
-            shutdown_rx.clone(),
-        );
-        bus_sweeper::spawn(
-            store.clone(),
-            state.tracing_log_bus.clone(),
             shutdown_rx.clone(),
         );
     }
@@ -1867,6 +1899,9 @@ async fn connect_store(
             config.database_max_connections,
             config.database_lock_max_connections,
             config.database_auth,
+            config
+                .database_tls_reload_interval_seconds
+                .map(Duration::from_secs),
         );
         let result = if waiting {
             tokio::select! {
@@ -2561,6 +2596,13 @@ impl ComputeDriverConfigContext<'_> {
     }
 
     #[must_use]
+    pub fn spiffe_broker_configured(&self) -> bool {
+        self.driver_startup
+            .file
+            .is_some_and(|file| file.openshell.gateway.spiffe_broker.is_some())
+    }
+
+    #[must_use]
     pub fn gateway_tls_enabled(&self) -> bool {
         self.driver_startup.gateway_tls_enabled
     }
@@ -2759,7 +2801,7 @@ async fn build_compute_runtime(
     store: Arc<Store>,
     sandbox_index: SandboxIndex,
     sandbox_watch_bus: SandboxWatchBus,
-    tracing_log_bus: TracingLogBus,
+    record_forwarder: SandboxRecordForwarder,
     supervisor_sessions: Arc<supervisor_session::SupervisorSessionRegistry>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<ComputeRuntime> {
@@ -2851,6 +2893,15 @@ async fn build_compute_runtime(
             if supervisor_pool.is_some() && supervisor_host.is_none() {
                 return Err(Error::config(SUPERVISOR_POOL_WITHOUT_HOST));
             }
+            #[cfg(unix)]
+            if supervisor_host.is_some() {
+                let sandboxes = supervisor_pool_limits.max_pool_instances(1);
+                openshell_core::rlimit::warn_if_nofile_limit_below(
+                    sandboxes,
+                    GATEWAY_DESCRIPTORS_PER_SANDBOX,
+                    &format!("max_members_per_gateway x max_instances_per_member={sandboxes}"),
+                );
+            }
             match instance {
                 ComputeDriverInstance::InProcess(driver) => ComputeRuntime::from_driver(
                     registration.name,
@@ -2859,7 +2910,7 @@ async fn build_compute_runtime(
                     store,
                     sandbox_index,
                     sandbox_watch_bus,
-                    tracing_log_bus,
+                    record_forwarder,
                     supervisor_sessions,
                 )
                 .await
@@ -2882,7 +2933,7 @@ async fn build_compute_runtime(
                         store,
                         sandbox_index,
                         sandbox_watch_bus,
-                        tracing_log_bus,
+                        record_forwarder,
                         supervisor_sessions,
                     )
                     .await
@@ -2908,7 +2959,7 @@ async fn build_compute_runtime(
                 store,
                 sandbox_index,
                 sandbox_watch_bus,
-                tracing_log_bus,
+                record_forwarder,
                 supervisor_sessions,
             )
             .await
@@ -3005,6 +3056,12 @@ fn validate_compute_driver_config(
 const SUPERVISOR_POOL_WITHOUT_HOST: &str = "openshell.gateway.supervisor_pool tunes the shared \
      supervisor pool, but no compute driver hosts sandboxes on it; set the Kubernetes driver's \
      supervisor_topology = \"gateway\" or remove the table";
+
+/// Descriptors the gateway holds per sandbox on a shared supervisor in
+/// steady state: the sandbox's session connection, with headroom for client
+/// connections. A replica can hold more sessions while another fails over.
+#[cfg(unix)]
+const GATEWAY_DESCRIPTORS_PER_SANDBOX: u64 = 2;
 
 /// Refuse `[openshell.gateway.supervisor_pool]` unless the selected driver
 /// hosts sandboxes on the shared supervisor pool.
@@ -3640,10 +3697,33 @@ mod tests {
             compute,
             crate::sandbox_index::SandboxIndex::new(),
             crate::sandbox_watch::SandboxWatchBus::new(),
-            crate::tracing_bus::TracingLogBus::new(),
+            crate::record_forwarder::SandboxRecordForwarder::new(),
             Arc::new(crate::supervisor_session::SupervisorSessionRegistry::new()),
             None,
         ))
+    }
+
+    #[tokio::test]
+    async fn websocket_tunnel_rejects_upgrades_with_an_origin() {
+        use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+
+        let (addr, shutdown, handle) =
+            start_plaintext_gateway_listener_with(|config| config.enable_websocket_tunnel = true)
+                .await;
+        let url = format!("ws://{addr}/_ws_tunnel");
+        for origin in ["https://app.example", "null", &format!("http://{addr}")] {
+            let mut request = url.as_str().into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert(http::header::ORIGIN, origin.parse().unwrap());
+            let status = match tokio_tungstenite::connect_async(request).await {
+                Ok(_) => panic!("unexpected WebSocket upgrade for Origin: {origin}"),
+                Err(Error::Http(response)) => response.status(),
+                Err(error) => panic!("unexpected WebSocket handshake error: {error}"),
+            };
+            assert_eq!(status, StatusCode::FORBIDDEN, "Origin: {origin}");
+        }
+        stop_listener(shutdown, handle).await;
     }
 
     #[tokio::test]
@@ -3667,23 +3747,17 @@ mod tests {
         assert_ne!(response.status(), StatusCode::NOT_FOUND);
     }
 
-    /// The CLI's edge tunnel proxy carries gRPC over `/_ws_tunnel` to the
-    /// production gateway listener when the tunnel is enabled. The listener
-    /// is plaintext: the proxy trusts only the system store, so it can't
-    /// reach a listener with a test CA.
+    /// The SDK's edge channel carries gRPC over the production tunnel handler.
     #[tokio::test]
-    async fn edge_tunnel_proxy_reaches_grpc_through_websocket_tunnel() {
+    async fn edge_channel_reaches_grpc_through_websocket_tunnel() {
         let (addr, shutdown, handle) =
             start_plaintext_gateway_listener_with(|config| config.enable_websocket_tunnel = true)
                 .await;
-        let proxy =
-            openshell_sdk::edge_tunnel::start_tunnel_proxy(&format!("http://{addr}"), "edge-token")
+        let channel =
+            openshell_sdk::transport::build_edge_channel(&format!("http://{addr}"), "edge-token")
                 .await
                 .unwrap();
-
-        let mut client = OpenShellClient::connect(format!("http://{}", proxy.local_addr))
-            .await
-            .unwrap();
+        let mut client = OpenShellClient::new(channel);
         let response = client.health(HealthRequest {}).await.unwrap().into_inner();
         assert_eq!(response.status, ServiceStatus::Healthy as i32);
 

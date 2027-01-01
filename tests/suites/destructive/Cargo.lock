@@ -1957,6 +1957,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubernetes-autoscaling"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "http",
+ "kube-support",
+ "openshell-testkit",
+ "serde_json",
+ "shared-supervisor-support",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "kubernetes-ha"
 version = "0.0.0"
 dependencies = [
@@ -1965,6 +1979,44 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "kubernetes-logging"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "kube-support",
+ "openshell-core",
+ "openshell-testkit",
+ "serde_json",
+ "shared-supervisor-support",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+]
+
+[[package]]
+name = "kubernetes-logging-recovery"
+version = "0.0.0"
+dependencies = [
+ "kube-support",
+ "kubernetes-logging",
+ "openshell-core",
+ "openshell-testkit",
+ "serde_json",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
+name = "kubernetes-naming-upgrade"
+version = "0.0.0"
+dependencies = [
+ "kube-support",
+ "openshell-testkit",
+ "serde_json",
  "tokio",
 ]
 

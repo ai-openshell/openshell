@@ -359,6 +359,10 @@ database_max_connections = 10
 # Connection ceiling for the Postgres mutation lock pool. Omit to use 4.
 database_lock_max_connections = 4
 
+# Re-read the Postgres sslrootcert file every 60 seconds and apply a changed
+# CA bundle to new connections. Omit to keep the bundle until a restart.
+# database_tls_reload_interval_seconds = 60
+
 # When omitted, the gateway auto-detects Kubernetes, then Podman, then Docker.
 # VM is never auto-detected and requires an explicit entry here.
 compute_driver        = "kubernetes"
@@ -403,6 +407,12 @@ policy_validation_failure_mode = "fail_closed"
 # "push" sends configuration over the supervisor session to supervisors that
 # apply it; supervisors that do not support streamed configuration keep polling.
 config_delivery_mode = "poll"
+
+# Seconds gateway and shared supervisor membership must remain unchanged
+# before the autoscaling scale-in guard clears. Default 30; zero skips the
+# timed wait. Ownership and remaining-capacity checks still apply.
+# Restart all gateway replicas to apply the same value throughout the cluster.
+membership_settle_secs = 30
 
 # Subject Alternative Names baked into the gateway server certificate.
 # Wildcard DNS SANs (e.g. "*.dev.openshell.localhost") also enable sandbox
@@ -725,20 +735,22 @@ services on two such gateways produce identical composite hostnames, so the
 shared ingress cannot select the correct gateway. Set the format to `hashed`
 with `[openshell.gateway].service_hostname_format`,
 `--service-hostname-format`, or `OPENSHELL_SERVICE_HOSTNAME_FORMAT`. The
-field defaults to `readable` (the composite hostname). Its precedence is
+field defaults to `readable`. Workspace, sandbox, and service names can each
+be up to 63 characters. In readable mode, the gateway uses the composite
+hostname when its label fits in 63 characters and a hash otherwise. Precedence is
 `--service-hostname-format` > `OPENSHELL_SERVICE_HOSTNAME_FORMAT` > TOML >
 default.
 
-In hashed mode the discriminator hashed into every service hostname is the
+The discriminator for hashed service hostnames is the
 gateway installation `name` — the operator- or platform-assigned value used
-for telemetry identity. It must match `[a-z0-9]([-a-z0-9]*[a-z0-9])?` and be
+for telemetry identity. In `hashed` mode it must match `[a-z0-9]([-a-z0-9]*[a-z0-9])?` and be
 at most 63 bytes, and it must be unique among all gateways sharing the
 service base domain; that uniqueness is an operational contract enforced by
 the deploying platform, since a single gateway cannot observe its siblings.
 `gateway_jwt.gateway_id` is unrelated: it carries the sandbox JWT issuer and
 Kubernetes ownership semantics and must not be reused here.
 
-With the format set, service URLs replace the readable composite label with a
+When hashing is used, service URLs replace the readable composite label with a
 deterministic 16-character hash of the installation name, workspace, sandbox,
 and service name: `https://<hash>.<base-domain>/` (for example,
 `https://enh47uqyj7bpyttz.apps.example.com/`, the label a gateway named
@@ -750,10 +762,12 @@ The gateway still accepts requests for legacy composite hostnames while
 hashed format is configured.
 
 Service Get/List URLs are computed from the current configuration. Idempotent
-mutation receipts retain the URLs originally returned.
-Changing the installation name, the hostname format, or both changes every
-hash URL issued before the change; previously issued URLs stop resolving
-until callers request a fresh URL.
+mutation receipts retain the URLs originally returned. On a PostgreSQL-backed
+gateway in readable mode, re-expose services whose URLs use a hash after
+changing the installation name. This registers their new hostnames.
+Renaming the installation changes its hashed URLs. Changing the hostname
+format can also change the canonical URLs. Use service Get or List to obtain
+the current URLs.
 
 ## Sandbox Updates
 
@@ -968,6 +982,16 @@ On Postgres, each replica opens both pools, so plan for `(database_max_connectio
 
 On SQLite, writers are serialized regardless of pool size, so a larger ceiling buys read concurrency only. A gateway that needs more write throughput wants an external Postgres database (`server.externalDbSecret`), not a larger SQLite pool.
 
+## Database CA Bundle Reload
+
+The gateway reads the Postgres CA bundle named by `sslrootcert` in the database URL when it opens its first connection, then reuses it for every later connection. When the server's CA changes, for example during a managed Postgres CA rotation, a running gateway keeps trusting the old bundle until it restarts.
+
+`[openshell.gateway] database_tls_reload_interval_seconds` makes the gateway re-read the file at that interval. When the contents change, new connections verify the server against the new bundle. Open connections keep their TLS session until the pool replaces them. A read error keeps the current bundle and logs a warning. The equivalent flag and environment variable are `--db-tls-reload-interval-seconds` and `OPENSHELL_DB_TLS_RELOAD_INTERVAL_SECONDS`, and Helm deployments set the key under `gatewayConfig.openshell.gateway`.
+
+The reload is off by default. It requires an `sslrootcert` file path in the database URL, and it is not supported with `azure-workload-identity` authentication. The gateway rejects either case at startup, and rejects `0`.
+
+To rotate a CA without restarts, mount a bundle that holds the old and the new CA, wait for the next reload, switch the server to the new CA, then mount a bundle that holds only the new CA.
+
 ## Supervisor Session Transfers
 
 Idle session rebalancing is enabled by default. Omit
@@ -1014,6 +1038,8 @@ max_members_per_gateway = 32
 | `max_members_per_gateway` | `32` | `1` or more | `supervisor.pool.maxMembersPerGateway` |
 
 The gateway never places more than `max_instances_per_member` sandboxes on one supervisor and refuses a create when every supervisor is full. The pool runs at most live gateway replicas × `max_members_per_gateway` × `max_instances_per_member` sandboxes, never more than 131,072. Start each supervisor with the same cap through `--pool-max-instances` or `OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES`; the chart sets it. Values outside the ranges fail at startup.
+
+The gateway and each supervisor raise their soft open file limit (`RLIMIT_NOFILE`) to the hard limit at startup and log both. On macOS, the raise also stops at `kern.maxfilesperproc`. A supervisor needs about 16 descriptors per sandbox. In steady state the gateway needs about 2 per sandbox it serves; a replica can briefly hold more while another replica fails over, so leave headroom. If the limit is too low for the configured capacity, each logs a warning naming the setting to lower and every limit to raise instead: the container runtime's hard limit, such as `LimitNOFILE` in its systemd unit, `kern.maxfilesperproc` on macOS, or both.
 
 ## OCSF JSONL Output
 
@@ -1235,7 +1261,7 @@ endpoint = "https://collector.example:4317"
 
 The exporters are independent. When the gateway configures either exporter, its launch settings control the enablement and transport of both exporters. Set `bind_address` to serve `GET /metrics`, or set `port` to use the supervisor's runtime listener IP and fall back to loopback when there is no runtime listener address. The listener serves unauthenticated HTTP. Restrict access to your monitoring system. Supervisors binding the same IP in a shared network namespace need distinct ports. A bind address with port `0` lets the OS assign a port.
 
-The `otlp` table enables push export and takes its own `endpoint`, optional `protocol` (gRPC by default), `headers` or `headers_file`, and optional `ca_file`, `cert_file`, and `key_file`. The gateway reads collector files and sends their contents through the supervisor launch bundle. Install the settings on the gateway, then restart the gateway and relaunch existing dedicated supervisors to apply them. See [Supervisor Metrics](/observability/supervisor-metrics) for shared supervisor settings.
+The `otlp` table enables push export and takes its own `endpoint`, optional `protocol` (gRPC by default), `headers` or `headers_file`, and optional `ca_file`, `cert_file`, and `key_file`. The gateway reads collector files and sends their contents through the supervisor launch bundle. Install the settings on the gateway, then restart the gateway and relaunch existing dedicated supervisors to apply them. See [Metrics](/observability/metrics) for supervisor collection settings.
 
 ### OCSF Log Export
 
@@ -1764,7 +1790,7 @@ client_ca_path = "/etc/openshell-tls/client-ca/ca.crt"
 [openshell.drivers.kubernetes]
 # Workspace isolation mode. "shared" renders all sandboxes into a single
 # namespace. "managed" auto-creates a K8s namespace per workspace
-# (openshell-{gateway_id}-{workspace}). "operator" maps each workspace to a
+# (readable or hashed). "operator" maps each workspace to a
 # pre-provisioned namespace discovered via label selector or drop-in file.
 workspace_mode                 = "shared"
 # Gateway identity used in managed-mode namespace naming. Defaults to the
@@ -1882,7 +1908,10 @@ workspace_default_storage_size = "10Gi"
 # allowed_pod_labels           = ["app", "team.example.org/*"]
 # Kubelet clamps projected tokens below 600 seconds. The driver caps values at 86400.
 sa_token_ttl_secs              = 3600
-# Optional SPIFFE Workload API socket mounted into sandbox pods for dynamic
+# Dedicated supervisors default to workload_api. For gateway acquisition,
+# set provider_spiffe_identity_source = "gateway", configure the gateway
+# SPIFFE broker and omit the supervisor socket below.
+# Optional SPIFFE Workload API socket mounted into dedicated supervisors for dynamic
 # provider token grants. Use an absolute path under a dedicated directory;
 # shared roots such as /run, /var, /tmp, and /etc are rejected.
 # Supervisor-to-gateway auth still uses gateway JWTs.
@@ -2010,7 +2039,7 @@ recreate a pool's template to restart the pool. Later gateways ignore the remove
 `enabled` and `revision` settings. If the gateway cannot read its runtime
 trust or namespace, it logs `warm provisioning paused` and stops preparing spares
 while recorded expiry and retirement work continues.
-[Gateway metrics](/observability/gateway-metrics#warm-pool-metrics) report
+[Warm pool metrics](/observability/metrics#warm-pool-metrics) report
 spare counts, paused pools, and warm and cold creates.
 
 Deleting a template drains its unclaimed capacity automatically, including after
@@ -2075,16 +2104,19 @@ the SPIRE OIDC discovery endpoint or its TLS CA.
 Omit `openshell.drivers.kubernetes.trusted_sidecar` to keep the default rejection
 of projected ServiceAccount tokens in workload Pods. Setting this table opts into
 one administrator-approved injected container. Sandbox requests cannot override
-it. The option is experimental and requires dedicated supervisors without user
-namespaces or the optional app listener. Templates get no warm spares while it is
-set.
+it. The option supports dedicated supervisors and shared supervisors in gateway
+or node topology. User namespaces and the optional app listener must be disabled.
+Templates get no warm spares while it is set.
 
 The driver applies the configured metadata and hostname aliases to workload
-templates and dedicated supervisor Pods. Before releasing the workload scheduling
-gate, it validates the admitted sidecar and token against the contract. The
+templates and supervisor Pods. Before releasing the workload scheduling
+gate, it validates the workload sidecar and token against the contract. The
 approved proxy must run in `spec.containers` or as a restartable init sidecar
 with `restartPolicy: Always`. Ordinary init containers may provide credential-free
 validation helpers, but cannot serve as the approved proxy.
+
+Workspace seeding uses the sandbox's non-root group when this contract is enabled;
+the image's initial `/sandbox` contents must be readable by that identity.
 
 | Field | Requirement |
 | --- | --- |
@@ -2133,16 +2165,31 @@ include the rejected rule and field (such as `proxy.image`, `token.audience`, or
 
 The contract does not install a mesh or grant network access. Operators own
 injection policy, control-plane connectivity, and version-specific settings.
-See [Service meshes](/kubernetes/service-mesh) for the Istio CNI example and
+See [Istio](/kubernetes/istio) for the Istio CNI with sidecars example and
 compatibility limits.
 
 ### Sandbox identity through the SPIFFE Broker API
 
-For shared-supervisor Kubernetes sandboxes, the gateway can obtain sandbox
-JWT-SVIDs through SPIRE's experimental Broker API. This uses the gateway's own
-X.509-SVID over mTLS.
+On Kubernetes, set `provider_spiffe_identity_source` in
+`[openshell.drivers.kubernetes]` to choose who obtains provider access tokens.
+
+| Source | When used | Requirements |
+|---|---|---|
+| `workload_api` | Default for dedicated supervisors | The supervisor needs a Workload API socket and access to OAuth token endpoints. Explicit selection requires `provider_spiffe_workload_api_socket_path`. Omitting both settings leaves SPIFFE grants disabled. |
+| `gateway` | Default for shared supervisors (both `gateway` and `node`), optional for dedicated supervisors | Configure `[openshell.gateway.spiffe_broker]` and omit the supervisor socket. Shared supervisors only support this source. |
+
+In gateway mode, the gateway authenticates to SPIRE's experimental Broker API
+with its X.509-SVID over mTLS. It obtains sandbox JWT-SVIDs and performs all
+OAuth exchanges for `client_credentials` and `token_exchange`. Supervisors
+receive only final access tokens. Broker failures never trigger a local exchange.
+
+To opt in with dedicated supervisors, enable gateway TLS, use an HTTPS
+`grpc_endpoint` and add the following settings.
 
 ```toml
+[openshell.drivers.kubernetes]
+provider_spiffe_identity_source = "gateway"
+
 [openshell.gateway.spiffe_broker]
 spiffe_id_prefix = "spiffe://example.org/openshell"
 node_local_port = 8443
@@ -2171,7 +2218,23 @@ The gateway fetches fresh X.509 credentials and trust bundles for each token
 acquisition, so Workload API rotation does not require a gateway restart.
 The same `workload_api_socket_path` supplies the gateway's JWT-SVID for
 `token_exchange`; no separate socket environment variable is needed. Omit
-the driver's `provider_spiffe_workload_api_socket_path` for shared supervisors.
+the driver's `provider_spiffe_workload_api_socket_path` in gateway mode.
+
+The expected SPIFFE ID is
+`<spiffe_id_prefix>/gateway/<gateway_id>/sandbox/<sandbox_id>`. Use the gateway
+JWT configuration's `gateway_id` and the OpenShell sandbox ID, even while the
+sandbox is stopped. Stops, starts and supervisor replacements preserve the ID.
+Recreating a sandbox with the same name gives it a new ID. Stopped sandboxes
+and stale sessions cannot acquire tokens.
+
+To migrate dedicated supervisors, stage the broker and register the sandbox
+identities first. Configuring the broker alone preserves the dedicated default.
+Set the source to `gateway`, remove the supervisor socket setting (including
+Helm's legacy `server.providerTokenGrants.spiffe.enabled` switch), and roll out
+the gateway. Stop and start each sandbox to change its source. Keep the old
+SPIRE registrations and token endpoint access until those supervisors have
+retired. To roll back, restore the socket and `workload_api`, restart the
+sandboxes, then remove the broker when no running generation needs it.
 
 The operator must enable SPIRE's Broker endpoint, authorize the gateway SPIFFE
 ID for `KubernetesObjectReference` over TCP, and configure the Kubernetes
@@ -2235,7 +2298,7 @@ etw_audit = true
 
 `etw_audit` defaults to `false`. Enabling it requires an administrator account
 or membership in Windows Performance Log Users. See
-[Windows MXC Gateways](/observability/ocsf-events#windows-mxc-gateways) for durable audit output.
+[Windows MXC Gateways](/observability/ocsf-events#windows-mxc-gateways) for where that recipe is maintained.
 
 Follow the [Windows configuration guide](https://github.com/ai-openshell/openshell/blob/windows/docs/how-it-works/gateways/configuration.mdx#mxc)
 for host prerequisites, TLS setup, sandbox creation, and runtime limitations.
@@ -2918,8 +2981,8 @@ listener has no separate naming mode. Keeping the same installation name and
 public HTTPS domain/port preserves the URL when switching between gateway and
 app-listener ingress.
 
-With `[openshell.gateway].service_hostname_format = "hashed"`, application URLs
-and discovery use the same 16-character label as gateway-mediated URLs. The
+When a service hostname uses a hash, application URLs and discovery use the
+same 16-character label as gateway-mediated URLs. The
 label includes the gateway installation name, workspace, sandbox, and service;
 application and gateway origins may still have different domains and ports.
 Use a unique gateway `name` among installations sharing an application domain.
@@ -2982,12 +3045,23 @@ retry, while failed reads still return errors rather than partial snapshots. A
 are generated in memory; supervisor serving does not depend on those hints or
 control-plane availability.
 
-Each gateway caches at most 16 workspace indexes. Each index accounts for up to
+Each workspace index accounts for up to
 `auth.discovery.max_workspace_cache_bytes` (64 MiB by default) across payloads,
 labels, and indexes, including undeployed declarations and referenced supervisor
-authority. Overflow returns `RESOURCE_EXHAUSTED`; increase the budget for larger
-workspaces while allowing memory for concurrent refreshes. Unused workers stop
-after five seconds. Initial hydration continues if a caller times out. Retry
+authority. Overflow within a single workspace returns `RESOURCE_EXHAUSTED`;
+increase the budget for larger workspaces while allowing memory for concurrent
+refreshes. Rather than capping the cache at 16 workspace slots, the gateway
+bounds retained indexes across workspaces to a target budget of
+`16 * auth.discovery.max_workspace_cache_bytes` (1 GiB by default), including
+fixed per-slot overhead (4 KiB plus workspace key length) so empty workspace
+slots cannot accumulate unboundedly. Eviction prefers stopped unreferenced
+slots before active or sleeping workers. If every candidate slot is actively
+referenced, admission may temporarily overshoot the budget rather than failing
+with `"discovery cache busy"`, and eviction retries automatically after each
+refresh, when readers release or cancel their handles, and when idle workers
+stop. Unused
+workers stop after five seconds. Initial hydration continues if a caller times
+out. Retry
 `UNAVAILABLE` while the index becomes ready; a request waits for invalidations
 known when it started, without waiting for later writes to stop.
 Watches recheck
@@ -3129,3 +3203,7 @@ All three values must be positive. Size the watch budgets for the number of cons
 replicas multiplied by their workspace subscriptions, allowing for reconnects.
 Identities sharing a certificate share the per-principal budget. Unary snapshot
 requests and per-workspace tenant quotas retain separate admission budgets.
+
+## Supervisor log history
+
+Sandbox log/event history lives on the owning supervisor. Gateways proxy reads and do not cache that history. Supervisor processes accept `--log-dir` or `OPENSHELL_LOG_DIR` to select one absolute log directory (default `/var/log`) for rotated text/OCSF files and per-sandbox API journals in its `history/` subdirectory. Use `--log-settings` / `OPENSHELL_SUPERVISOR_LOG_SETTINGS` for JSON history quotas, retention, and mirror settings, and `--metrics-bind-address` for an optional Prometheus listener. These are supervisor startup settings, not gateway TOML fields. It applies to dedicated and shared supervisors. An operator-provided persistent mount is required to retain files across container/pod replacement. See [Logs](/observability/logs#supervisor-log-storage) for quotas, errors, and collection limits. Older supervisors can continue using the deprecated gateway ingestion fallback; upgrading to supervisor-owned logs retires that sandbox’s gateway history.

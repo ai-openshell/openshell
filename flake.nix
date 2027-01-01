@@ -223,6 +223,7 @@
           check-protobuf-compatibility = checkProtobufCompatibility;
           build-artifacts-test-archives = artifacts.testArchives;
           build-artifacts-test-images = artifacts.testImages;
+          workload-images = artifacts.workloadImages;
           build-artifacts-helm = artifacts.helm;
           vm-runtime = vmRuntime;
           tmachine = testMachines.package;
@@ -239,6 +240,7 @@
         # Each tmachine environment's boot files, which tmachine builds on
         # demand (`nix build .#tmachine-envs.<environment>`).
         legacyPackages.tmachine-envs = testMachines.environments;
+        legacyPackages.tmachine-select = testMachines.select;
 
         # The tmachine library, for repositories that define their own
         # environments (tests/tmachine/README.md, "Using tmachine from

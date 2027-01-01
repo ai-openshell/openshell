@@ -615,6 +615,7 @@ mod tests {
                     resources: Some(openshell_core::proto::SandboxResources {
                         cpu: "2".into(),
                         memory: "1Gi".into(),
+                        cpu_request: "250m".into(),
                         ..Default::default()
                     }),
                 }),
@@ -640,7 +641,11 @@ mod tests {
         assert_eq!(target.target, 2);
         let spec = target.spec.unwrap();
         assert_eq!(spec.environment["LANG"], "C");
-        assert_eq!(spec.template.unwrap().resources.unwrap().cpu_limit, "2");
+        let resources = spec.template.unwrap().resources.unwrap();
+        assert_eq!(resources.cpu_limit, "2");
+        assert_eq!(resources.cpu_request, "250m");
+        assert_eq!(resources.memory_limit, "1Gi");
+        assert_eq!(resources.memory_request, "");
         template
             .spec
             .as_mut()

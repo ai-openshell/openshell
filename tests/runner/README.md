@@ -18,7 +18,8 @@ nix run .#openshell-test-runner -- run \
   Reuse the result with `run --bundle <dir>`.
 - `run --program <path>` runs a prebuilt [testkit program](../testkit/README.md#test-programs)
   built as a static `*-unknown-linux-musl` binary for the guest architecture.
-  Omit `--package` and filter by name substring instead.
+  The program must support `nextest`. Omit `--package` and filter by name
+  substring instead.
 - `--gateway` selects the registered gateway (default `openshell`). Concurrent
   VMs need distinct `TMACHINE_SSH_PORT` values (default 2222).
 
@@ -32,15 +33,16 @@ In [ci-matrix.yaml](../suites/ci-matrix.yaml):
 1. Reuse a suite or define its `family` and optional `package` under `suites`.
    `test_threads` defaults to 1. `test_timeout` sets seconds per test (default
    120, below the 45-minute run limit). Programs use a fixed 15-minute limit.
-2. Register new installers under `installers`. Add the suite, environment and
-   installer under `rows`. CI runs one job per row.
-3. Check the row appears below. A successful `run --matrix` alone only checks
-   the suite settings, not whether CI schedules that combination.
+2. Register new installers under `installers`. Add the suite, environment,
+   optional ordered `features` and installer under `rows`. CI runs one job per row.
+3. Check the row appears below. For `run --matrix`, pass the row's `--environment`
+   and repeat `--feature` for each addition in order. For an ad hoc run, use
+   `--family` and repeat `--feature` in the order you want.
 
 ```shell
 nix run .#openshell-test-runner -- matrix --file tests/suites/ci-matrix.yaml
 ```
 
 Add `--kubernetes-driver` to include rows that require the standalone
-Kubernetes driver binary, such as `k3s-external-driver`. Branch E2E builds
+Kubernetes driver binary, such as the `external-driver` row. Branch E2E builds
 that binary and includes those rows. The command above omits them by default.

@@ -26,6 +26,22 @@ Use `--gpu` without a count when the template should request the active
 driver's default GPU assignment. Use `--gpu COUNT` when the template needs a
 specific number of GPUs.
 
+`--cpu` and `--memory` set limits; `--cpu-limit` and `--memory-limit` are
+aliases. On Kubernetes, the limit is also the request unless you set
+`--cpu-request` or `--memory-request`, so the scheduler can reserve less than a
+sandbox may use:
+
+```shell
+openshell sandbox template create tb-task \
+  --image registry.example.com/agent:latest \
+  --cpu-request 250m \
+  --cpu-limit 1 \
+  --memory 512Mi
+```
+
+A request cannot exceed its limit. Docker, Podman, and VM drivers ignore
+requests.
+
 For a separate template with driver-specific settings, create it with
 `--driver-config-json`:
 

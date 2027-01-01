@@ -7,8 +7,11 @@
 
 use crate::endpoint::is_loopback_host;
 use async_trait::async_trait;
+use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_sts::operation::assume_role::AssumeRoleError;
 use openshell_core::proto::{
-    ProviderCredentialRefreshRecoveryAction, ProviderCredentialRefreshStrategy,
+    JwtBearerScopePlacement, ProviderCredentialRefreshRecoveryAction,
+    ProviderCredentialRefreshStrategy,
 };
 use openshell_core::time::now_ms as current_time_ms;
 use serde::{Deserialize, Serialize};
@@ -32,6 +35,8 @@ pub struct MintRequest {
     pub strategy: i32,
     pub material: HashMap<String, String>,
     pub token_url: String,
+    pub audience: String,
+    pub scope_placement: i32,
     pub scopes: Vec<String>,
     pub max_lifetime: Option<prost_types::Duration>,
     pub additional_output_keys: HashMap<String, String>,
@@ -90,6 +95,7 @@ where
 enum OAuthGrantKind {
     UserRefreshToken,
     NonInteractive,
+    JwtBearer,
 }
 
 #[derive(Debug)]
@@ -197,9 +203,12 @@ impl From<Status> for RefreshFailure {
 }
 
 #[derive(Debug, Serialize)]
-struct GoogleServiceAccountClaims<'a> {
+struct JwtBearerClaims<'a> {
     iss: &'a str,
-    scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jti: Option<String>,
     aud: &'a str,
     iat: i64,
     exp: i64,
@@ -250,6 +259,7 @@ pub fn refresh_strategy_name(strategy: i32) -> &'static str {
         ProviderCredentialRefreshStrategy::External => "external",
         ProviderCredentialRefreshStrategy::Oauth2RefreshToken => "oauth2_refresh_token",
         ProviderCredentialRefreshStrategy::Oauth2ClientCredentials => "oauth2_client_credentials",
+        ProviderCredentialRefreshStrategy::Oauth2JwtBearer => "oauth2_jwt_bearer",
         ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt => "google_service_account_jwt",
         ProviderCredentialRefreshStrategy::AwsStsAssumeRole => "aws_sts_assume_role",
         ProviderCredentialRefreshStrategy::GithubAppInstallation => "github_app_installation",
@@ -267,7 +277,8 @@ pub fn strategy_secret_material_keys(
             &["refresh_token", "client_secret"]
         }
         ProviderCredentialRefreshStrategy::Oauth2ClientCredentials => &["client_secret"],
-        ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt
+        ProviderCredentialRefreshStrategy::Oauth2JwtBearer
+        | ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt
         | ProviderCredentialRefreshStrategy::GithubAppInstallation => &["private_key"],
         ProviderCredentialRefreshStrategy::AwsStsAssumeRole => {
             &["aws_secret_access_key", "aws_session_token"]
@@ -287,6 +298,7 @@ pub trait TokenMinter: Send + Sync {
 
 struct OAuth2RefreshToken;
 struct OAuth2ClientCredentials;
+struct Oauth2JwtBearer;
 struct GoogleServiceAccountJwt;
 struct AwsStsAssumeRole;
 struct GithubAppInstallation;
@@ -313,6 +325,29 @@ impl TokenMinter for OAuth2ClientCredentials {
 }
 
 #[async_trait]
+impl TokenMinter for Oauth2JwtBearer {
+    async fn mint(&self, state: &MintRequest) -> Result<MintedCredential, RefreshFailure> {
+        if state.audience.trim().is_empty() {
+            return Err(Status::invalid_argument("oauth2_jwt_bearer requires an audience").into());
+        }
+        let placement = JwtBearerScopePlacement::try_from(state.scope_placement)
+            .map_err(|_| Status::invalid_argument("invalid JWT bearer scope placement"))?;
+        let grant = JwtBearerGrant {
+            token_url: &state.token_url,
+            audience: &state.audience,
+            issuer: required_material(&state.material, "issuer")?,
+            subject: Some(required_material(&state.material, "subject")?),
+            key_id: material_value(&state.material, &["key_id"]),
+            scope: state.scopes.join(" "),
+            placement,
+            // Distinguish exchanges even when they occur within the same second.
+            jti: Some(uuid::Uuid::new_v4().to_string()),
+        };
+        mint_jwt_bearer(state, grant).await
+    }
+}
+
+#[async_trait]
 impl TokenMinter for GoogleServiceAccountJwt {
     async fn mint(&self, request: &MintRequest) -> Result<MintedCredential, RefreshFailure> {
         mint_google_service_account_jwt(request).await
@@ -328,13 +363,14 @@ impl TokenMinter for AwsStsAssumeRole {
 
 /// Immutable built-in-only registry. There is deliberately no registration API.
 pub struct BuiltInMinterRegistry {
-    entries: [(&'static str, &'static dyn TokenMinter); 5],
+    entries: [(&'static str, &'static dyn TokenMinter); 6],
 }
 
 static BUILT_IN_MINTERS: BuiltInMinterRegistry = BuiltInMinterRegistry {
     entries: [
         ("oauth2_refresh_token", &OAuth2RefreshToken),
         ("oauth2_client_credentials", &OAuth2ClientCredentials),
+        ("oauth2_jwt_bearer", &Oauth2JwtBearer),
         ("google_service_account_jwt", &GoogleServiceAccountJwt),
         ("aws_sts_assume_role", &AwsStsAssumeRole),
         ("github_app_installation", &GithubAppInstallation),
@@ -418,10 +454,7 @@ async fn mint_oauth2_client_credentials(
 async fn mint_google_service_account_jwt(
     state: &MintRequest,
 ) -> Result<MintedCredential, RefreshFailure> {
-    openshell_crypto::install_jwt_provider();
     let token_url = google_token_url(state);
-    let client_email = required_material(&state.material, "client_email")?;
-    let private_key = required_material(&state.material, "private_key")?;
     let scopes = refresh_scopes(state);
     if scopes.is_empty() {
         return Err(Status::invalid_argument(
@@ -429,41 +462,84 @@ async fn mint_google_service_account_jwt(
         )
         .into());
     }
-    let now_ms = current_time_ms();
-    let now_secs = now_ms / 1000;
-    let lifetime_secs = max_lifetime_seconds(state).min(DEFAULT_MAX_LIFETIME_SECONDS);
-    let subject = material_value(&state.material, &["subject", "sub"]);
-    let claims = GoogleServiceAccountClaims {
-        iss: &client_email,
+    let grant = JwtBearerGrant {
+        token_url: &token_url,
+        audience: &token_url,
+        issuer: required_material(&state.material, "client_email")?,
+        subject: material_value(&state.material, &["subject", "sub"]),
+        key_id: None,
         scope: scopes.join(" "),
-        aud: &token_url,
+        placement: JwtBearerScopePlacement::Jwt,
+        jti: None,
+    };
+    mint_jwt_bearer(state, grant).await
+}
+
+struct JwtBearerGrant<'a> {
+    token_url: &'a str,
+    audience: &'a str,
+    issuer: String,
+    subject: Option<String>,
+    key_id: Option<String>,
+    scope: String,
+    placement: JwtBearerScopePlacement,
+    jti: Option<String>,
+}
+
+async fn mint_jwt_bearer(
+    state: &MintRequest,
+    grant: JwtBearerGrant<'_>,
+) -> Result<MintedCredential, RefreshFailure> {
+    openshell_crypto::install_jwt_provider();
+    let private_key = required_material(&state.material, "private_key")?;
+    let now_secs = current_time_ms() / 1000;
+    let lifetime_secs = max_lifetime_seconds(state).min(DEFAULT_MAX_LIFETIME_SECONDS);
+    let signed_scope = grant.placement == JwtBearerScopePlacement::Jwt;
+    let claims = JwtBearerClaims {
+        iss: &grant.issuer,
+        scope: (signed_scope && !grant.scope.is_empty()).then_some(grant.scope.as_str()),
+        aud: grant.audience,
         iat: now_secs,
         exp: now_secs.saturating_add(lifetime_secs),
-        sub: subject.as_deref(),
+        sub: grant.subject.as_deref(),
+        jti: grant.jti,
     };
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = grant.key_id;
     let assertion = openshell_crypto::jwt::encode(
-        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+        &header,
         &claims,
         &jsonwebtoken::EncodingKey::from_rsa_pem(private_key.as_bytes()).map_err(|_| {
-            Status::invalid_argument("google_service_account_jwt private_key must be RSA PEM")
+            Status::invalid_argument(format!(
+                "{} private_key must be RSA PEM",
+                refresh_strategy_name(state.strategy)
+            ))
         })?,
     )
-    .map_err(|_| Status::internal("sign google service account jwt failed"))?;
+    .map_err(|_| Status::internal("sign JWT bearer assertion failed"))?;
+    let mut form = vec![
+        (
+            "grant_type".to_string(),
+            "urn:ietf:params:oauth:grant-type:jwt-bearer".to_string(),
+        ),
+        ("assertion".to_string(), assertion),
+    ];
+    if !signed_scope && !grant.scope.is_empty() {
+        form.push(("scope".to_string(), grant.scope));
+    }
     let request = TokenRequest {
-        form: vec![
-            (
-                "grant_type".to_string(),
-                "urn:ietf:params:oauth:grant-type:jwt-bearer".to_string(),
-            ),
-            ("assertion".to_string(), assertion),
-        ],
+        form,
         basic_auth: None,
     };
     request_token(
-        &token_url,
+        grant.token_url,
         &request,
         lifetime_secs,
-        OAuthGrantKind::NonInteractive,
+        if state.strategy == ProviderCredentialRefreshStrategy::Oauth2JwtBearer as i32 {
+            OAuthGrantKind::JwtBearer
+        } else {
+            OAuthGrantKind::NonInteractive
+        },
         &state.secret_endpoint_allowlists,
     )
     .await
@@ -496,6 +572,7 @@ async fn mint_aws_sts_assume_role(state: &MintRequest) -> Result<MintedCredentia
     // An optional session token supports temporary source credentials (SSO or a
     // prior AssumeRole); it requires the access/secret pair.
     let session_token = material_value(&state.material, &["aws_session_token"]);
+    let has_session_token = session_token.is_some();
     match (
         material_value(&state.material, &["aws_access_key_id"]),
         material_value(&state.material, &["aws_secret_access_key"]),
@@ -510,7 +587,7 @@ async fn mint_aws_sts_assume_role(state: &MintRequest) -> Result<MintedCredentia
             );
             config_loader = config_loader.credentials_provider(creds);
         }
-        (None, None) if session_token.is_some() => {
+        (None, None) if has_session_token => {
             return Err(Status::invalid_argument(
                 "aws_session_token requires aws_access_key_id and aws_secret_access_key",
             )
@@ -556,7 +633,7 @@ async fn mint_aws_sts_assume_role(state: &MintRequest) -> Result<MintedCredentia
     let resp = req
         .send()
         .await
-        .map_err(|e| Status::internal(format!("STS AssumeRole failed: {e}")))?;
+        .map_err(|error| classify_sts_error(&error, has_session_token))?;
 
     let creds = resp
         .credentials()
@@ -626,7 +703,7 @@ async fn request_token(
     }
     openshell_crypto::tls::ensure_default_provider();
     let mut client = reqwest::Client::builder().timeout(Duration::from_secs(30));
-    if secret_bound {
+    if secret_bound || grant_kind == OAuthGrantKind::JwtBearer {
         client = client.redirect(reqwest::redirect::Policy::none());
     }
     let client = client
@@ -727,9 +804,10 @@ async fn request_token(
     Ok(MintedCredential {
         access_token: token.access_token,
         expires_at_ms: now_ms.saturating_add(lifetime_seconds.saturating_mul(1000)),
-        refresh_token: token
-            .refresh_token
-            .filter(|refresh_token| !refresh_token.trim().is_empty()),
+        // JWT bearer renewal always signs a new assertion with the configured key.
+        refresh_token: token.refresh_token.filter(|refresh_token| {
+            grant_kind != OAuthGrantKind::JwtBearer && !refresh_token.trim().is_empty()
+        }),
         additional_credentials: HashMap::new(),
     })
 }
@@ -861,6 +939,73 @@ fn classify_oauth_token_error(
             "oauth_unrecognized_error",
         ),
     }
+}
+
+fn classify_sts_error(
+    error: &SdkError<AssumeRoleError>,
+    has_session_token: bool,
+) -> RefreshFailure {
+    let (Some(response), Some(service_error)) = (error.raw_response(), error.as_service_error())
+    else {
+        return RefreshFailure::retryable(
+            Status::unavailable(
+                "AWS STS returned no usable response; check that the gateway has AWS credentials and can reach STS",
+            ),
+            "aws_sts_request_failed",
+        );
+    };
+
+    let status = response.status();
+    let (message, failure_code) = match service_error.code() {
+        Some("Throttling" | "ThrottlingException") => {
+            return RefreshFailure::retryable(
+                Status::unavailable("AWS STS throttled the AssumeRole request"),
+                "aws_sts_retryable",
+            );
+        }
+        _ if status.is_server_error() => {
+            return RefreshFailure::retryable(
+                Status::unavailable(format!("AWS STS returned HTTP {status}")),
+                "aws_sts_retryable",
+            );
+        }
+        Some("AccessDenied") => (
+            "AWS STS denied AssumeRole; check the role ARN, the role's trust policy, the external ID, and the source identity's permissions",
+            "aws_sts_access_denied",
+        ),
+        Some("InvalidClientTokenId" | "SignatureDoesNotMatch") => (
+            "AWS STS rejected the source credentials; check the access key, the secret key, and the gateway clock",
+            "aws_sts_invalid_source_credentials",
+        ),
+        Some("ExpiredToken" | "ExpiredTokenException") if has_session_token => (
+            "The configured AWS session token has expired; configure new source credentials",
+            "aws_sts_source_credentials_expired",
+        ),
+        // The gateway's own credentials are loaded again on the next attempt.
+        Some("ExpiredToken" | "ExpiredTokenException") => {
+            return RefreshFailure::retryable(
+                Status::unavailable("The gateway's AWS credentials have expired"),
+                "aws_sts_source_credentials_expired",
+            );
+        }
+        Some("ValidationError") => (
+            "AWS STS rejected the AssumeRole parameters; check the role ARN, session name, external ID, and maximum lifetime",
+            "aws_sts_invalid_request",
+        ),
+        Some("RegionDisabledException") => (
+            "AWS STS is not activated in the configured region",
+            "aws_sts_region_disabled",
+        ),
+        _ => {
+            return RefreshFailure::investigate(
+                Status::failed_precondition(format!(
+                    "AWS STS returned HTTP {status} with an unrecognized error"
+                )),
+                "aws_sts_unrecognized_error",
+            );
+        }
+    };
+    RefreshFailure::fix_configuration(Status::failed_precondition(message), failure_code)
 }
 
 /// Validates the OAuth client authentication and `resource` material.
@@ -1020,6 +1165,7 @@ pub fn effective_token_endpoint(request: &MintRequest) -> Result<String, Status>
     {
         ProviderCredentialRefreshStrategy::Oauth2RefreshToken
         | ProviderCredentialRefreshStrategy::Oauth2ClientCredentials => oauth2_token_url(request),
+        ProviderCredentialRefreshStrategy::Oauth2JwtBearer => Ok(request.token_url.clone()),
         ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt => Ok(google_token_url(request)),
         ProviderCredentialRefreshStrategy::GithubAppInstallation => {
             github_app::installation_url(&request.token_url, &request.material)
@@ -1120,13 +1266,14 @@ mod tests {
     }
 
     #[test]
-    fn built_in_registry_contains_exactly_five_canonical_strategies() {
+    fn built_in_registry_contains_canonical_strategies() {
         let registry = built_in_minters();
         assert_eq!(
             registry.strategy_names().collect::<Vec<_>>(),
             [
                 "oauth2_refresh_token",
                 "oauth2_client_credentials",
+                "oauth2_jwt_bearer",
                 "google_service_account_jwt",
                 "aws_sts_assume_role",
                 "github_app_installation",
@@ -1135,6 +1282,7 @@ mod tests {
         for strategy in [
             ProviderCredentialRefreshStrategy::Oauth2RefreshToken,
             ProviderCredentialRefreshStrategy::Oauth2ClientCredentials,
+            ProviderCredentialRefreshStrategy::Oauth2JwtBearer,
             ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt,
             ProviderCredentialRefreshStrategy::AwsStsAssumeRole,
             ProviderCredentialRefreshStrategy::GithubAppInstallation,
@@ -1514,6 +1662,8 @@ mod tests {
                 ),
                 ("sts_endpoint_url".to_string(), mock_server.uri()),
             ]),
+            audience: String::new(),
+            scope_placement: 0,
             token_url: String::new(),
             scopes: Vec::new(),
             max_lifetime: Some(proto_duration(3600)),
@@ -1543,6 +1693,99 @@ mod tests {
         assert!(minted.expires_at_ms <= current_time_ms().saturating_add(3_600_000));
     }
 
+    async fn aws_sts_failure(
+        http_status: u16,
+        aws_code: &str,
+        session_token: Option<&str>,
+    ) -> RefreshFailure {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(http_status).set_body_string(format!(
+                "<ErrorResponse><Error><Code>{aws_code}</Code><Message>upstream detail</Message></Error></ErrorResponse>"
+            )))
+            .mount(&mock_server)
+            .await;
+        let mut material = HashMap::from(
+            [
+                ("role_arn", "arn:aws:iam::123456789012:role/TestRole"),
+                ("aws_access_key_id", "AKIATESTKEY"),
+                ("aws_secret_access_key", "TestSecretKey"),
+                ("sts_endpoint_url", &mock_server.uri()),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+        if let Some(token) = session_token {
+            material.insert("aws_session_token".to_string(), token.to_string());
+        }
+        let request = MintRequest {
+            strategy: ProviderCredentialRefreshStrategy::AwsStsAssumeRole as i32,
+            material,
+            ..Default::default()
+        };
+        mint_credential(&request).await.err().unwrap()
+    }
+
+    #[tokio::test]
+    async fn aws_sts_errors_map_to_recovery_actions() {
+        use ProviderCredentialRefreshRecoveryAction::{FixConfiguration, Investigate, Retry};
+
+        for (http_status, aws_code, recovery_action, failure_code) in [
+            (
+                403,
+                "AccessDenied",
+                FixConfiguration,
+                "aws_sts_access_denied",
+            ),
+            (
+                403,
+                "InvalidClientTokenId",
+                FixConfiguration,
+                "aws_sts_invalid_source_credentials",
+            ),
+            (
+                400,
+                "ValidationError",
+                FixConfiguration,
+                "aws_sts_invalid_request",
+            ),
+            (
+                403,
+                "RegionDisabledException",
+                FixConfiguration,
+                "aws_sts_region_disabled",
+            ),
+            (400, "Throttling", Retry, "aws_sts_retryable"),
+            (503, "ServiceUnavailable", Retry, "aws_sts_retryable"),
+            (
+                400,
+                "SomethingNew",
+                Investigate,
+                "aws_sts_unrecognized_error",
+            ),
+        ] {
+            let failure = aws_sts_failure(http_status, aws_code, None).await;
+
+            assert_eq!(failure.recovery_action, recovery_action, "{aws_code}");
+            assert_eq!(failure.failure_code, failure_code, "{aws_code}");
+            assert!(!failure.status.message().contains("upstream detail"));
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_aws_credentials_need_a_fix_only_when_configured() {
+        let configured = aws_sts_failure(403, "ExpiredToken", Some("SourceSessionToken")).await;
+        assert_eq!(
+            configured.recovery_action,
+            ProviderCredentialRefreshRecoveryAction::FixConfiguration
+        );
+
+        let ambient = aws_sts_failure(403, "ExpiredToken", None).await;
+        assert_eq!(
+            ambient.recovery_action,
+            ProviderCredentialRefreshRecoveryAction::Retry
+        );
+    }
+
     #[tokio::test]
     async fn aws_sts_mint_rejects_partial_source_credentials() {
         let state = MintRequest {
@@ -1562,6 +1805,8 @@ mod tests {
                 ),
                 ("aws_access_key_id".to_string(), "AKIATESTKEY".to_string()),
             ]),
+            audience: String::new(),
+            scope_placement: 0,
             token_url: String::new(),
             scopes: Vec::new(),
             max_lifetime: Some(proto_duration(3600)),
@@ -1626,6 +1871,8 @@ mod tests {
                 ),
                 ("sts_endpoint_url".to_string(), mock_server.uri()),
             ]),
+            audience: String::new(),
+            scope_placement: 0,
             token_url: String::new(),
             scopes: Vec::new(),
             max_lifetime: Some(proto_duration(3600)),
@@ -1656,6 +1903,8 @@ mod tests {
                     "SourceSessionToken".to_string(),
                 ),
             ]),
+            audience: String::new(),
+            scope_placement: 0,
             token_url: String::new(),
             scopes: Vec::new(),
             max_lifetime: Some(proto_duration(3600)),
@@ -1962,6 +2211,120 @@ mod tests {
         assert_eq!(minted.access_token, "minted-drive-token");
         assert!(minted.expires_at_ms >= before.saturating_add(1_800_000));
         assert!(minted.expires_at_ms <= current_time_ms().saturating_add(1_800_000));
+        let requests = mock_server.received_requests().await.unwrap();
+        let (form, jwt) = verified_grant(&requests[0], &request.token_url);
+        assert!(!form.contains_key("scope"));
+        assert_eq!(jwt.claims["iss"], request.material["client_email"]);
+        assert_eq!(jwt.claims["scope"], request.scopes[0]);
+        assert!(jwt.claims.get("sub").is_none());
+        assert!(jwt.claims.get("jti").is_none());
+        assert!(jwt.header.kid.is_none());
+    }
+
+    fn verified_grant(
+        request: &wiremock::Request,
+        audience: &str,
+    ) -> (
+        HashMap<String, String>,
+        jsonwebtoken::TokenData<serde_json::Value>,
+    ) {
+        let form: HashMap<_, _> = url::form_urlencoded::parse(&request.body)
+            .into_owned()
+            .collect();
+        assert_eq!(
+            form["grant_type"],
+            "urn:ietf:params:oauth:grant-type:jwt-bearer"
+        );
+        let public = openshell_crypto::pki::KeyPair::from_pem(TEST_RSA_PRIVATE_KEY)
+            .unwrap()
+            .public_key_pem();
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+        validation.set_audience(&[audience]);
+        let jwt = openshell_crypto::jwt::decode::<serde_json::Value>(
+            &form["assertion"],
+            &jsonwebtoken::DecodingKey::from_rsa_pem(public.as_bytes()).unwrap(),
+            &validation,
+        )
+        .unwrap();
+        assert_eq!(jwt.claims["aud"], audience);
+        (form, jwt)
+    }
+
+    #[tokio::test]
+    async fn jwt_bearer_signs_each_grant_and_places_scopes_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "token", "expires_in": 1800, "refresh_token": "unused"
+            })))
+            .mount(&server)
+            .await;
+        let mut request = MintRequest {
+            strategy: ProviderCredentialRefreshStrategy::Oauth2JwtBearer as i32,
+            material: HashMap::from([
+                ("issuer".into(), "service".into()),
+                ("subject".into(), "user".into()),
+                ("private_key".into(), TEST_RSA_PRIVATE_KEY.into()),
+                ("key_id".into(), "key-1".into()),
+            ]),
+            token_url: format!("{}/token", server.uri()),
+            audience: "urn:example:auth".into(),
+            scopes: vec!["read".into(), "write".into()],
+            ..Default::default()
+        };
+        let mut ids = std::collections::HashSet::new();
+        for placement in [
+            JwtBearerScopePlacement::Unspecified,
+            JwtBearerScopePlacement::Form,
+            JwtBearerScopePlacement::Jwt,
+        ] {
+            request.scope_placement = placement as i32;
+            assert!(
+                mint_credential(&request)
+                    .await
+                    .unwrap()
+                    .refresh_token
+                    .is_none()
+            );
+            let requests = server.received_requests().await.unwrap();
+            let (form, jwt) = verified_grant(requests.last().unwrap(), &request.audience);
+            assert_eq!(jwt.header.kid.as_deref(), Some("key-1"));
+            assert_eq!(jwt.claims["iss"], "service");
+            assert_eq!(jwt.claims["sub"], "user");
+            assert!(ids.insert(jwt.claims["jti"].as_str().unwrap().to_owned()));
+            if placement == JwtBearerScopePlacement::Jwt {
+                assert_eq!(jwt.claims["scope"], "read write");
+                assert!(!form.contains_key("scope"));
+            } else {
+                assert!(jwt.claims.get("scope").is_none());
+                assert_eq!(form["scope"], "read write");
+            }
+        }
+        request.scopes.clear();
+        request.material.remove("key_id");
+        mint_credential(&request).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let (form, jwt) = verified_grant(requests.last().unwrap(), &request.audience);
+        assert!(jwt.header.kid.is_none());
+        assert!(jwt.claims.get("scope").is_none());
+        assert!(!form.contains_key("scope"));
+        let redirect = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("Location", request.token_url.as_str()),
+            )
+            .expect(1)
+            .mount(&redirect)
+            .await;
+        let original = std::mem::replace(&mut request.token_url, redirect.uri());
+        assert!(mint_credential(&request).await.is_err());
+        request.token_url = original;
+        request
+            .material
+            .insert("private_key".into(), "invalid".into());
+        assert!(mint_credential(&request).await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
     }
 
     pub(super) const TEST_RSA_PRIVATE_KEY: &str = r"-----BEGIN PRIVATE KEY-----

@@ -3,7 +3,7 @@
 //! What the app-listener installers publish, and the cluster state both
 //! app-listener suites read.
 //!
-//! The tmachine `k3s-app-listener*` installers publish:
+//! The tmachine `app-listener` and `listener-pool` features publish:
 //!
 //! | Variable | Meaning |
 //! |---|---|

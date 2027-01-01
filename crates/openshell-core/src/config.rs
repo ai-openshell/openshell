@@ -376,6 +376,10 @@ pub struct Config {
     /// Whether supervisors poll for configuration or receive it over their session.
     pub config_delivery_mode: ConfigDeliveryMode,
 
+    /// Stable membership interval before autoscaling permits scale-in, in seconds.
+    /// Applies to gateway and shared supervisor membership; zero skips the timed wait.
+    pub membership_settle_secs: u32,
+
     /// TLS configuration.  When `None`, the server listens on plaintext HTTP.
     pub tls: Option<TlsConfig>,
 
@@ -438,6 +442,13 @@ pub struct Config {
     /// runs or waits on in `PostgreSQL` at once. `SQLite` has no lock pool and
     /// ignores it.
     pub database_lock_max_connections: Option<u32>,
+
+    /// How often, in seconds, the gateway re-reads the `PostgreSQL`
+    /// `sslrootcert` file and applies a changed CA bundle to new connections.
+    ///
+    /// `None` keeps the CA bundle loaded by the first connection until the
+    /// gateway restarts.
+    pub database_tls_reload_interval_seconds: Option<u64>,
 
     /// Explicit compute driver configured for the gateway.
     /// `None` enables runtime auto-detection.
@@ -539,10 +550,10 @@ pub struct ServiceRoutingConfig {
     /// Format used for newly generated service hostnames.
     ///
     /// `Readable` (the default) generates
-    /// `<workspace>--<sandbox>[--<service>]` hostnames. `Hashed` generates a
+    /// `<workspace>--<sandbox>[--<service>]` hostnames when the label fits. `Hashed` always generates a
     /// stable, one-label opaque hash derived from the gateway installation
     /// name plus the workspace, sandbox, and service — see
-    /// [`Config::service_routing_discriminator`].
+    /// [`Config::service_hostname`].
     pub service_hostname_format: ServiceHostnameFormat,
 }
 
@@ -550,7 +561,7 @@ pub struct ServiceRoutingConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceHostnameFormat {
-    /// Readable `<workspace>--<sandbox>[--<service>]` hostnames.
+    /// Readable hostnames with hashed fallback when the label exceeds 63 bytes.
     #[default]
     Readable,
     /// Opaque one-label hashed hostnames, discriminated by the gateway
@@ -1395,6 +1406,7 @@ impl Config {
             log_level: default_log_level(),
             policy_validation_failure_mode: PolicyValidationFailureMode::default(),
             config_delivery_mode: ConfigDeliveryMode::default(),
+            membership_settle_secs: 30,
             tls,
             oidc: None,
             auth: GatewayAuthConfig::default(),
@@ -1410,6 +1422,7 @@ impl Config {
             database_auth: DatabaseAuthMode::default(),
             database_max_connections: None,
             database_lock_max_connections: None,
+            database_tls_reload_interval_seconds: None,
             compute_driver: None,
             compute_driver_endpoints: BTreeMap::new(),
             credential_drivers: Vec::new(),
@@ -1502,6 +1515,16 @@ impl Config {
         max_connections: Option<u32>,
     ) -> Self {
         self.database_lock_max_connections = max_connections;
+        self
+    }
+
+    /// Create a new configuration that re-reads the `PostgreSQL` CA bundle
+    /// every `seconds`.
+    ///
+    /// `None` disables the reload.
+    #[must_use]
+    pub const fn with_database_tls_reload_interval_seconds(mut self, seconds: Option<u64>) -> Self {
+        self.database_tls_reload_interval_seconds = seconds;
         self
     }
 
@@ -1619,30 +1642,20 @@ impl Config {
     ///
     /// [`ServiceHostnameFormat::Hashed`] derives its discriminator from the
     /// gateway installation name ([`Config::name`]); see
-    /// [`Self::service_routing_discriminator`].
+    /// [`Self::service_hostname`].
     #[must_use]
     pub fn with_service_hostname_format(mut self, format: ServiceHostnameFormat) -> Self {
         self.service_routing.service_hostname_format = format;
         self
     }
 
-    /// The discriminator hashed into exposed-service hostnames when
-    /// [`ServiceHostnameFormat::Hashed`] is selected: the gateway
-    /// installation name.
-    ///
-    /// Returns `None` while readable hostnames are in use, in which case no
-    /// hashed service hosts exist. The name is an operator- or
-    /// platform-assigned value; it must be unique among all gateways sharing
-    /// the service base domain, an operational contract enforced by the
-    /// deploying platform rather than the gateway itself. Renaming the
-    /// installation changes every minted hostname.
-    ///
-    /// Unrelated to [`GatewayJwtConfig::gateway_id`], which carries security
-    /// and Kubernetes-ownership semantics.
+    /// Hostname policy for both ingress paths. Hashes use the installation name.
     #[must_use]
-    pub fn service_routing_discriminator(&self) -> Option<&str> {
-        (self.service_routing.service_hostname_format == ServiceHostnameFormat::Hashed)
-            .then_some(self.name.as_str())
+    pub fn service_hostname(&self) -> crate::app_listener::ServiceHostname<'_> {
+        crate::app_listener::ServiceHostname {
+            gateway_name: &self.name,
+            format: self.service_routing.service_hostname_format,
+        }
     }
 
     /// Enable gateway-mediated application routing independently of app listeners.
@@ -2315,7 +2328,10 @@ mod tests {
             cfg.service_routing.service_hostname_format,
             ServiceHostnameFormat::Readable
         );
-        assert_eq!(cfg.service_routing_discriminator(), None);
+        assert_eq!(
+            cfg.service_hostname().hash_label("default", "demo", "web"),
+            None
+        );
         cfg.service_routing
             .validate("any name")
             .expect("readable is valid");
@@ -2326,7 +2342,7 @@ mod tests {
         let cfg = Config::new(None)
             .with_name("gateway-west")
             .with_service_hostname_format(ServiceHostnameFormat::Hashed);
-        assert_eq!(cfg.service_routing_discriminator(), Some("gateway-west"));
+        assert_eq!(cfg.service_hostname().gateway_name, "gateway-west");
         cfg.service_routing
             .validate("gateway-west")
             .expect("DNS-label installation name is valid");

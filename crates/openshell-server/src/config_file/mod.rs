@@ -112,6 +112,11 @@ pub struct GatewayFileSection {
     #[serde(default)]
     pub log_level: Option<String>,
 
+    /// Stable gateway and supervisor membership interval before scale-in.
+    /// Omit for 30 seconds; zero skips only the timed settling wait.
+    #[serde(default)]
+    pub membership_settle_secs: Option<u32>,
+
     // ── Database ─────────────────────────────────────────────────────────
     /// Explicit identity source; connection URL stays environment-only.
     #[serde(default)]
@@ -138,6 +143,12 @@ pub struct GatewayFileSection {
     /// the default of 4; `SQLite` has no lock pool and ignores it.
     #[serde(default)]
     pub database_lock_max_connections: Option<u32>,
+
+    /// Re-read the Postgres `sslrootcert` file every this many seconds and
+    /// apply a changed CA bundle to new connections. Omit to keep the bundle
+    /// loaded by the first connection until the gateway restarts.
+    #[serde(default)]
+    pub database_tls_reload_interval_seconds: Option<u64>,
 
     // ── Drivers ──────────────────────────────────────────────────────────
     /// Explicit compute driver selection. `None` enables auto-detection.
@@ -1896,6 +1907,12 @@ fn validate_shape(file: &ConfigFile) -> Result<(), ConfigFileError> {
             message: "must be greater than zero; omit the key to use the built-in default",
         });
     }
+    if file.openshell.gateway.database_tls_reload_interval_seconds == Some(0) {
+        return Err(ConfigFileError::InvalidValue {
+            field: "openshell.gateway.database_tls_reload_interval_seconds",
+            message: "must be greater than zero; omit the key to disable the reload",
+        });
+    }
     if file
         .openshell
         .gateway
@@ -3390,6 +3407,29 @@ config_delivery_mode = "enabled"
     }
 
     #[test]
+    fn parses_membership_settle_secs_and_rejects_invalid_values() {
+        for seconds in [0, 5, 30, 90] {
+            let tmp = write_tmp(&format!(
+                "[openshell.gateway]\nmembership_settle_secs = {seconds}\n"
+            ));
+            assert_eq!(
+                load(tmp.path())
+                    .unwrap()
+                    .openshell
+                    .gateway
+                    .membership_settle_secs,
+                Some(seconds)
+            );
+        }
+        for invalid in ["-1", "1.5", "4294967296", "\"5\""] {
+            let tmp = write_tmp(&format!(
+                "[openshell.gateway]\nmembership_settle_secs = {invalid}\n"
+            ));
+            assert!(load(tmp.path()).is_err(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
     fn parses_gateway_auth_config() {
         let toml = r"
 [openshell.gateway.auth]
@@ -3913,6 +3953,37 @@ database_lock_max_connections = 0
             err,
             ConfigFileError::InvalidValue {
                 field: "openshell.gateway.database_lock_max_connections",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_database_tls_reload_interval_seconds() {
+        let toml = r"
+[openshell.gateway]
+database_tls_reload_interval_seconds = 60
+";
+        let tmp = write_tmp(toml);
+        let file = load(tmp.path()).expect("a positive reload interval parses");
+        assert_eq!(
+            file.openshell.gateway.database_tls_reload_interval_seconds,
+            Some(60)
+        );
+    }
+
+    #[test]
+    fn rejects_zero_database_tls_reload_interval_seconds() {
+        let toml = r"
+[openshell.gateway]
+database_tls_reload_interval_seconds = 0
+";
+        let tmp = write_tmp(toml);
+        let err = load(tmp.path()).expect_err("a zero reload interval must be rejected");
+        assert!(matches!(
+            err,
+            ConfigFileError::InvalidValue {
+                field: "openshell.gateway.database_tls_reload_interval_seconds",
                 ..
             }
         ));

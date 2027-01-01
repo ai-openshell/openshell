@@ -16,13 +16,20 @@ pub struct Config {
 
 #[derive(Clone, Deserialize)]
 pub struct Environment {
-    /// Also names the flake attribute `tmachine-envs.<name>` that builds
-    /// the environment's boot files (see [`crate::EnvironmentDisk`]).
+    /// Declared environment name, independent of requested features.
     pub name: String,
+    #[serde(default)]
+    pub features: Vec<String>,
     /// Optional install-time Ansible hook for environment fixtures built from
     /// the commit under test (e.g., `middleware-http-hooks`).
     #[serde(default)]
     pub install: Option<Playbooks>,
+    /// Host-built archives and overrides used by the installer's playbooks.
+    #[serde(default)]
+    pub images: Option<Playbooks>,
+    /// Complete hooks composed by Nix for installers that opt in.
+    #[serde(default)]
+    pub deployments: BTreeMap<String, Playbooks>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -37,8 +44,88 @@ pub struct Playbooks {
 #[derive(Clone, Deserialize)]
 pub struct Installer {
     pub name: String,
+    /// Explicit binding, independent of the caller-visible installer name.
+    pub deployment: Option<String>,
     #[serde(flatten)]
     pub hook: Playbooks,
+}
+
+impl Installer {
+    pub fn hooks<'a>(
+        &'a self,
+        env: &'a Environment,
+    ) -> impl Iterator<Item = &'a Playbooks> + Clone {
+        let hook = self
+            .deployment
+            .as_ref()
+            .and_then(|key| env.deployments.get(key))
+            .unwrap_or(&self.hook);
+        // Fixture hooks also run under `none`, which has no installer playbooks.
+        let images = env.images.as_ref().filter(|_| !hook.playbooks.is_empty());
+        env.install.iter().chain(images).chain([hook])
+    }
+}
+
+#[test]
+fn fixture_setup_is_independent_of_image_loading() {
+    let env: Environment = serde_json::from_value(serde_json::json!({
+        "name": "docker",
+        "install": {"playbooks": ["boot.yaml"], "inputs": {"fixture": "fixture.txt"}},
+        "images": {"playbooks": [], "inputs": {"image": "missing.tar"}},
+        "deployments": {"openshell-k3s": {"playbooks": ["deploy.yaml"], "inputs": {"values": "ha.yaml"}}}
+    }))
+    .unwrap();
+    let mut installer: Installer = serde_json::from_value(serde_json::json!({
+        "name": "none", "playbooks": []
+    }))
+    .unwrap();
+    let inputs = |installer: &Installer| {
+        installer
+            .hooks(&env)
+            .flat_map(|hook| hook.inputs.keys().cloned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(inputs(&installer), ["fixture"]);
+    assert_eq!(
+        installer.hooks(&env).next().unwrap().playbooks,
+        [PathBuf::from("boot.yaml")]
+    );
+    installer.name = "binaries".into();
+    installer.hook.playbooks.push("gateway.yaml".into());
+    installer
+        .hook
+        .inputs
+        .insert("binary".into(), "gateway".into());
+    assert_eq!(inputs(&installer), ["fixture", "image", "binary"]);
+}
+
+#[test]
+fn only_the_installer_bound_to_a_deployment_uses_its_hook() {
+    let env: Environment = serde_json::from_value(serde_json::json!({
+        "name": "ubuntu-k3s",
+        "images": {"playbooks": ["images.yaml"]},
+        "deployments": {"openshell-k3s": {"playbooks": ["deploy.yaml"]}}
+    }))
+    .unwrap();
+    let playbooks = |value| {
+        let installer: Installer = serde_json::from_value(value).unwrap();
+        installer
+            .hooks(&env)
+            .flat_map(|hook| hook.playbooks.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        playbooks(serde_json::json!({"name": "k3s", "playbooks": ["custom.yaml"]})),
+        [PathBuf::from("images.yaml"), PathBuf::from("custom.yaml")]
+    );
+    // Eligibility for image loading follows the selected hook, even when
+    // the installer's default hook has no playbooks.
+    assert_eq!(
+        playbooks(
+            serde_json::json!({"name": "k3s", "deployment": "openshell-k3s", "playbooks": []})
+        ),
+        [PathBuf::from("images.yaml"), PathBuf::from("deploy.yaml")]
+    );
 }
 
 #[derive(Clone, Deserialize)]

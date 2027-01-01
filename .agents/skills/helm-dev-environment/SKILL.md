@@ -92,7 +92,7 @@ four shared hosts, scales gateways from one to two to three, and verifies that
 each gateway receives established sessions. It rolls the gateway Deployment
 with active local and peer relays, checks that terminating gateways wait for
 those streams, and verifies unchanged workload PIDs and data-plane Pod UIDs.
-It runs in the E2E matrix on the `k3s-session-migration` tmachine installer,
+The E2E matrix pairs `k3s` with `ubuntu-k3s+postgres+session-migration`,
 which provides the external PostgreSQL fixture.
 
 ### Gateway metrics
@@ -138,12 +138,12 @@ and the listener uses the IP address from `--runtime-listen`. Set
 Build the gateway, supervisor, and sandbox images from the same branch so all
 three support the routed runtime connection and the assignment stream.
 `workspace` is reserved and rejected.
-Omit the field to disable it. The `k3s-shared-supervisor` installer
+Omit the field to disable it. The `shared-supervisor` feature
 (`ci/values-supervisor.yaml`) runs the `drivers/kubernetes` `shared-supervisor`
 package: sandbox instances on the one supervisor keep their own credentials,
 policy and routes.
 
-The `k3s-additional-ca-shared` installer runs additional destination CA
+The `additional-ca` and `shared-supervisor` combination runs additional destination CA
 coverage against the same one-member pool. Run the
 `drivers/kubernetes/additional-ca` and `features/additional-ca` suites with
 that installer to check delivery through launch material and destination trust.
@@ -152,8 +152,8 @@ on that installer to verify CA retirement after gateway restart and sandbox
 stop/start, requiring an upstream TLS `unknown_ca` alert rather than only a failed
 fetch, then restores the release's CA configuration.
 
-The `k3s-spire` installer stages pinned SPIRE charts
-(`ci/values-spire-broker-stack.yaml`) and the `openshell.gateway.spiffe_broker`
+The `spire` feature on `ubuntu-k3s` stages pinned SPIRE charts
+(`ci/values-spire-broker-stack.yaml`). The `spire` feature applies the `openshell.gateway.spiffe_broker`
 overlay (`ci/values-supervisor-spiffe.yaml`) over TLS, using Sandbox CR UID
 registrations and enforced Kubernetes authorization. Two suites run on it. The
 `drivers/kubernetes` `spire` package checks provider exchange under each
@@ -170,27 +170,32 @@ bearer.
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite drivers/kubernetes/spire \
-  --environment ubuntu-k3s --installer k3s-spire
+  --environment ubuntu-k3s --feature spire --installer k3s
 
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-spire \
-  --environment ubuntu-k3s --installer k3s-spire
+  --environment ubuntu-k3s --feature spire --installer k3s
 ```
+
+Run the same `drivers/kubernetes/spire` suite with `--environment ubuntu-k3s --feature spire-dedicated --installer k3s`
+to check dedicated supervisors with `provider_spiffe_identity_source: gateway`
+(`ci/values-dedicated-spiffe.yaml`). Both installers exercise client credentials
+and token exchange.
 
 The cluster-scoped `server_spiffe_id_prefix` accepts the concrete node
 identities, and a node alias distributes Sandbox registrations to all eligible
 agents. Exact-ID mode remains available for a fixed endpoint. The installed
 SPIRE version and operator must expose the experimental Broker API.
 
-The destructive `kubernetes-shared-supervisor-node` package (installer
-`k3s-shared-supervisor-node`, `ci/values-supervisor-node.yaml`) covers
+The destructive `kubernetes-shared-supervisor-node` package (feature
+`supervisor-per-node`, `ci/values-supervisor-node.yaml`) covers
 `supervisor_topology: node`. It needs two nodes or more, so CI skips it until
 the tmachine k3s environments run several nodes (#6249).
 
 ### Shared supervisor high availability
 
-The destructive `kubernetes-spire-node-local` package (installer
-`k3s-spire-node-local`) validates direct node-local Broker TCP routing. The
+The destructive `kubernetes-spire-node-local` package (features
+`spire-node-local, postgres`) validates direct node-local Broker TCP routing. The
 chart injects `OPENSHELL_NODE_IP` from `status.hostIP` for
 `spiffe_broker.node_local_port`; it creates no Broker Service. The installer
 uses an external PostgreSQL fixture and a gateway Deployment; the test moves
@@ -235,15 +240,15 @@ and in-memory state:
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-shared-supervisor \
-  --environment ubuntu-k3s --installer k3s-shared-supervisor-ha
+  --environment ubuntu-k3s --feature postgres --feature ha-shared --installer k3s
 ```
 
 The rendered gateway configuration and supervisor Pod template do not
 depend on `supervisor.replicas`; `deploy/helm/test-supervisor-pool-scaling.sh`
 (part of `mise run helm:test`) renders a pool at 1, 2, and 3 replicas and
 fails if anything but the replica count differs. The destructive
-`kubernetes-shared-supervisor-scaling` suite (installer
-`k3s-shared-supervisor-scaling`) starts from a one-member pool
+`kubernetes-shared-supervisor-scaling` suite (feature
+`supervisor-scaling`) starts from a one-member pool
 (`ci/values-supervisor-ha-scaling.yaml`), then runs `helm upgrade
 --reuse-values --set supervisor.replicas=2` and back to 1 against the chart
 the installer used (`OPENSHELL_TEST_KUBE_CHART`), probing exec and
@@ -330,8 +335,9 @@ by replacing dedicated Pods; a container restart keeps the old Pod configuration
 and discovery withholds endpoints whose port differs from the current gateway.
 Exercise three sandboxes with distinct service responses through the proxy;
 withdraw one service and verify the other sandboxes remain reachable. The
-`features/service-router-envoy` suite runs against both the shared and dedicated
-tmachine installers. Both install the pinned Envoy Gateway fixture with an
+`features/service-router-envoy` suite pairs `envoy-shared` or `envoy` with
+`app-listener-tls`, then selects `config-push` and `service-router-envoy`
+in that order. Both rows deploy the pinned Envoy Gateway fixture with an
 internal ClusterIP data plane. The suite checks direct-router traffic and the
 chart-created Gateway/TLSRoute path using the same routing and withdrawal
 assertions. A local run needs the fixture's `eg` GatewayClass, chart-owned
@@ -516,6 +522,137 @@ Some add-ons can be enabled by uncommenting values in `skaffold.yaml`, but prefe
 the dedicated Skaffold profiles when they exist. Profiles avoid leaving local
 manual edits in the worktree.
 
+### KEDA and Prometheus autoscaling
+
+Use a separate cluster to exercise gateway and shared supervisor autoscaling.
+The example uses a distinct name and port so it does not reuse another
+worktree's cluster.
+
+```shell
+export HELM_K3S_CLUSTER_NAME=openshell-keda-dev
+export HELM_K3S_LB_HOST_PORT=18080
+mise run helm:k3s:create
+mise run helm:k3s:autoscaling:install
+export KUBECONFIG="$PWD/kubeconfig"
+```
+
+The install task always selects this cluster's explicit `k3d-<name>` context.
+It verifies that k3s's Metrics Server is available, installs KEDA chart 2.21.1
+and Prometheus chart 31.2.0, and waits for the KEDA CRD. Prometheus uses a 2Gi local PVC and
+six-hour retention. It scrapes each gateway and supervisor metrics port every
+15 seconds, preserving `namespace`, `pod`, and `openshell_release` labels.
+It collects container CPU/memory through kubelet/cAdvisor. Capacity scaling uses
+OpenShell membership metrics; kube-state-metrics is disabled. Node Exporter is disabled. A local
+NetworkPolicy allows this Prometheus release to scrape supervisor port 9090.
+
+Deploy the disposable PostgreSQL fixture, then matching branch images with the
+autoscaling profile. These commands use the `openshell` release and namespace,
+which the profile and fixture expect.
+
+```shell
+kubectl --context k3d-openshell-keda-dev -n openshell apply \
+  -f tests/support/kube/fixtures/postgres.yaml
+kubectl --context k3d-openshell-keda-dev -n openshell rollout status \
+  deployment/openshell-e2e-postgres --timeout=120s
+cd deploy/helm/openshell
+skaffold run -p shared-supervisor-autoscaling
+cd ../../..
+mise run helm:k3s:autoscaling:status
+```
+
+The profile enables TLS, two to four gateways, and two to six shared supervisors.
+Its small test limits are four sandbox slots per supervisor and two supervisors
+per gateway. Each deployment has CPU, absolute memory, and 75% capacity triggers.
+KEDA creates the HPAs; do not install another HPA or manually scale these
+Deployments during the test. Use `helm:k3s:forward` and the mTLS client setup in
+this skill to access the gateway.
+
+For gateway-only resource KEDA with shared supervisors, set
+`autoscaling.targetCapacityUtilizationPercentage: null` and
+`supervisor.autoscaling.enabled: false`. Dedicated supervisors automatically
+omit the capacity trigger. Node supervisor DaemonSets support gateway KEDA too.
+Dedicated and node supervisors receive no autoscaler;
+dedicated lifecycle stays gateway-managed and DaemonSets follow eligible nodes.
+The dedicated gateway guard must query gateway membership without any
+shared-pool series. Shared topologies retain the pool ownership and capacity
+guard even without a capacity trigger. Gateway capacity scaling defaults to
+75% for shared supervisors, as in the shared test profile above.
+
+The resource-only fallback selects `provider: hpa` in both autoscaling blocks.
+It supports the same CPU and absolute memory targets without KEDA or Prometheus.
+With the small limits in this profile, also reduce
+`supervisor.autoscaling.maxReplicas` to four or raise the gateway minimum to
+three, so the supervisor pool fits behind the minimum gateway count. Apply
+these bounds in the new provider's values. Switch providers in two upgrades:
+pin `replicaCount` and `supervisor.replicas` to the current counts, disable both
+autoscalers, and wait for their HPAs and ScaledObjects to disappear. Then enable
+the new provider with those counts as its initial minima. A single upgrade can
+be rejected because the old HPA still owns the Deployment. The native HPA has
+no capacity trigger.
+
+For a capacity-only check, layer an overlay setting both deployments'
+`targetCPUUtilizationPercentage` and `targetMemoryAverageValue` to null. Six
+allocated slots fit two supervisors at 75%; the seventh reaches 87.5% and
+requires three. Ten slots reach 83.3% of three supervisors and require four,
+which require a third gateway. These scale-up loads exceed the usual 10%
+HPA tolerance around the 75% target. Prepared runtimes and charged reservations
+count too.
+Adding replicas does not move healthy sandbox owners. Downscaling waits five
+minutes and removes at most one replica every two minutes; allow exec or app
+streams to reconnect through ownership handoffs and check workload identity.
+
+Inspect `ScaledObject` conditions, the generated `keda-hpa-*` HPAs, and Prometheus
+when scaling stalls. Missing or stale pool/gateway snapshots, unsettled
+membership, unresolved ownership, or insufficient capacity after removing one
+live member prevent downscaling. The separate `membership-guard` Value trigger
+returns one to hold the HPA's current count and zero to permit scale-in; the
+`capacity` AverageValue trigger can still request scale-up. No Deployment-state
+scraper is required. KEDA scale-down must remove at most one Pod per period,
+with a period of at least 30 + snapshotMaxAgeSeconds + 2 * pollingInterval
+seconds (120 with defaults), or selectPolicy Disabled. Replace the 30-second
+term with the larger of 30 and
+`gatewayConfig."openshell.gateway".membership_settle_secs` when
+overriding the settling interval (default 30, zero skips the timed wait).
+The interval applies to both gateway and supervisor membership; roll gateways
+to apply it. Guard holds enter HPA stabilization history, so each membership
+change or gateway session rebalance can delay the next removal by settling
+plus stabilization. Tune both autoscalers' stabilization windows for faster
+development checks while retaining the required removal cadence. The Prometheus capacity
+query must return one value, including an explicitly observed zero; absence is
+an error. `mise run helm:test:keda` evaluates the rendered queries against
+threshold, duplicate observation, handoff, disconnected-member, and missing-data
+fixtures.
+
+For automated integration coverage, run the testkit suite in its dedicated
+offline tmachine environment rather than reusing a developer cluster:
+
+```shell
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite destructive/kubernetes-autoscaling \
+  --environment ubuntu-k3s --feature autoscaling --feature postgres --feature config-push --installer k3s
+```
+
+The environment provisions KEDA and Prometheus; the test creates real sandboxes
+to cross the HPA deadband around the 75% capacity targets, checks holds at target
+occupancy and stabilized scale-in, and probes workload continuity. CPU/memory triggers are
+disabled only for this capacity fixture. It uses shorter scale-down timings
+than the development profile and does not patch Deployment replicas. Pod
+deletion preferences ensure the retained sandbox's supervisor is removed, so
+the test must observe an owner transfer and preservation of the original process.
+
+```shell
+kubectl --context k3d-openshell-keda-dev -n openshell get scaledobjects,hpa
+kubectl --context k3d-openshell-keda-dev -n observability port-forward \
+  service/openshell-prometheus-server 19090:80
+```
+
+Prometheus is available at `http://127.0.0.1:19090`. After removing the OpenShell
+release or switching it to the `hpa` provider, run
+`mise run helm:k3s:autoscaling:delete` to remove the add-ons. The task refuses
+while any ScaledObject remains or the cluster-wide safety list fails. Restore
+API access before retrying a failed check. The Prometheus PVC is retained by Helm;
+`mise run helm:k3s:delete` removes the entire disposable cluster and its storage.
+
 ### Envoy Gateway (Gateway API / GRPCRoute)
 
 Use the `high-availability` Skaffold profile for HA reverse-proxy testing. The
@@ -589,10 +726,10 @@ fields, following the documented request-ID semantics.
 
 
 The opt-in application listener's E2E checks are the
-`tests/suites/drivers/kubernetes/app-listener` suite, which CI runs on the
-tmachine `k3s-app-listener` (dedicated) and `k3s-app-listener-shared` installers.
+`tests/suites/drivers/kubernetes/app-listener` suite. CI selects
+`app-listener-tls, app-listener` and adds `listener-pool` or `config-push` as needed.
 
-The destructive `kubernetes-ha` suite (installer `k3s-ha`) covers gateway
+The destructive `kubernetes-ha` suite (features `postgres, ha`) covers gateway
 high availability. It validates sandbox create/watch and exec while gateway
 replicas scale up, scale down, and rotate. It also keeps a long-running sandbox
 alive and runs upload/download operations while gateway pods roll, so file sync
@@ -712,7 +849,7 @@ The `credential-driver-vault` Skaffold profile applies
 `ci/values-credential-driver-vault.yaml`. Its external OpenBao/Vault backend
 must expose HTTPS at the configured service DNS name and publish the issuing CA
 certificate as the `ca.crt` key in the `openbao-ca` ConfigMap. The e2e fixture
-(`tests/tmachine/ansible/playbooks/k3s-openbao.yaml`) generates that CA and an
+(`tests/tmachine/features/openbao`) generates that CA and an
 `openbao-0` DNS alias its certificate covers.
 The Helm value
 `server.credentialDrivers.vault.caConfigMapName` mounts that key into the
@@ -809,7 +946,7 @@ nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
 The opt-in `deploy/helm/openshell/ci/values-app-listener.yaml` enables the
 supervisor listener at port 9443 without discovery or a proxy. Provision the
 operator TLS Secret and an ingress-client NetworkPolicy first
-(`tests/tmachine/ansible/playbooks/k3s-app-listener-tls.yaml` shows the
+(`tests/tmachine/features/app-listener-tls/generate.sh` shows the
 Secret). Keep the fixture disabled
 in default profiles. Dedicated and shared supervisors expose app ports on their
 Pod IPs without app Services. Select the member owning the sandbox; automatic
@@ -828,3 +965,22 @@ The example reserves management ports 15000/15020/15021/15090 through
 `trusted_sidecar.protected_ports` and requires a matching sandbox runtime.
 The suite checks mediated denials and independent listener positive controls;
 Kubernetes exec is used only for the latter, outside workload mediation.
+
+For shared-supervisor sidecar evaluation, use the `istio-shared-supervisor`
+Skaffold profile and [Istio sidecar example](../../../examples/istio-sidecar/README.md).
+The example namespace enables sidecar injection; common values exclude
+certificate hook Jobs. Set `service.appProtocol: tcp` so gateway,
+peer, and per-replica Services preserve native OpenShell TLS. Shared supervisors
+retain their existing host authentication and operator-managed Pod configuration.
+For node topology, change `supervisor_topology` to `node`; retain the existing
+Pod-bound identity and node binding.
+Ready Pods alone do not establish a working
+assignment stream or native TLS through the mesh. Set
+`OPENSHELL_TEST_ISTIO_SHARED=1` to run the sidecar suite against this fixture;
+supervisor replacement requires a separate, exclusive qualification run.
+
+The standalone [ambient interceptor/controller example](../../../examples/istio-ambient/README.md)
+includes a separate one-node ambient lab, deployment manifests, and a lifecycle
+smoke test. It supports dedicated supervisors; shared supervisors remain
+unqualified. Keep ambient and sidecar test clusters separate. The standard Helm
+chart does not install this example or its controller.

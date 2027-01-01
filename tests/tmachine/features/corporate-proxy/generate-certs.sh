@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
-openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+valid_from=20250101000000Z
+openssl req -x509 -newkey rsa:2048 -nodes -not_before "$valid_from" -days 3650 \
   -keyout ca-key.pem -out ca.pem \
   -subj '/CN=OpenShell test corporate proxy CA' \
   -addext 'basicConstraints=critical,CA:TRUE' \
@@ -16,5 +17,5 @@ subjectKeyIdentifier=hash
 authorityKeyIdentifier=keyid
 EXT
 openssl x509 -req -in proxy.csr -CA ca.pem -CAkey ca-key.pem \
-  -CAcreateserial -days 3650 -extfile proxy.ext -out proxy.pem
+  -CAcreateserial -not_before "$valid_from" -days 3650 -extfile proxy.ext -out proxy.pem
 cat proxy.pem ca.pem > proxy-chain.pem
