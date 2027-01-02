@@ -42,3 +42,8 @@
 
 # OCI artifact signing
 /tasks/scripts/sign-oci-artifacts.sh @ai-openshell/maintainers
+
+## Shared agent tooling
+# New harnesses and moved scripts can handle credentials or launch sandboxes.
+# Cover them by default, even if maintainers also review tests and docs.
+/scripts/agents/ @ai-openshell/maintainers
