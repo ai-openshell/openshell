@@ -90,6 +90,21 @@ grep -Fq '{{OPTION_REVIEWER}}' "$tmp/first/openshell-agent-payload/agent-prompt.
 grep -Fq '{{OPTION_SPECIALIST_BUDGET}}' "$tmp/first/openshell-agent-payload/agent-prompt.md"
 echo 'ok - different assignments and runtime settings produce identical tooling build contexts'
 
+# The rebuild check must test the selected agent even in a shell configured
+# for an experiment. Stop at its first uncached build and inspect the input.
+status=0
+PATH="$tmp/bin:$PATH" CAPTURE_CONTEXT="$tmp/rebuild" GATOR_HARNESS=invalid \
+    GATOR_SANDBOX_FROM="$tmp/missing" GATOR_CODEX_LOCAL_BIN="$tmp/missing" \
+    bash "$SCRIPT_DIR/apt_rebuild_test.sh" gator > "$tmp/rebuild.log" 2>&1 || status=$?
+if [[ "$status" != 77 ]]; then
+    cat "$tmp/rebuild.log" >&2
+    exit 1
+fi
+cmp "$tmp/first/Dockerfile" "$tmp/rebuild/Dockerfile"
+grep -Fxq 'FROM factory-base AS system' "$tmp/rebuild/Dockerfile"
+grep -Fq 'snapshot.ubuntu.com/ubuntu/' "$tmp/rebuild/Dockerfile"
+echo 'ok - rebuilds ignore host image, harness and binary overrides'
+
 (
     umask 077
     capture_build private-umask 'Review PR #123' --watch 15

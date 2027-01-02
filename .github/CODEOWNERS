@@ -33,6 +33,13 @@
 /.agents/agents/labeler/ @ai-openshell/maintainers
 /.agents/skills/label-issue @ai-openshell/maintainers
 
+# Factory image construction and package refresh checks
+/.agents/agents/gator/Dockerfile @ai-openshell/maintainers
+/scripts/agents/factory-base.Dockerfile @ai-openshell/maintainers
+/scripts/agents/image.sh @ai-openshell/maintainers
+/scripts/agents/factory_apt_test.sh @ai-openshell/maintainers
+/scripts/agents/apt_rebuild_test.sh @ai-openshell/maintainers
+
 # PR issue acceptance checks
 /tasks/scripts/check_issue_acceptance.cjs @ai-openshell/maintainers
 /tasks/scripts/check_issue_acceptance.test.cjs @ai-openshell/maintainers

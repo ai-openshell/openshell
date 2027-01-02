@@ -26,7 +26,7 @@ For gator's PR/issue validation policy, load `gator-gate` inside the launched sa
 |---|---|
 | `.agents/agents/gator/run.sh` | Manifest-driven OpenShell agent launcher. |
 | `.agents/agents/gator/agent.yaml` | Gator manifest: immutable payload version, default gateway, harness, providers, runtime, skills, and subagents. |
-| `.agents/agents/gator/Dockerfile` | Gator sandbox image source. Local launches build it in gateway's Docker or Podman image store. |
+| `.agents/agents/gator/Dockerfile` | Gator image instructions. The launcher prepends `scripts/agents/factory-base.Dockerfile`. Follow the [factory image apt update procedure](../../../scripts/agents/README.md#factory-image-apt-updates) when refreshing package pins. |
 | `.agents/agents/gator/policy.yaml` | Sandbox policy for the gator agent. |
 | `.agents/agents/gator/bin/gh` | Gator-specific `gh` wrapper and same-SHA duplicate-post guard. |
 | `.agents/agents/gator/bin/review-feedback-ledger` | Builds tree-aware review scope, durable findings, convergence telemetry, and review-budget state. |
@@ -350,6 +350,7 @@ sandbox_name="gtr-pr-${pr_number}-exp"
 [[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
 tmp_context="$(mktemp -d "${TMPDIR:-/tmp}/gator-codex-XXXXXX")"
 cp -R .agents/agents/gator/. "$tmp_context"/
+cat scripts/agents/factory-base.Dockerfile .agents/agents/gator/Dockerfile > "$tmp_context/Dockerfile"
 
 CODEX_MODEL=gpt-5.6-sol \
 ./.agents/agents/gator/run.sh \

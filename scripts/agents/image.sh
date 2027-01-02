@@ -114,3 +114,36 @@ deliver_agent_image() {
         *) fail "invalid image delivery mode: $IMAGE_MODE" ;;
     esac
 }
+
+# Compose only the repository images. Custom --from contexts supply their
+# own complete Dockerfiles, and prebuilt images skip staging altogether.
+stage_factory_apt() {
+    local source="$1" staged="$2" base="$ROOT_DIR/scripts/agents/factory-base.Dockerfile"
+    local output="$PAYLOAD_PARENT/factory.Dockerfile"
+    case "$source" in
+        "$ROOT_DIR/.agents/agents/gator/Dockerfile")
+            cat "$base" "$staged" > "$output" || fail "cannot stage Gator factory base"
+            ;;
+        "$ROOT_DIR/.agents/agents/labeler/Dockerfile")
+            # The labeler declares its Ubuntu digest explicitly. Only replace
+            # that single FROM, and fail before building if the pins diverge.
+            local image
+            image="$(awk '$1 == "FROM" && $4 == "factory-base" { print $2 }' "$base")"
+            [[ -n "$image" ]] || fail "missing Ubuntu factory base"
+            cat "$base" > "$output" || fail "cannot stage labeler factory base"
+            awk -v image="$image" '
+                toupper($1) == "FROM" {
+                    if (found || $2 != image || NF != 2) exit 1
+                    print "FROM factory-base"
+                    found = 1
+                    next
+                }
+                { print }
+                END { if (!found) exit 1 }
+            ' "$staged" >> "$output" ||
+                fail "expected a single FROM matching the pinned Ubuntu factory base in $source"
+            ;;
+        *) return 0 ;;
+    esac
+    mv "$output" "$staged"
+}

@@ -860,6 +860,7 @@ prepare_immutable_sandbox_source() {
     local build_dockerfile="$build_context/$rel_dockerfile"
     [[ -f "$build_dockerfile" ]] || fail "failed to stage Dockerfile: $rel_dockerfile"
     [[ ! -L "$build_dockerfile" ]] || fail "staged Dockerfile must not be a symlink: $rel_dockerfile"
+    stage_factory_apt "$dockerfile" "$build_dockerfile"
 
     ruby - "$build_dockerfile" "$PAYLOAD_IMAGE_DIR" <<'RUBY'
 dockerfile_path, payload_image_dir = ARGV

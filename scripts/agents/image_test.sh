@@ -134,3 +134,5 @@ echo 'ok - Docker delivery retains the local-engine path'
 TEST_DRIVER=podman TEST_ENGINE=podman run_transport > "$tmp/out"
 grep -Fxq 'openshell/agent-gator:test' "$tmp/out"
 echo 'ok - Podman delivery retains the local-engine path'
+
+bash "$SCRIPT_DIR/factory_apt_test.sh"

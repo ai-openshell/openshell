@@ -108,6 +108,12 @@ description = "Test the labeler offline"
 env.PYTHONPATH = ".agents/agents/labeler:.agents/agents/labeler/bin:tasks/scripts"
 run = "uv run --no-project python -m unittest discover -s .agents/agents/labeler/tests -p '*_test.py'"
 hide = true
+depends = ["test:factory-apt"]
+
+["test:factory-apt"]
+description = "Check the factory image package sources without building images"
+run = "bash scripts/agents/factory_apt_test.sh"
+hide = true
 
 ["e2e:workloads:build"]
 description = "Build local GPU workload test images and manifest"

@@ -123,6 +123,64 @@ subagent definitions, and runtime scripts are agent guts, not workspace state.
 Agents should write session artifacts, checkouts, temporary files, and future
 memory records under `/sandbox` or `/tmp` instead.
 
+## Factory image apt updates
+
+Build Gator and the [sandbox labeler](https://github.com/ai-openshell/openshell/pull/6273)
+through `run.sh`, including for publication. The launcher prepends
+[`factory-base.Dockerfile`](factory-base.Dockerfile) to Gator's instructions.
+For the labeler it first checks that the Ubuntu 24.04 digest matches, then
+replaces the single `FROM` in the temporary build context with the shared stage.
+External `--from` contexts must provide a complete Dockerfile. Prebuilt images
+skip staging.
+
+The base digest fixes the starting packages. One [Ubuntu snapshot](https://snapshot.ubuntu.com/)
+fixes the available versions of direct and transitive dependencies across
+`noble`, `noble-updates` and `noble-security`. Pinning only the requested packages
+would leave their dependencies free to change or disappear from live indexes.
+The stage upgrades existing packages, includes phased updates consistently and
+requires signed indexes. A digest-pinned CA bundle bootstraps HTTPS.
+
+The shared launcher needs Node.js even for a native classifier. NodeSource's
+Node.js and Gator's GitHub CLI use versioned debs with per-architecture SHA-256
+checks. The labeler uses the snapshot's `gh`. If an artifact disappears, restore
+the verified copy or review a new pin. Never fall back to a live index.
+This guarantees package selection on the same architecture. Separately installed
+tools such as Codex can still change the image digest.
+
+### Review and roll out a refresh
+
+1. Review [Ubuntu security notices](https://ubuntu.com/security/notices) and
+   upstream releases at each routine image refresh. For an urgent advisory,
+   start immediately and record the affected package and fixed version.
+2. Capture the current package list. Advance the UTC timestamp in `factory-base.Dockerfile`
+   to a published snapshot containing the fix. For base updates, keep the
+   Ubuntu digests aligned. For external debs, check both architectures against
+   the signed NodeSource package index or the GitHub CLI release checksums
+   and update the URL and hashes together.
+3. Run the following check before and after the edit on each target architecture.
+   Repeat for `labeler` when its image is present. The check ignores local
+   Gator image, harness and binary overrides. It uses Docker Buildx to build
+   twice without cache, compares sorted package versions, checks the agent's
+   tools and runs the supervisor offline. It needs no gateway credentials.
+
+   ```shell
+   mise exec -- bash scripts/agents/apt_rebuild_test.sh gator > /tmp/gator-before.tsv
+   # Edit the pins, then run the same check again.
+   mise exec -- bash scripts/agents/apt_rebuild_test.sh gator > /tmp/gator-after.tsv
+   diff -u /tmp/gator-before.tsv /tmp/gator-after.tsv
+   mise run test:gator
+   mise run test:labeling-agent
+   ```
+
+4. Include the package diff in the PR. Check the fixed version, unexpected
+   removals and held packages. After review, publish the tested revision with
+   `run.sh --build-only --publish-image`, record the digest and try one
+   low-risk assignment with `--image` before updating other launches. Verify
+   the cycle result and restart existing watchers to adopt the fix. Keep the
+   previous digest for rollback if safe. If it is vulnerable, pause affected
+   runs until a corrected image is ready. For the sandbox labeler, have an
+   administrator update `LABELER_IMAGE_DIGEST` after verifying the new image.
+
 ## Runtime Modes
 
 Agents can run in `once` or `watch` mode. In `once` mode the supervisor runs one
