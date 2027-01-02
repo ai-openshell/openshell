@@ -129,7 +129,9 @@ git worktree remove --force "$wt"
    gh run download "$RUN" -n release-notes -D "$dir/notes" && cat "$dir/notes/release-notes.md"
    ```
 
-   The notes come from each PR's "Release Notes" section. To fix them, edit the PR, then preview with `gh workflow run release.yml --ref main -f tag="$VERSION" -f notes-only=true`.
+   Check the Docker and Podman instructions that the workflow appends to each preview. Verify whether stopped sandboxes can reuse their runtime. Keep the [single-host upgrade guide](../../../docs/upgrade/single-host.mdx) current with the release's last SQLite migration and supported rollback path.
+
+   Release-specific changes come from each PR's "Release Notes" section. To fix them, edit the PR, then preview with `gh workflow run release.yml --ref main -f tag="$VERSION" -f notes-only=true`.
 
 3. **Dispatch the release.** After approval:
 

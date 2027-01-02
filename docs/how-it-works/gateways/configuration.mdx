@@ -23,6 +23,8 @@ for setting `gatewayConfig` and chart-owned Kubernetes resources.
 
 On-disk SQLite databases run in WAL mode with `synchronous=FULL`: the gateway keeps `openshell.db-wal` and `openshell.db-shm` next to the database file, the file must live on a local filesystem, and a backup must use `sqlite3 openshell.db ".backup <copy>"` rather than copying `openshell.db` on its own. Every acknowledged write, including SSH session revocations, survives a power loss. The one exception is SSH session issuance, which skips the per-commit sync; a power loss can drop a just-issued session token, and the client must request a new one.
 
+For Docker and Podman upgrades, follow the [single-host upgrade and rollback guide](/upgrade/single-host) before starting a new gateway version.
+
 ### Trusted runtime image overrides
 
 Docker, Podman, and Kubernetes consume two gateway-owned trusted runtime

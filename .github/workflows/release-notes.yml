@@ -194,6 +194,27 @@ jobs:
             --max-turns 150
             --allowedTools "Bash(gh api:*),Read,Write"
 
+      # Include the standing instructions even when no PR mentions upgrades.
+      # A promoted preview already contains this section.
+      - name: Add single-host upgrade instructions
+        if: ${{ steps.preview.outputs.reused != 'true' }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          set -euo pipefail
+          test -s release-notes.md
+          cat >> release-notes.md <<EOF
+
+          ### Docker and Podman upgrades
+
+          For a single-host SQLite gateway, save workload data, stop sandboxes and
+          back up the database before switching versions. The gateway refuses a
+          version change with active sandboxes. Recreate them with matching runtimes
+          unless this release explicitly supports reuse. Follow the
+          [upgrade and rollback guide](https://github.com/ai-openshell/openshell/blob/${RELEASE_TAG}/docs/upgrade/single-host.mdx).
+          EOF
+
       - name: Upload release notes
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:

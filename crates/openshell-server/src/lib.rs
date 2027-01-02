@@ -934,6 +934,7 @@ pub(crate) async fn run_server(
     let Some(store) = connect_store(
         &config,
         database_url,
+        compute_driver.name(),
         &mut health_listener,
         shutdown.as_mut(),
     )
@@ -1888,6 +1889,7 @@ const DATABASE_CONNECT_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
 async fn connect_store(
     config: &Config,
     database_url: &str,
+    driver: &str,
     health_listener: &mut HealthListener,
     mut shutdown: std::pin::Pin<&mut impl Future<Output = ()>>,
 ) -> Result<Option<Store>> {
@@ -1902,6 +1904,7 @@ async fn connect_store(
             config
                 .database_tls_reload_interval_seconds
                 .map(Duration::from_secs),
+            matches!(driver, "podman" | "docker").then_some(driver),
         );
         let result = if waiting {
             tokio::select! {
@@ -5242,7 +5245,7 @@ mod tests {
             stop.send(()).expect("connect_store is still waiting");
         };
         let (result, ()) = tokio::join!(
-            super::connect_store(&config, &url, &mut health, shutdown.as_mut()),
+            super::connect_store(&config, &url, "docker", &mut health, shutdown.as_mut()),
             probe
         );
 
@@ -5264,6 +5267,7 @@ mod tests {
             super::connect_store(
                 &Config::new(None),
                 "postgres://openshell@127.0.0.1:1/openshell?sslmode=invalid",
+                "docker",
                 &mut health,
                 shutdown.as_mut(),
             ),
@@ -5321,7 +5325,7 @@ mod tests {
         let store = tokio::select! {
             result = tokio::time::timeout(
                 Duration::from_mins(1),
-                super::connect_store(&config, url.as_str(), &mut health, shutdown.as_mut()),
+                super::connect_store(&config, url.as_str(), "docker", &mut health, shutdown.as_mut()),
             ) => result
                 .expect("connect_store finishes once PostgreSQL answers")
                 .expect("connect")

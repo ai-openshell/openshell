@@ -48,6 +48,23 @@ enum Commands {
     GenerateCerts(certgen::CertgenArgs),
     /// Inspect gateway configuration without starting the service.
     Config(ConfigArgs),
+    /// Maintain an offline `SQLite` gateway database.
+    #[command(subcommand)]
+    Db(DbCommand),
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum DbCommand {
+    /// Undo supported migrations on a stopped gateway's database copy.
+    Downgrade {
+        /// Existing `SQLite` file. The command modifies this file in place.
+        #[arg(long)]
+        database: PathBuf,
+        /// Last migration supported by the target gateway (8, 9, 11 or 13).
+        /// Target 13 only clears the recorded runtime for a return to 0.1.15.
+        #[arg(long)]
+        to_migration: i64,
+    },
 }
 
 #[derive(clap::Args, Debug)]
@@ -439,6 +456,16 @@ pub async fn run_cli_with_compute_drivers(compute_drivers: ComputeDriverRegistry
 
     match cli.command {
         Some(Commands::GenerateCerts(args)) => certgen::run(args).await,
+        Some(Commands::Db(DbCommand::Downgrade {
+            database,
+            to_migration,
+        })) => {
+            crate::persistence::sqlite_upgrade::downgrade(&database, to_migration)
+                .await
+                .into_diagnostic()?;
+            println!("SQLite database is at migration {to_migration}");
+            Ok(())
+        }
         Some(Commands::Config(args)) => match args.command {
             ConfigCommand::Preflight(args) => {
                 let driver =
@@ -2498,6 +2525,21 @@ mod tests {
                 Cli::try_parse_from(["openshell-gateway", "--db-url", "sqlite::memory:"]).unwrap();
             assert_eq!(cli.run.bind_address, IpAddr::V4(Ipv4Addr::LOCALHOST));
         });
+    }
+
+    #[test]
+    fn downgrade_requires_an_explicit_database_copy_and_target() {
+        let mut args = vec!["openshell-gateway", "db", "downgrade"];
+        assert!(Cli::try_parse_from(&args).is_err());
+        args.extend(["--database", "rollback.db"]);
+        assert!(Cli::try_parse_from(&args).is_err());
+        args.extend(["--to-migration", "8"]);
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Some(super::Commands::Db(super::DbCommand::Downgrade {
+                database, to_migration: 8,
+            })) if database == std::path::Path::new("rollback.db")
+        ));
     }
 
     #[test]

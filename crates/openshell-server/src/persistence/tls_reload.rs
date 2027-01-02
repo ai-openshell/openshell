@@ -113,6 +113,7 @@ mod tests {
             None,
             openshell_core::config::DatabaseAuthMode::Default,
             Some(Duration::from_mins(1)),
+            None,
         )
         .await
         .expect_err("the reload needs a PostgreSQL sslrootcert file");
