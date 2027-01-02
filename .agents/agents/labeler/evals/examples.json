@@ -1,0 +1,36 @@
+{
+  "mxc": {
+    "area": "area:drivers", "topics": [], "ambiguity": null,
+    "reasons": [{"labels": ["area:drivers", "area:runtime", "topic:testing"], "evidence": ["body", "labels"], "reason": "The MXC driver owns these operations. The tests support that implementation."}]
+  },
+  "gateway": {
+    "area": "area:platform", "topics": ["topic:operability"], "ambiguity": null,
+    "reasons": [{"labels": ["area:platform", "topic:operability"], "evidence": ["body"], "reason": "Operators manage gateway configuration."}]
+  },
+  "python": {
+    "area": "area:platform", "topics": ["topic:api", "topic:architecture", "topic:sdk:python"], "ambiguity": null,
+    "reasons": [{"labels": ["area:platform", "topic:api", "topic:architecture", "topic:sdk:python", "topic:sdk", "retired:area:sdk"], "evidence": ["body", "labels"], "reason": "The Python client API crosses a new repository boundary."}]
+  },
+  "migration": {
+    "area": "area:platform", "topics": ["topic:sdk:go", "topic:sdk:rust", "topic:api"], "ambiguity": null,
+    "reasons": [{"labels": ["area:platform", "topic:api", "topic:sdk:go", "topic:sdk:rust", "topic:sdk", "topic:sdk:python", "topc:api"], "evidence": ["body", "labels"], "reason": "The change affects the Go and Rust clients and pagination interface."}],
+    "removals": [{"label": "topc:api", "evidence": ["body", "labels"], "reason": "Misspelled API topic."}]
+  },
+  "jaeger": {
+    "area": "area:build", "topics": ["topic:observability"], "ambiguity": null,
+    "reasons": [{"labels": ["area:build", "topic:observability"], "evidence": ["body"], "reason": "Trace export in CI."}]
+  },
+  "evaluation": {
+    "area": "area:platform", "topics": ["topic:testing", "topic:dx"],
+    "ambiguity": {"boundary": "Developer CLI or factory testing workflow", "chosen": {"labels": ["area:platform"], "confidence": "medium"}, "alternative": {"labels": ["area:build"], "confidence": "medium"}, "evidence": ["body"]},
+    "reasons": [{"labels": ["area:platform", "topic:testing", "topic:dx"], "evidence": ["body"], "reason": "Developers use the CLI to run evaluations."}]
+  },
+  "dns": {
+    "area": "area:runtime", "topics": ["topic:networking", "topic:reliability"], "ambiguity": null,
+    "reasons": [{"labels": ["area:runtime", "topic:networking", "topic:reliability", "area:drivers"], "evidence": ["body", "labels"], "reason": "Supervisor DNS must track changes to the host network."}]
+  },
+  "partial": {
+    "area": "area:platform", "topics": ["topic:sdk:go"], "ambiguity": null,
+    "reasons": [{"labels": ["area:platform", "topic:sdk:go"], "evidence": ["comment:404"], "reason": "The unavailable comment identifies Go."}]
+  }
+}

@@ -155,7 +155,7 @@ Acceptance classifies work, not implementation quality or approval to merge. Exi
 
 Labels drive notification streams as well as classification. Contributors use the GitHub app in Slack, and other integrations, to follow issues and PRs filtered by area or topic. Applying those labels can notify subscribers immediately, before they have chosen to follow the individual item.
 
-Apply `area:` and `topic:` classification labels only after the issue or PR meets the shared [accepted-work definition](#accepted-work). Once accepted, apply the relevant classification labels using the [label-issue skill](.agents/agents/labeler/skills/label-issue/SKILL.md) so subscribers can find the work.
+Apply `area:` and `topic:` classification labels only after the issue or PR meets the shared [accepted-work definition](#accepted-work). Once accepted, apply the relevant classification labels using the [label-issue skill](.agents/agents/labeler/skills/label-issue/SKILL.md) so subscribers can find the work. See [labeler evaluations and run reports](.agents/agents/labeler/evals/README.md) to compare classifications offline or diagnose a failed run.
 
 Do not classify an issue merely because it was filed or its subject is clear. Waiting until acceptance keeps label-filtered streams focused on work the project intends to pursue and avoids sending unaccepted intake to subscribers. Workflow labels such as `state:triage-needed` still record intake status; they do not establish acceptance.
 
