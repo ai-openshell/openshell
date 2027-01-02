@@ -75,7 +75,7 @@ If this fails, refresh host `gh` auth before launching. Do not rely on `gh auth 
 The default gator harness is Codex. Check that the host has usable Codex auth material:
 
 ```bash
-jq -e '.tokens.access_token and .tokens.refresh_token and .tokens.account_id' "$HOME/.codex/auth.json" >/dev/null
+jq -e '.tokens.access_token and .tokens.refresh_token and .tokens.account_id' "${CODEX_HOME:-$HOME/.codex}/auth.json" >/dev/null
 ```
 
 If this fails, run the local Codex login flow outside the gator launch. If Codex was recently reauthenticated and gateway refresh fails later, relaunch with `--reset-refresh` once.
@@ -359,6 +359,19 @@ CODEX_MODEL=gpt-5.6-sol \
   --watch \
   "Review and monitor PR #${pr_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number}."
 ```
+
+## Wake a watcher
+
+When the operator asks for an immediate recheck, confirm the gateway and
+existing watcher name as above, then run:
+
+```shell
+./.agents/agents/gator/run.sh --gateway "$gateway_name" --wake "$sandbox_name"
+```
+
+Report unavailable wake support to the operator before any restart. See
+[Runtime Modes](../../../scripts/agents/README.md#runtime-modes) for wake
+behavior and status fields.
 
 ## Monitoring
 

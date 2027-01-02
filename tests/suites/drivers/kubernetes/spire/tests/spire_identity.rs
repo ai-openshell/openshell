@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Gateway-owned SPIFFE identities for shared and dedicated supervisors
-//! against real SPIRE (`k3s-spire` and `k3s-spire-dedicated`).
+//! against real SPIRE (`spire` and `spire-dedicated`).
 //!
 //! What changes the gateway or SPIRE for every sandbox, such as replacing
 //! agents or killing supervisors, is in the `destructive` family.

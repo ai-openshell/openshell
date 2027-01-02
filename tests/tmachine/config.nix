@@ -30,9 +30,6 @@ let
   layers = import ./layers.nix {
     inherit pkgs guestInputs;
   };
-  autoscaling = import ./runtimes/k3s-autoscaling.nix {
-    inherit pkgs guestInputs layers;
-  };
   packages = import ./packages.nix {
     inherit
       pkgs
@@ -57,25 +54,30 @@ let
     inherit (packages) mkPackageLayer;
     # A pinned container image: { name, tag, digest, hash.{aarch64,x86_64} }.
     inherit (guestInputs) image;
+    inherit (library) workload;
     # Core's Ansible tree, for install hooks: "${ansible}/playbooks/...".
     inherit ansible;
+    chartValues = name: "${../../deploy/helm/openshell/ci}/values-${name}.yaml";
+    fixtureValues = name: "${ansible}/playbooks/files/k3s-values-${name}.yaml";
   };
   tmachine = pkgs.callPackage ./. { };
   testRunnerUnwrapped = pkgs.callPackage ../runner { };
   library = import ./lib.nix {
+    distroImages = images;
     inherit
       pkgs
       qemu
-      images
       assemble
       tmachine
       testRunnerUnwrapped
       ;
     inherit (layers) mkInputsDisk applyFeature;
+    inherit (installerLib) deploymentHooks;
   };
-  inherit (library) ansible mkEnvironment mkTmachine;
+  inherit (library) ansible mkTmachine;
 
-  installers = import ./installers.nix {
+  inherit (installerLib) installers;
+  installerLib = import ./installers.nix {
     inherit
       pkgs
       guestInputs
@@ -85,6 +87,7 @@ let
       ;
   };
 
+  python = tmachineLib.workload "e2e-python";
   bases = {
     # The stock distro and the boot layers only, with no runtime or other
     # packages: for testing that installing OpenShell's packages pulls in
@@ -100,6 +103,7 @@ let
     ubuntu-docker-rootful = {
       machine = "ubuntu";
       runtime = "docker";
+      images = [ python ];
       rootless = false;
       layers = [
         layers.boot.ubuntu
@@ -114,21 +118,12 @@ let
         layers.baseK3s
       ];
       runtime = "k3s";
-      images = layers.k3sImages;
-    };
-    ubuntu-k3s-autoscaling = {
-      machine = "ubuntu";
-      runtime = "k3s";
-      layers = [
-        layers.boot.ubuntu
-        layers.baseK3s
-        autoscaling.fixtures
-      ];
-      images = autoscaling.images;
+      images = layers.k3sImages ++ [ python ];
     };
     fedora-podman-rootful = {
       machine = "fedora";
       runtime = "podman";
+      images = [ python ];
       rootless = false;
       layers = [
         layers.boot.fedora
@@ -139,6 +134,7 @@ let
     fedora-podman-rootless = {
       machine = "fedora";
       runtime = "podman";
+      images = [ python ];
       rootless = true;
       layers = [
         layers.boot.fedora
@@ -149,7 +145,7 @@ let
   };
   # Features: features/<name>.nix, or features/<name>/default.nix when it has
   # files beside it. Each is a feature attrset (apply-feature.nix) or a
-  # list of them (oidc), built only with tmachineLib.
+  # list of private components (SPIRE), built only with tmachineLib.
   featureFiles = pkgs.lib.filterAttrs (
     file: type:
     (type == "regular" && pkgs.lib.hasSuffix ".nix" file)
@@ -158,22 +154,22 @@ let
   features = pkgs.lib.mapAttrs' (
     file: _:
     pkgs.lib.nameValuePair (pkgs.lib.removeSuffix ".nix" file) (
-      import (./features + "/${file}") { inherit pkgs muslTarget tmachineLib; }
+      import (./features + "/${file}") {
+        inherit
+          pkgs
+          muslTarget
+          gnuTarget
+          tmachineLib
+          ;
+      }
     )
   ) featureFiles;
 
-  # Core boot-tests the bases and runs each feature on k3s. Desktop
-  # composes its own environments from the container bases.
-  environments =
-    pkgs.lib.mapAttrsToList (name: base: mkEnvironment { inherit name base; }) bases
-    ++ pkgs.lib.mapAttrsToList (
-      name: feature:
-      mkEnvironment {
-        name = "ubuntu-k3s-${name}";
-        base = bases.ubuntu-k3s;
-        features = [ feature ];
-      }
-    ) features;
+  resolve = library.mkResolver {
+    inherit bases features;
+    environments = { };
+  };
+  environments = map (environment: resolve { inherit environment; }) (builtins.attrNames bases);
 
   testsuites = [
     {
@@ -209,9 +205,11 @@ in
   package = core.tmachine;
   unwrapped = tmachine;
   inherit (core) config environments;
+  select = library.selectionPackage resolve;
   inherit testRunner testRunnerUnwrapped;
   testRunnerPrebuilt = core.testRunner;
   checks = import ./checks.nix {
+    inherit resolve;
     inherit (core) environments;
     inherit
       assemble
@@ -229,8 +227,18 @@ in
     # The nixpkgs core builds with. Give it to feature files (`pkgs`) so their
     # layers are core's derivations, which core's Cachix has.
     inherit pkgs;
-    inherit (library) ansible mkEnvironment mkTmachine;
-    inherit tmachineLib bases features;
+    inherit (library)
+      ansible
+      mkEnvironment
+      mkTmachine
+      mkResolver
+      selectionPackage
+      ;
+    inherit
+      tmachineLib
+      bases
+      features
+      ;
     # The runner without VM tools, for `openshell-test-runner matrix`.
     testMatrix = testRunnerUnwrapped;
     installers = pkgs.lib.listToAttrs (map (x: pkgs.lib.nameValuePair x.name x) installers);

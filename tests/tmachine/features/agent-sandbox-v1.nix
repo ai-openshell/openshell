@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+
+{ ... }: {
+  name = "agent-sandbox-v1";
+  k3s.deployment = {
+    agentSandbox = "v1";
+  };
+}

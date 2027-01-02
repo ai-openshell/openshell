@@ -67,9 +67,12 @@ struct BuildArgs {
 
 #[derive(Args)]
 struct RunArgs {
-    /// The tmachine environment to boot, e.g. `ubuntu-k3s`.
+    /// The tmachine environment to boot.
     #[arg(long)]
     environment: String,
+    /// Append a feature in layer order. For --matrix, match the row exactly.
+    #[arg(long = "feature")]
+    features: Vec<String>,
     /// The environment's boot files. Without it, the program named by
     /// TMACHINE_RESOLVE_ENVIRONMENT prints them (the `nix run
     /// .#openshell-test-runner` wrapper sets it).
@@ -110,7 +113,8 @@ struct RunArgs {
     bundle: Option<PathBuf>,
     /// Run this prebuilt testkit program, such as `openshell-conformance`,
     /// instead of building the family's tests. It must be a static binary for
-    /// the guest's architecture (a `*-unknown-linux-musl` build).
+    /// the guest's architecture (a `*-unknown-linux-musl` build) with the
+    /// `nextest` subcommand.
     #[arg(long, value_name = "PATH", conflicts_with = "packages")]
     program: Option<PathBuf>,
     /// Maximum number of tests nextest runs at once [default: 1].
@@ -158,7 +162,7 @@ struct MatrixArgs {
     /// `drivers` for `drivers/kubernetes`.
     #[arg(long)]
     family: Option<String>,
-    /// Include the rows whose installer runs the standalone Kubernetes
+    /// Include the rows that run the standalone Kubernetes
     /// compute driver, which needs its binary in the integration inputs.
     #[arg(long)]
     kubernetes_driver: bool,
@@ -248,7 +252,9 @@ fn with_suite(
         }
     }
     kept.extend(flags.into_iter().map(OsString::from));
-    parse_run(kept).with_context(|| format!("suite {name} in {}", file.display()))
+    let args = parse_run(kept).with_context(|| format!("suite {name} in {}", file.display()))?;
+    matrix.check_row(name, &args.environment, &args.features, &args.installer)?;
+    Ok(args)
 }
 
 fn parse_run<T: Into<OsString> + Clone>(argv: impl IntoIterator<Item = T>) -> Result<RunArgs> {
@@ -269,6 +275,11 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
         (Some(file), Some(suite)) => with_suite(std::env::args_os(), file, suite)?,
         _ => args,
     };
+    let selection = tmachine::Selection {
+        environment: args.environment,
+        features: args.features,
+    };
+    tmachine::validate_selection(&selection.environment, &selection.features)?;
     let root = repo_root()?;
     let family = args.family.as_deref().context("--family is required")?;
     let packages = &args.packages;
@@ -300,7 +311,7 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
     let status = execute::run(
         &tmachine,
         &Run {
-            environment: &args.environment,
+            selection: &selection,
             environment_dir: args.environment_dir.as_deref(),
             installer: &args.installer,
             gateway: &args.gateway,
@@ -315,7 +326,7 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
     )
     .await;
 
-    let label = format!("{} / {} / {family}", args.environment, args.installer);
+    let label = format!("{selection} / {} / {family}", args.installer);
     eprintln!("\n{label}: {status}");
     eprintln!("Results: {}", results.display());
     match &status {
@@ -411,7 +422,7 @@ mod tests {
             "--environment",
             "ubuntu-k3s",
             "--installer",
-            "k3s-ha",
+            "k3s",
             "--family",
             "drivers/kubernetes",
             "--test-timeout",
@@ -426,6 +437,41 @@ mod tests {
             assert!(parse(&[bad]).is_err(), "{bad}");
         }
         assert!(parse(&["1200", "--program", "p"]).is_err());
+    }
+
+    #[test]
+    fn matrix_run_matches_ordered_feature_flags() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            r"
+installers: {ha: {}}
+suites: {demo: {family: demo}}
+rows:
+  - {suite: demo, environment: base, features: [ipv6, postgres], installer: ha}
+",
+        )
+        .unwrap();
+        let run = |features: [&str; 2]| {
+            let argv = [
+                "runner",
+                "run",
+                "--matrix",
+                file.path().to_str().unwrap(),
+                "--suite=demo",
+                "--environment=base",
+                "--installer=ha",
+            ]
+            .into_iter()
+            .chain(features)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+            Cli::try_parse_from(&argv).unwrap();
+            with_suite(argv, file.path(), "demo")
+        };
+        let args = run(["--feature=ipv6", "--feature=postgres"]).unwrap();
+        assert_eq!(args.features, ["ipv6", "postgres"]);
+        assert!(run(["--feature=postgres", "--feature=ipv6"]).is_err());
     }
 
     /// The repository's matrix file reads and every suite's flags parse.

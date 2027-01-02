@@ -26,7 +26,7 @@ Load this skill from `.agents/agents/gator/skills/gator-gate/SKILL.md`, or its [
 - You must be in the OpenShell repository root
 - GitHub write permissions are required to apply labels, comment, close issues/PRs, or approve workflow runs
 
-Do not use `gh auth status` as the authentication health check inside provider-backed sandboxes. Scoped provider tokens may be exposed as `openshell:resolve:env:*` placeholders and `gh auth status` probes endpoints outside the gator policy, causing false "token is invalid" reports even when allowed `gh api` and `gh pr` calls succeed. Use a repo-scoped probe instead, plus `gh api user --jq '.login'` when Gator runs as a user.
+Do not use `gh auth status` as the authentication health check inside provider-backed sandboxes. Scoped provider tokens may be exposed as placeholder values rather than real tokens, and `gh auth status` probes endpoints outside the gator policy, causing false "token is invalid" reports even when allowed `gh api` and `gh pr` calls succeed. Use a repo-scoped probe instead, plus `gh api user --jq '.login'` when Gator runs as a user.
 
 ### GitHub identity
 

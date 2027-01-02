@@ -7,11 +7,14 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+PAYLOAD_IMAGE_DIR="/etc/openshell/agent-payload"
 
 OPENSHELL_BIN="${OPENSHELL_BIN:-openshell}"
 AGENT_ARG="${OPENSHELL_AGENT_DIR:-}"
 GATEWAY_OVERRIDE=""
 SANDBOX_NAME_OVERRIDE=""
+WAKE=0
+LAUNCH_OPTION=""
 SANDBOX_FROM_OVERRIDE=""
 AGENT_IMAGE=""
 K3D_CLUSTER=""
@@ -32,6 +35,7 @@ AGENT_OPTIONS=()
 
 usage() {
     printf '%s\n' 'Usage: scripts/agents/run.sh --agent <name-or-path> [options] "agent prompt"'
+    printf '%s\n' '       scripts/agents/run.sh --agent <name-or-path> [--gateway NAME] --wake NAME'
     cat <<'EOF'
 
 Options:
@@ -50,6 +54,7 @@ Options:
   --codex-bin PATH        Upload this Codex executable into the sandbox
   --once                  Run one bounded agent cycle
   --watch                 Keep the sandbox alive and re-run bounded cycles
+  --wake NAME             Request the next cycle of a running watcher now
   --poll-interval SECONDS Sleep duration between watch cycles
   --option NAME=VALUE     Set a runtime option declared in the agent manifest
   --reset-refresh         Replace refresh material from host auth (except GitHub App keys)
@@ -72,6 +77,10 @@ require_cmd() {
 }
 
 while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --agent|--gateway|--wake) ;;
+        --*) LAUNCH_OPTION="$1" ;;
+    esac
     case "$1" in
         --agent)
             [[ $# -ge 2 ]] || fail "--agent requires a value"
@@ -148,6 +157,12 @@ while [[ $# -gt 0 ]]; do
             RUN_MODE_OVERRIDE="watch"
             shift
             ;;
+        --wake)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--wake requires a sandbox name"
+            WAKE=1
+            SANDBOX_NAME_OVERRIDE="$2"
+            shift 2
+            ;;
         --poll-interval)
             [[ $# -ge 2 ]] || fail "--poll-interval requires a value"
             POLL_INTERVAL_OVERRIDE="$2"
@@ -184,7 +199,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$AGENT_ARG" ]] || { usage >&2; exit 2; }
-[[ $# -gt 0 || "$BUILD_ONLY" == 1 ]] || { usage >&2; exit 2; }
+if [[ "$WAKE" == 1 ]]; then
+    [[ -z "$LAUNCH_OPTION" ]] || fail "--wake cannot be combined with $LAUNCH_OPTION"
+    [[ $# -eq 0 ]] || fail "--wake does not accept a prompt"
+else
+    [[ $# -gt 0 || "$BUILD_ONLY" == 1 ]] || { usage >&2; exit 2; }
+fi
 USER_PROMPT="$*"
 if [[ -n "$AGENT_IMAGE" ]]; then
     [[ -z "$SANDBOX_FROM_OVERRIDE${GATOR_SANDBOX_FROM:-}$CODEX_LOCAL_BIN" ]] || fail "--image cannot be combined with --from, GATOR_SANDBOX_FROM, or --codex-bin"
@@ -416,6 +436,9 @@ expand_home_path() {
     local path="$1"
     case "$path" in
         \~) printf '%s' "$HOME" ;;
+        # Codex keeps its login under CODEX_HOME when that is set. Other
+        # `~/.codex/...` paths are explicit files and expand against $HOME.
+        \~/.codex/auth.json) printf '%s/auth.json' "${CODEX_HOME:-$HOME/.codex}" ;;
         \~/*) printf '%s/%s' "$HOME" "${path#\~/}" ;;
         *) printf '%s' "$path" ;;
     esac
@@ -674,6 +697,13 @@ SANDBOX_NAME="${SANDBOX_NAME_OVERRIDE:-${GATOR_SANDBOX_NAME:-$SANDBOX_NAME_PREFI
 # segments must fit together in one DNS label. Check before any build or writes.
 [[ ${#SANDBOX_NAME} -le 19 ]] || fail "invalid sandbox name '$SANDBOX_NAME': maximum length is 19 characters"
 [[ "$SANDBOX_NAME" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || fail "invalid sandbox name '$SANDBOX_NAME': expected a DNS-1123 label (lowercase letters, digits, internal hyphens)"
+
+if [[ "$WAKE" == 1 ]]; then
+    openshell_cmd sandbox exec "$SANDBOX_NAME" --no-tty --no-login-shell -- \
+        bash "$PAYLOAD_IMAGE_DIR/runtime/supervisor.sh" wake </dev/null
+    exit 0
+fi
+
 SANDBOX_FROM="${SANDBOX_FROM_OVERRIDE:-${GATOR_SANDBOX_FROM:-$(resolve_manifest_path "$SANDBOX_FROM_DEFAULT")}}"
 RUN_MODE="${RUN_MODE_OVERRIDE:-$RUNTIME_MODE}"
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_OVERRIDE:-$RUNTIME_POLL_INTERVAL_SECONDS}"
@@ -707,7 +737,6 @@ done
 
 PAYLOAD_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/openshell-agent.XXXXXX")"
 PAYLOAD_DIR="$PAYLOAD_PARENT/payload"
-PAYLOAD_IMAGE_DIR="/etc/openshell/agent-payload"
 cleanup_payload() {
     rm -rf "$PAYLOAD_PARENT"
 }
@@ -809,7 +838,7 @@ prepare_immutable_sandbox_source() {
         tar --exclude './gator/logs' --exclude './logs' -cf - .
     ) | (
         cd "$build_context"
-        tar -xf -
+        tar -xpf -
     )
 
     rm -rf "$build_context/openshell-agent-payload"
@@ -973,6 +1002,10 @@ case "$HARNESS" in
             "CODEX_MODEL=${CODEX_MODEL:-$HARNESS_MODEL}"
             "CODEX_REASONING=${CODEX_REASONING:-$HARNESS_REASONING}"
         )
+        codex_claims="$(ruby "$SCRIPT_DIR/runtime/harnesses/codex/host-claims.rb")"
+        if [[ -n "$codex_claims" ]]; then
+            HARNESS_ENV_ARGS+=("CODEX_AUTH_CLAIMS=$codex_claims")
+        fi
         ;;
 esac
 
@@ -1008,12 +1041,30 @@ run_agent_sandbox
 # behavior for other users. The supervisor picks them up on its settings poll.
 # A failure leaves the gateway default (manual proposal approval) in effect, so
 # warn instead of tearing down the running sandbox.
+# The gateway rejects a sandbox value for a key it sets globally, and the global
+# value applies. Skip such keys, and warn only when the global value differs.
+# If the global settings can't be read, try every key as before.
+global_setting() {
+    # The response can exceed the limit on process arguments, so use stdin.
+    printf '%s' "$GLOBAL_SETTINGS_JSON" | ruby -rjson -e '
+        value = JSON.parse(STDIN.read).dig("settings", ARGV[0])
+        print value unless value.nil? || value == "<unset>"
+    ' "$1" 2>/dev/null
+}
 if ((SETTING_COUNT > 0)); then
     log "Configuring sandbox settings."
+    GLOBAL_SETTINGS_JSON="$(openshell_cmd settings get --global --json 2>/dev/null || true)"
 fi
 for ((setting_index = 0; setting_index < SETTING_COUNT; setting_index++)); do
     key_var="SETTING_${setting_index}_KEY"
     value_var="SETTING_${setting_index}_VALUE"
+    global_value="$(global_setting "${!key_var}")" || global_value=""
+    if [[ -n "$global_value" ]]; then
+        if [[ "$global_value" != "${!value_var}" ]]; then
+            log "warning: gateway '$GATEWAY' sets '${!key_var}' globally to '$global_value', not '${!value_var}'; the global value applies to sandbox '$SANDBOX_NAME'."
+        fi
+        continue
+    fi
     if ! openshell_cmd settings set "$SANDBOX_NAME" --key "${!key_var}" --value "${!value_var}" >/dev/null; then
         log "warning: could not set '${!key_var}' on sandbox '$SANDBOX_NAME'; if the gateway manages it globally, the global value applies."
     fi

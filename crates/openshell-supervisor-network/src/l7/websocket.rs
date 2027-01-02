@@ -462,6 +462,11 @@ pub(super) struct RelayOptions<'a> {
     pub(super) middleware_session: Option<openshell_supervisor_middleware::WebSocketSession>,
     pub(super) middleware_context: Option<&'a L7EvalContext>,
     pub(super) deny_uninspected_credentials: bool,
+    /// Whether the endpoint opted into WebSocket credential rewriting. The
+    /// placeholder checks fire only when it is on: with rewriting off a
+    /// marker in a text message is inert text and forwards unchanged, while
+    /// rewriting on with no usable resolver keeps failing closed.
+    pub(super) credential_rewrite: bool,
 }
 
 /// Relay an upgraded WebSocket connection with optional client text inspection,
@@ -1271,14 +1276,22 @@ where
     let resolver = live_resolver
         .as_ref()
         .map_or(options.resolver, |(resolver, _)| resolver.as_deref());
-    if options.deny_uninspected_credentials
+    // Rewriting on with no usable resolver (detached or revoked credentials)
+    // keeps failing closed, exactly as before. With rewriting off the
+    // message's markers are inert: nothing resolves them, so the text
+    // forwards unchanged.
+    if options.credential_rewrite
+        && options.deny_uninspected_credentials
         && resolver.is_none()
         && contains_reserved_credential_marker(&text)
     {
         emit_uninspected_credential_denial(host, port, options.policy_name, "websocket-text");
         return Err(terminate(
             WebSocketTerminationCause::PolicyDenial,
-            miette!("websocket credential placeholder denied because rewrite is disabled"),
+            miette!(
+                "websocket credential placeholder denied: rewriting is enabled \
+                 but no usable credentials are available to resolve it",
+            ),
         ));
     }
 
@@ -1353,7 +1366,7 @@ where
                     )
                 }
             })?
-    } else if contains_reserved_credential_marker(&text) {
+    } else if options.credential_rewrite && contains_reserved_credential_marker(&text) {
         return Err(terminate(
             WebSocketTerminationCause::MiddlewareFailure,
             miette!("websocket credential placeholder resolution failed"),
@@ -1434,6 +1447,7 @@ fn check_binary_message(
         let target = openshell_core::secrets::redact_target_for_policy(&inspector.target)
             .map_err(|error| terminate(WebSocketTerminationCause::PolicyDenial, miette!(error)))?;
         let upgrade = L7RequestInfo {
+            is_websocket: true,
             action: "GET".into(),
             target,
             query_params: inspector.query_params.clone(),
@@ -1498,6 +1512,7 @@ fn inspect_websocket_text_message(
     }
 
     let request_info = L7RequestInfo {
+        is_websocket: true,
         action: "WEBSOCKET_TEXT".to_string(),
         target: inspector.target.clone(),
         query_params: inspector.query_params.clone(),
@@ -1565,6 +1580,7 @@ fn inspect_graphql_websocket_message(
             graphql,
         } => {
             let request_info = L7RequestInfo {
+                is_websocket: true,
                 action: "WEBSOCKET_TEXT".to_string(),
                 target: inspector.target.clone(),
                 query_params: inspector.query_params.clone(),
@@ -2672,6 +2688,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: false,
+            credential_rewrite: true,
         }
     }
 
@@ -2702,6 +2719,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: false,
+            credential_rewrite: true,
         };
         let result = relay_client_to_server(
             &mut relay_read,
@@ -3011,6 +3029,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: false,
+            credential_rewrite: true,
         };
         let result = relay_client_to_server(
             &mut relay_read,
@@ -3093,6 +3112,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: true,
+            credential_rewrite: false,
         };
         let result = relay_client_to_server(
             &mut relay_read,
@@ -3154,6 +3174,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: true,
+            credential_rewrite: false,
         };
         let result = relay_client_to_server(
             &mut relay_read,
@@ -3201,6 +3222,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: false,
+            credential_rewrite: true,
         };
         let reached_write = tokio::sync::Barrier::new(2);
         let release_write = tokio::sync::Barrier::new(2);
@@ -3263,6 +3285,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: true,
+            credential_rewrite: false,
         };
         let result = relay_client_to_server(
             &mut relay_read,
@@ -3355,6 +3378,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: false,
+            credential_rewrite: true,
         };
         let result = relay_client_to_server(
             &mut relay_read,
@@ -3398,6 +3422,7 @@ network_policies:
             middleware_session: None,
             middleware_context: None,
             deny_uninspected_credentials: false,
+            credential_rewrite: true,
         };
         let result = relay_client_to_server(
             &mut relay_read,
@@ -3955,6 +3980,7 @@ network_policies:
                     middleware_session: None,
                     middleware_context: None,
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -4373,6 +4399,7 @@ network_policies:
                     middleware_session: Some(session),
                     middleware_context: None,
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -4501,6 +4528,7 @@ network_policies:
                     middleware_session: Some(session),
                     middleware_context: None,
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -4572,6 +4600,7 @@ network_policies:
                     middleware_session: Some(session),
                     middleware_context: None,
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -5176,6 +5205,7 @@ network_policies:
                     middleware_session: Some(session),
                     middleware_context: Some(&ctx),
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -5317,6 +5347,7 @@ network_policies:
                     middleware_session: Some(session),
                     middleware_context: None,
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -5493,6 +5524,7 @@ network_policies:
                     middleware_session: Some(session),
                     middleware_context: None,
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -5597,6 +5629,7 @@ network_policies:
                     middleware_session: Some(session),
                     middleware_context: None,
                     deny_uninspected_credentials: false,
+                    credential_rewrite: true,
                 },
             )
             .await
@@ -5909,14 +5942,28 @@ network_policies:
 
     #[tokio::test]
     async fn read_only_websocket_closes_before_forwarding_a_single_binary_frame() {
-        let policy = "
+        // A broader read-write REST endpoint admits the same GET, but it does
+        // not serve WebSocket traffic, so it must not lift the limit.
+        for fallback in [
+            "",
+            "- {host: feed.test, port: 443, path: /**, protocol: rest, access: read-write, enforcement: enforce}",
+        ] {
+            read_only_websocket_refuses_binary(fallback).await;
+        }
+    }
+
+    async fn read_only_websocket_refuses_binary(fallback: &str) {
+        let policy = format!(
+            "
 network_policies:
   feed:
     endpoints:
-      - {host: feed.test, port: 443, protocol: websocket, access: read-only, enforcement: enforce}
-    binaries: [{path: /usr/bin/node}]
-";
-        let engine = OpaEngine::from_strings(TEST_POLICY, policy).expect("WebSocket policy");
+      - {{host: feed.test, port: 443, path: /feed, protocol: websocket, access: read-only, enforcement: enforce}}
+      {fallback}
+    binaries: [{{path: /usr/bin/node}}]
+"
+        );
+        let engine = OpaEngine::from_strings(TEST_POLICY, &policy).expect("WebSocket policy");
         let tunnel = engine
             .clone_engine_for_tunnel(engine.current_generation())
             .expect("tunnel engine");
@@ -5934,7 +5981,7 @@ network_policies:
                 engine: &tunnel,
                 ctx: &ctx,
                 enforcement: EnforcementMode::Enforce,
-                target: "/".into(),
+                target: "/feed".into(),
                 query_params: HashMap::new(),
                 graphql_policy: false,
             }),
@@ -6066,22 +6113,18 @@ network_policies:
     }
 
     #[tokio::test]
-    async fn credentialed_endpoint_denies_text_placeholder_without_rewrite() {
-        let frame = masked_frame(
-            true,
-            OPCODE_TEXT,
-            br#"{"token":"openshell:resolve:env:API_TOKEN"}"#,
-        );
+    async fn credentialed_endpoint_forwards_text_placeholder_without_rewrite() {
+        let text = br#"{"token":"openshell:resolve:env:API_TOKEN"}"#;
+        let frame = masked_frame(true, OPCODE_TEXT, text);
 
         let (result, output) = run_client_to_server_guarded(frame).await;
 
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("rewrite is disabled")
+        result.expect("marker text must forward with rewriting off");
+        assert_eq!(
+            decode_masked_text_frame(&output),
+            String::from_utf8_lossy(text),
+            "the message must arrive unresolved"
         );
-        assert!(output.is_empty());
     }
 
     #[tokio::test]
@@ -6227,6 +6270,58 @@ network_policies:
             assert!(!message.contains(&payload));
             assert!(!message.contains("secret_len"));
             assert!(!message.contains("payload_len"));
+        }
+    }
+    /// A text message containing reserved credential marker text forwards
+    /// unchanged when WebSocket credential rewriting is off, and the
+    /// connection survives — for a provider-credentialed endpoint
+    /// (`deny_uninspected_credentials`) and for a sandbox with no credentials
+    /// at all. Without a resolver the markers are inert: nothing resolves
+    /// them, so no secret can appear (the WebSocket path of #5832).
+    #[tokio::test]
+    async fn rewrite_off_websocket_forwards_marker_text_unchanged() {
+        let text = "history mentions openshell:resolve:env: and a stale \
+                    openshell:resolve:env:v999_DISCORD_BOT_TOKEN";
+        for deny_uninspected in [true, false] {
+            let input = masked_frame(true, OPCODE_TEXT, text.as_bytes());
+            let (mut client_write, mut relay_read) = tokio::io::duplex(4096);
+            let (mut relay_write, mut upstream_read) = tokio::io::duplex(4096);
+            client_write.write_all(&input).await.unwrap();
+            drop(client_write);
+
+            let mut options = RelayOptions {
+                policy_name: "test-policy",
+                assembly_budget: WebSocketAssemblyBudget::default(),
+                resolver: None,
+                generation_guard: None,
+                provider_credentials: None,
+                target: "/socket",
+                inspector: None,
+                compression: WebSocketCompression::None,
+                middleware_session: None,
+                middleware_context: None,
+                deny_uninspected_credentials: deny_uninspected,
+                credential_rewrite: false,
+            };
+            let result = relay_client_to_server(
+                &mut relay_read,
+                &mut relay_write,
+                "gateway.example.test",
+                443,
+                &mut options,
+            )
+            .await;
+            result.unwrap_or_else(|error| {
+                panic!("marker text must forward with rewriting off (deny={deny_uninspected}): {error:?}")
+            });
+            drop(relay_write);
+            let mut output = Vec::new();
+            upstream_read.read_to_end(&mut output).await.unwrap();
+            assert_eq!(
+                decode_masked_text_frame(&output),
+                text,
+                "the message must arrive unchanged (deny={deny_uninspected})"
+            );
         }
     }
 }

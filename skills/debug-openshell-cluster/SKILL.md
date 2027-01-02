@@ -50,6 +50,12 @@ Use `openshell --help` and nested `--help` output as the authority for the insta
 
 ## Workflow
 
+For floating dev Helm upgrades, chart version `0.0.0-dev` uses the source commit
+SHA as `appVersion` and the default gateway, supervisor, and sandbox runtime
+image tag. Compare the installed chart's `appVersion` with rendered images and
+any image overrides when diagnosing version skew. Upgrades roll gateway and
+shared supervisor workloads; existing user sandbox pods keep their runtime.
+
 For gateway rollout skew, compare per-pod supervisor session and host counts.
 Idle sessions rebalance gradually after scale-out. Gateway Deployments default
 to one surge pod, zero unavailable pods, and ten seconds of stable readiness;
@@ -2033,6 +2039,7 @@ credential failures.
 | Kubernetes gateway pod crash loops | Missing secret, bad DB URL, bad TLS config | `kubectl -n openshell logs deployment/openshell -c openshell-gateway` or `kubectl -n openshell logs statefulset/openshell -c openshell-gateway` |
 | Mutating RPCs return `UNAVAILABLE` with "timed out waiting for a concurrent mutation" | Advisory-lock contention, a full lock pool on one replica (4 connections unless `database_lock_max_connections` is set), a slow PostgreSQL, or older gateways still running during an upgrade | `openshell_server_mutation_lock_timeouts_total`, `openshell_server_mutation_lock_connections_in_use` against its capacity, the `detail` field of `mutation lock acquisition timed out` in gateway logs, `mutation lock held longer than the lock wait timeout` warnings and `openshell_server_mutation_lock_hold_seconds`, the `pg_locks` query in Step 6 |
 | RPCs fail after about 5 seconds with `UNAVAILABLE` `DATABASE_UNAVAILABLE` or "database unavailable: pool timed out" | PostgreSQL unreachable or not answering, or every data-pool connection busy | `database health check` warnings and `/readyz` on the gateway, PostgreSQL logs, `database_max_connections` and the connection sizing in the High Availability guide |
+| Database errors with `invalid peer certificate: UnknownIssuer` (or `BadSignature`) after a PostgreSQL CA rotation | The gateway still trusts the CA bundle it loaded from `sslrootcert` at its first connection: the bundle changed but the gateway was not restarted and `database_tls_reload_interval_seconds` is unset, or the mounted bundle lacks the CA the server now presents | The `sslrootcert` path in `OPENSHELL_DB_URL` and that file's contents, `database CA bundle changed` or `could not read the database CA bundle` in gateway logs, the chain the server presents (`openssl s_client -starttls postgres -connect HOST:5432 -showcerts`) |
 | Kubernetes gateway pod Running but never Ready, logging `database unreachable; retrying` | The gateway started while PostgreSQL was unreachable and waits for it | PostgreSQL pod and Service endpoints, the host and port in the database URL, network policy between the gateway and PostgreSQL |
 | Mutating RPCs return `INTERNAL` with "could not open a mutation lock connection" | PostgreSQL out of connection slots, restarting, or unreachable | `openshell_server_mutation_lock_errors_total`, PostgreSQL logs, `SELECT count(*) FROM pg_stat_activity` against `max_connections`, `database_max_connections` and `database_lock_max_connections`, the connection sizing in the High Availability guide |
 | `helm upgrade` fails with an `autoscaling.*` message | HPA values invalid: missing `resources.requests` (or `resources.limits`), `maxReplicas` above 1 without `server.externalDbSecret` (or on a StatefulSet without `workload.allowMultiReplicaStatefulSet`), no metric target, or min/max out of order. "`minReplicas` and `maxReplicas` are not set" means `--reuse-values` kept a release without the chart's autoscaling defaults | Fix the values named in the error; upgrade with `--reset-then-reuse-values` instead of `--reuse-values` |
@@ -2218,8 +2225,12 @@ migrated. Verify unchanged workload identity and successful reconnection.
 
 Installation versions remain stable across control-session reconnects and
 unrelated configuration edits. Snapshot revisions can change as consumer freshness
-hints advance. There are at most 16 indexed workspaces and four concurrent
-refreshes; idle workers stop after five seconds and restart on demand. Reader
+hints advance. Retained workspace indexes target `16 * auth.discovery.max_workspace_cache_bytes`
+(including 4 KiB per-slot overhead plus workspace key length), preferring stopped
+unreferenced slots over active/sleeping workers and retrying eviction on refresh,
+reader release, and idle worker exit (temporary overshoot is allowed only while
+all candidates are actively referenced). There are four concurrent refreshes; idle
+workers stop after five seconds and restart on demand. Reader
 cancellation does not cancel initial hydration. `UNAVAILABLE` includes storage,
 synchronization and index readiness failure; ready Pods do not establish healthy
 public ingress. Frames refresh on committed changes and authenticated peer
@@ -2315,8 +2326,10 @@ Check `openshell.gateway.auth.discovery.max_watches` (128) and
 counts on each gateway. Discovery is Experimental: upgrade gateways, supervisors,
 and consumers together when moving from leases to installation reports; mixed
 versions and rollback to the lease format are unsupported. Owner heartbeat renewal alone does not trigger a discovery scan. For `RESOURCE_EXHAUSTED`
-cache errors, check `max_workspace_cache_bytes` (64 MiB per workspace, at most 16
-cached workspaces) and gateway memory before raising it. All-workspaces has no 64-row ceiling, and platform
+cache errors, check `max_workspace_cache_bytes` (64 MiB per workspace; combined
+target budget is `16 * max_workspace_cache_bytes` including per-slot overhead,
+with temporary overshoot only while all slots are actively referenced) and
+gateway memory before raising it. All-workspaces has no 64-row ceiling, and platform
 consumers do not take per-tenant permits.
 Workspace users retain membership checks and cannot request platform scope.
 
@@ -2362,8 +2375,10 @@ readiness and the Envoy admin listener serve different purposes; keep both
 private and check an advertised application after rollout.
 For source builds and Linux component tests, follow the router crate README;
 the router uses a separate Cargo workspace.
-The `features/service-router-envoy` E2E suite uses the `k3s-service-router-envoy`
-installer to test the chart's proxy against real discovery and shared supervisors.
+The `features/service-router-envoy` E2E suite uses `--environment ubuntu-k3s
+--feature envoy-shared --feature app-listener-tls --feature config-push
+--feature service-router-envoy --installer k3s` to test the
+chart's proxy against real discovery and shared supervisors.
 Use `workspaces: [name]` for a single workspace or `all_workspaces: true`; the
 module accepts only HTTPS with a discovery client certificate. It rejects
 loopback, link-local, unspecified, and multicast supervisor addresses. Transient

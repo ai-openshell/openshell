@@ -92,7 +92,7 @@ four shared hosts, scales gateways from one to two to three, and verifies that
 each gateway receives established sessions. It rolls the gateway Deployment
 with active local and peer relays, checks that terminating gateways wait for
 those streams, and verifies unchanged workload PIDs and data-plane Pod UIDs.
-It runs in the E2E matrix on the `k3s-session-migration` tmachine installer,
+The E2E matrix pairs `k3s` with `ubuntu-k3s+postgres+session-migration`,
 which provides the external PostgreSQL fixture.
 
 ### Gateway metrics
@@ -138,12 +138,12 @@ and the listener uses the IP address from `--runtime-listen`. Set
 Build the gateway, supervisor, and sandbox images from the same branch so all
 three support the routed runtime connection and the assignment stream.
 `workspace` is reserved and rejected.
-Omit the field to disable it. The `k3s-shared-supervisor` installer
+Omit the field to disable it. The `shared-supervisor` feature
 (`ci/values-supervisor.yaml`) runs the `drivers/kubernetes` `shared-supervisor`
 package: sandbox instances on the one supervisor keep their own credentials,
 policy and routes.
 
-The `k3s-additional-ca-shared` installer runs additional destination CA
+The `additional-ca` and `shared-supervisor` combination runs additional destination CA
 coverage against the same one-member pool. Run the
 `drivers/kubernetes/additional-ca` and `features/additional-ca` suites with
 that installer to check delivery through launch material and destination trust.
@@ -152,8 +152,8 @@ on that installer to verify CA retirement after gateway restart and sandbox
 stop/start, requiring an upstream TLS `unknown_ca` alert rather than only a failed
 fetch, then restores the release's CA configuration.
 
-The `k3s-spire` installer stages pinned SPIRE charts
-(`ci/values-spire-broker-stack.yaml`) and the `openshell.gateway.spiffe_broker`
+The `spire` feature on `ubuntu-k3s` stages pinned SPIRE charts
+(`ci/values-spire-broker-stack.yaml`). The `spire` feature applies the `openshell.gateway.spiffe_broker`
 overlay (`ci/values-supervisor-spiffe.yaml`) over TLS, using Sandbox CR UID
 registrations and enforced Kubernetes authorization. Two suites run on it. The
 `drivers/kubernetes` `spire` package checks provider exchange under each
@@ -170,14 +170,14 @@ bearer.
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite drivers/kubernetes/spire \
-  --environment ubuntu-k3s --installer k3s-spire
+  --environment ubuntu-k3s --feature spire --installer k3s
 
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-spire \
-  --environment ubuntu-k3s --installer k3s-spire
+  --environment ubuntu-k3s --feature spire --installer k3s
 ```
 
-Run the same `drivers/kubernetes/spire` suite with `--installer k3s-spire-dedicated`
+Run the same `drivers/kubernetes/spire` suite with `--environment ubuntu-k3s --feature spire-dedicated --installer k3s`
 to check dedicated supervisors with `provider_spiffe_identity_source: gateway`
 (`ci/values-dedicated-spiffe.yaml`). Both installers exercise client credentials
 and token exchange.
@@ -187,15 +187,15 @@ identities, and a node alias distributes Sandbox registrations to all eligible
 agents. Exact-ID mode remains available for a fixed endpoint. The installed
 SPIRE version and operator must expose the experimental Broker API.
 
-The destructive `kubernetes-shared-supervisor-node` package (installer
-`k3s-shared-supervisor-node`, `ci/values-supervisor-node.yaml`) covers
+The destructive `kubernetes-shared-supervisor-node` package (feature
+`supervisor-per-node`, `ci/values-supervisor-node.yaml`) covers
 `supervisor_topology: node`. It needs two nodes or more, so CI skips it until
 the tmachine k3s environments run several nodes (#6249).
 
 ### Shared supervisor high availability
 
-The destructive `kubernetes-spire-node-local` package (installer
-`k3s-spire-node-local`) validates direct node-local Broker TCP routing. The
+The destructive `kubernetes-spire-node-local` package (features
+`spire-node-local, postgres`) validates direct node-local Broker TCP routing. The
 chart injects `OPENSHELL_NODE_IP` from `status.hostIP` for
 `spiffe_broker.node_local_port`; it creates no Broker Service. The installer
 uses an external PostgreSQL fixture and a gateway Deployment; the test moves
@@ -240,15 +240,15 @@ and in-memory state:
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-shared-supervisor \
-  --environment ubuntu-k3s --installer k3s-shared-supervisor-ha
+  --environment ubuntu-k3s --feature postgres --feature ha-shared --installer k3s
 ```
 
 The rendered gateway configuration and supervisor Pod template do not
 depend on `supervisor.replicas`; `deploy/helm/test-supervisor-pool-scaling.sh`
 (part of `mise run helm:test`) renders a pool at 1, 2, and 3 replicas and
 fails if anything but the replica count differs. The destructive
-`kubernetes-shared-supervisor-scaling` suite (installer
-`k3s-shared-supervisor-scaling`) starts from a one-member pool
+`kubernetes-shared-supervisor-scaling` suite (feature
+`supervisor-scaling`) starts from a one-member pool
 (`ci/values-supervisor-ha-scaling.yaml`), then runs `helm upgrade
 --reuse-values --set supervisor.replicas=2` and back to 1 against the chart
 the installer used (`OPENSHELL_TEST_KUBE_CHART`), probing exec and
@@ -335,8 +335,9 @@ by replacing dedicated Pods; a container restart keeps the old Pod configuration
 and discovery withholds endpoints whose port differs from the current gateway.
 Exercise three sandboxes with distinct service responses through the proxy;
 withdraw one service and verify the other sandboxes remain reachable. The
-`features/service-router-envoy` suite runs against both the shared and dedicated
-tmachine installers. Both install the pinned Envoy Gateway fixture with an
+`features/service-router-envoy` suite pairs `envoy-shared` or `envoy` with
+`app-listener-tls`, then selects `config-push` and `service-router-envoy`
+in that order. Both rows deploy the pinned Envoy Gateway fixture with an
 internal ClusterIP data plane. The suite checks direct-router traffic and the
 chart-created Gateway/TLSRoute path using the same routing and withdrawal
 assertions. A local run needs the fixture's `eg` GatewayClass, chart-owned
@@ -628,10 +629,10 @@ offline tmachine environment rather than reusing a developer cluster:
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-autoscaling \
-  --environment ubuntu-k3s-autoscaling --installer k3s-autoscaling
+  --environment ubuntu-k3s --feature autoscaling --feature postgres --feature config-push --installer k3s
 ```
 
-The installer provisions KEDA and Prometheus; the test creates real sandboxes
+The environment provisions KEDA and Prometheus; the test creates real sandboxes
 to cross the HPA deadband around the 75% capacity targets, checks holds at target
 occupancy and stabilized scale-in, and probes workload continuity. CPU/memory triggers are
 disabled only for this capacity fixture. It uses shorter scale-down timings
@@ -725,10 +726,10 @@ fields, following the documented request-ID semantics.
 
 
 The opt-in application listener's E2E checks are the
-`tests/suites/drivers/kubernetes/app-listener` suite, which CI runs on the
-tmachine `k3s-app-listener` (dedicated) and `k3s-app-listener-shared` installers.
+`tests/suites/drivers/kubernetes/app-listener` suite. CI selects
+`app-listener-tls, app-listener` and adds `listener-pool` or `config-push` as needed.
 
-The destructive `kubernetes-ha` suite (installer `k3s-ha`) covers gateway
+The destructive `kubernetes-ha` suite (features `postgres, ha`) covers gateway
 high availability. It validates sandbox create/watch and exec while gateway
 replicas scale up, scale down, and rotate. It also keeps a long-running sandbox
 alive and runs upload/download operations while gateway pods roll, so file sync
@@ -848,7 +849,7 @@ The `credential-driver-vault` Skaffold profile applies
 `ci/values-credential-driver-vault.yaml`. Its external OpenBao/Vault backend
 must expose HTTPS at the configured service DNS name and publish the issuing CA
 certificate as the `ca.crt` key in the `openbao-ca` ConfigMap. The e2e fixture
-(`tests/tmachine/ansible/playbooks/k3s-openbao.yaml`) generates that CA and an
+(`tests/tmachine/features/openbao`) generates that CA and an
 `openbao-0` DNS alias its certificate covers.
 The Helm value
 `server.credentialDrivers.vault.caConfigMapName` mounts that key into the
@@ -945,7 +946,7 @@ nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
 The opt-in `deploy/helm/openshell/ci/values-app-listener.yaml` enables the
 supervisor listener at port 9443 without discovery or a proxy. Provision the
 operator TLS Secret and an ingress-client NetworkPolicy first
-(`tests/tmachine/ansible/playbooks/k3s-app-listener-tls.yaml` shows the
+(`tests/tmachine/features/app-listener-tls/generate.sh` shows the
 Secret). Keep the fixture disabled
 in default profiles. Dedicated and shared supervisors expose app ports on their
 Pod IPs without app Services. Select the member owning the sandbox; automatic

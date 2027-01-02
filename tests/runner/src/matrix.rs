@@ -64,11 +64,16 @@ impl Suite {
     }
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
 struct Row {
     suite: String,
     environment: String,
+    #[serde(default)]
+    features: Vec<String>,
+    /// This row needs the standalone driver even if other rows use the same installer.
+    #[serde(default, skip_serializing)]
+    kubernetes_driver: bool,
     installer: String,
 }
 
@@ -81,14 +86,14 @@ pub struct Select<'a> {
 }
 
 /// One job of the GitHub Actions matrix. The workflow passes `suite`,
-/// `environment` and `installer` back to `run --matrix`; the other fields are
+/// `environment`, `features` and `installer` back to `run --matrix`; the other fields are
 /// what it needs before the runner starts.
 #[derive(Debug, Serialize)]
 pub struct Job<'a> {
-    suite: &'a str,
+    #[serde(flatten)]
+    row: &'a Row,
     family: &'a str,
-    environment: &'a str,
-    installer: &'a str,
+    label: String,
     /// The suffix of the results artifact's name.
     artifact: String,
     /// The prebuilt bundle artifact of the suite's workspace, without the
@@ -98,11 +103,11 @@ pub struct Job<'a> {
 
 impl Select<'_> {
     /// Whether to run a row of `suite` installed by `installer`.
-    fn admits(&self, suite: &Suite, installer: &Installer) -> bool {
+    fn admits(&self, suite: &Suite, needs_driver: bool) -> bool {
         let in_family = self.family.is_none_or(|family| {
             suite.family == family || suite.family.starts_with(&format!("{family}/"))
         });
-        in_family && (!installer.kubernetes_driver || self.kubernetes_driver)
+        in_family && (!needs_driver || self.kubernetes_driver)
     }
 }
 
@@ -117,6 +122,7 @@ impl Matrix {
         let matrix: Self = serde_saphyr::from_str(yaml)?;
         let mut seen = BTreeSet::new();
         for row in &matrix.rows {
+            tmachine::validate_selection(&row.environment, &row.features)?;
             let at = format!(
                 "row {{ suite: {}, environment: {}, installer: {} }}",
                 row.suite, row.environment, row.installer
@@ -131,9 +137,27 @@ impl Matrix {
                 "{at}: no installer {} under installers",
                 row.installer
             );
-            ensure!(seen.insert(row), "{at} is listed twice");
+            let key = (&row.suite, &row.environment, &row.features, &row.installer);
+            ensure!(seen.insert(key), "{at} is listed twice");
         }
         Ok(matrix)
+    }
+
+    pub fn check_row(
+        &self,
+        suite: &str,
+        environment: &str,
+        features: &[String],
+        installer: &str,
+    ) -> Result<()> {
+        ensure!(
+            self.rows.iter().any(|row| row.suite == suite
+                && row.environment == environment
+                && row.features == features
+                && row.installer == installer),
+            "no matrix row for {suite} / {environment} / {installer} with features {features:?}; repeat --feature in row order"
+        );
+        Ok(())
     }
 
     pub fn suites(&self) -> impl Iterator<Item = (&String, &Suite)> {
@@ -157,14 +181,21 @@ impl Matrix {
                 // `load` checked that every row's suite and installer exist.
                 let suite = &self.suites[&row.suite];
                 let installer = &self.installers[&row.installer];
-                select.admits(suite, installer).then(|| Job {
-                    suite: &row.suite,
-                    family: &suite.family,
-                    environment: &row.environment,
-                    installer: &row.installer,
-                    artifact: format!("{}-{}-{}", row.suite, row.environment, row.installer)
-                        .replace('/', "-"),
-                    bundle: format!("openshell-e2e-bundle-{}", suite.family.replace('/', "-")),
+                let needs_driver = row.kubernetes_driver || installer.kubernetes_driver;
+                select.admits(suite, needs_driver).then(|| {
+                    let label = tmachine::Selection {
+                        environment: row.environment.clone(),
+                        features: row.features.clone(),
+                    }
+                    .to_string();
+                    Job {
+                        row,
+                        family: &suite.family,
+                        artifact: format!("{}-{label}-{}", row.suite, row.installer)
+                            .replace('/', "-"),
+                        label,
+                        bundle: format!("openshell-e2e-bundle-{}", suite.family.replace('/', "-")),
+                    }
                 })
             })
             .collect();
@@ -175,4 +206,42 @@ impl Matrix {
         );
         Ok(jobs)
     }
+}
+
+#[test]
+fn additions_distinguish_rows_and_preserve_order() {
+    let matrix = Matrix::parse(
+        r"
+installers: {ha: {}}
+suites: {conformance: {family: conformance}}
+rows:
+  - {suite: conformance, environment: base, features: [postgres], installer: ha}
+  - {suite: conformance, environment: base, features: [ipv6, postgres], installer: ha}
+  - {suite: conformance, environment: plain, installer: ha}
+  - {suite: conformance, environment: base, features: [external-driver], installer: ha, kubernetes_driver: true}
+",
+    )
+    .unwrap();
+    let jobs = matrix
+        .jobs(&Select {
+            family: None,
+            kubernetes_driver: false,
+        })
+        .unwrap();
+    assert_eq!(jobs.len(), 3);
+    let all = matrix
+        .jobs(&Select {
+            family: None,
+            kubernetes_driver: true,
+        })
+        .unwrap();
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[3].label, "base+external-driver");
+    let job = serde_json::to_value(&jobs[1]).unwrap();
+    assert_eq!(job["environment"], "base");
+    assert_eq!(job["features"], serde_json::json!(["ipv6", "postgres"]));
+    assert_eq!(job["label"], "base+ipv6+postgres");
+    assert_ne!(jobs[0].artifact, jobs[1].artifact);
+    assert_eq!(jobs[2].label, "plain");
+    assert!(matrix.check_row("conformance", "base", &[], "ha").is_err());
 }

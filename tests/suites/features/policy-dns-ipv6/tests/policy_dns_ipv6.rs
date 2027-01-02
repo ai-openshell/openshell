@@ -8,7 +8,7 @@
 //! The environment must give sandboxes no IPv4 default route, so the default
 //! `policy_dns_ipv6_egress = "auto"` turns on, and set
 //! `host.openshell.internal` to the test host's IPv6 address, as the `k3s`
-//! installers do on `ubuntu-k3s-ipv6`.
+//! installers do on `ubuntu-k3s+ipv6`.
 
 use std::net::IpAddr;
 

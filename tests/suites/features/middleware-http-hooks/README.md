@@ -1,6 +1,6 @@
 # Registered middleware HTTP hooks
 
-CI runs the suite on k3s with the `k3s-middleware-http-hooks` installer, which
+CI runs the suite on k3s with the `middleware-http-hooks` feature, which
 starts the content-guard example on the node and registers it for supervisors.
 Build the inputs:
 
@@ -12,7 +12,7 @@ Run the suite:
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-k3s --installer k3s-middleware-http-hooks \
+  --environment ubuntu-k3s --feature middleware-http-hooks --installer k3s \
   --family features --package middleware-http-hooks
 ```
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! KEDA, Prometheus and Kubernetes' HPA controller are installed by the
-//! k3s-autoscaling installer. Only sandbox API calls change the load here:
+//! `autoscaling` feature. Only sandbox API calls change the load here:
 //! the test never patches replicas, injects metrics or upgrades Helm values.
 
 use std::time::Duration;

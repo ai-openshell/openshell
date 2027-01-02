@@ -2558,8 +2558,12 @@ async fn sandbox_template_create_sends_non_default_workspace_in_scope_and_metada
                 &server.endpoint,
                 "gpu-kata",
                 Some("registry.example.com/agent:latest"),
-                Some("2"),
-                Some("4Gi"),
+                run::TemplateQuantities {
+                    cpu: Some("2"),
+                    cpu_request: Some("500m"),
+                    memory: Some("4Gi"),
+                    memory_request: Some("1Gi"),
+                },
                 Some(GpuResourceRequirements { count: Some(1) }),
                 Some(r#"{"kubernetes":{"pod":{"node_selector":{"pool":"gpu"}}}}"#),
                 Some("5m"),
@@ -2602,7 +2606,9 @@ async fn sandbox_template_create_sends_non_default_workspace_in_scope_and_metada
                 .as_ref()
                 .expect("resources should be sent");
             assert_eq!(resources.cpu, "2");
+            assert_eq!(resources.cpu_request, "500m");
             assert_eq!(resources.memory, "4Gi");
+            assert_eq!(resources.memory_request, "1Gi");
             assert_eq!(resources.gpu.as_ref().and_then(|gpu| gpu.count), Some(1));
             assert!(spec.driver_config.is_some());
             let startup = spec
@@ -2694,8 +2700,7 @@ async fn sandbox_template_create_allows_omitted_image() {
                 &server.endpoint,
                 "base",
                 None,
-                None,
-                None,
+                run::TemplateQuantities::default(),
                 None,
                 None,
                 None,

@@ -331,7 +331,7 @@ jobs:
           ENVIRONMENT: ${{ matrix.environment }}
         run: |
           set -euo pipefail
-          bash tasks/scripts/tmachine-ci.sh build "$ENVIRONMENT" .#tmachine
+          bash tasks/scripts/tmachine-ci.sh build "$ENVIRONMENT"
           nix run .#tmachine -- test "${ENVIRONMENT}" none boot
 
   # Built here, in parallel with the other builds, instead of in

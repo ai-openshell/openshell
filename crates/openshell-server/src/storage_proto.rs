@@ -263,13 +263,15 @@ mod tests {
     // JWT Bearer adds strategy 8 and profile fields 8 and 9. Public profiles
     // and durable refresh rows share the JwtBearerScopePlacement enum.
     // Provisioning-event imports add a public-only relay operation.
+    // SandboxResources adds CPU and memory requests 4 and 5; empty mirrors the limit.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "bc0da01db89a7095e2af7d9da5f319871ebe3dcda40466d88012b08f1b0a8c0a";
+        "13f9d2c7ac2c7ee0115aef254fc700f3288db3dcd554f42b3d146732c5c90dbd";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     // Fields 119 and 120 pin the JWT audience and scope placement at configuration.
+    // Stored templates carry the same SandboxResources request fields.
     const DURABLE_SCHEMA_SHA256: &str =
-        "be48ee152fc0b48fcdf7696fe340a48b5078cd47ab90f546e3e1fd272cc47641";
+        "0dd36e01324af96197c8551789c35e53a02700ae103d09e63e1dfe29395f105b";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "8b97e8e6deadae118eb02155fc2c254e640acc2d38f769eeee4e062a6eabc7f6";
     // Encoded with the schema that omitted stable_placeholder. Keep these
@@ -843,6 +845,18 @@ mod tests {
             ),
             "the public/durable schema inventory changed; review API and storage ownership, preserve prior-payload decoding, and update the reviewed fingerprints"
         );
+    }
+
+    #[test]
+    fn legacy_sandbox_resources_decode_without_requests() {
+        // Encoded before SandboxResources fields 4 and 5 existed: cpu "1", memory "512Mi".
+        let bytes = legacy_bytes("0a013112053531324d69");
+        let resources = openshell_core::proto::SandboxResources::decode(bytes.as_slice())
+            .expect("legacy sandbox resources must decode");
+        assert_eq!(resources.cpu, "1");
+        assert_eq!(resources.memory, "512Mi");
+        assert!(resources.cpu_request.is_empty());
+        assert!(resources.memory_request.is_empty());
     }
 
     #[test]

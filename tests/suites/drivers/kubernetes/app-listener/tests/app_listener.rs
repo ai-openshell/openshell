@@ -11,9 +11,9 @@
 //! check needs clients inside the cluster, since k3s admits traffic from a
 //! Pod's own node whatever the policies say, so it runs them as Pods.
 //!
-//! The tmachine `k3s-app-listener` and `k3s-app-listener-push` installers
+//! The `app-listener` feature alone and with `config-push`
 //! run dedicated supervisors with poll and push configuration delivery, and
-//! `k3s-app-listener-shared` a shared supervisor pool with push delivery and
+//! adding `listener-pool` gives a shared supervisor pool with push delivery and
 //! metrics on port [`METRICS_PORT`]. [`app_listener::fixture`] lists what they
 //! publish. The shared supervisor's metrics count every sandbox's services,
 //! so the suite runs one test at a time.

@@ -11,8 +11,8 @@
 //! | `OPENSHELL_TEST_KUBE_RELEASE` | The gateway's Helm release name |
 //! | `OPENSHELL_TEST_KUBE_CHART` | The Helm chart the release was installed from, for tests that upgrade it |
 //!
-//! Under `openshell-test-runner`, the tmachine `k3s` and `k3s-ha` installers
-//! publish them (`tests/tmachine/ansible/playbooks/openshell-k3s.yaml`). The
+//! Under `openshell-test-runner`, the tmachine `k3s` installer
+//! publishes them (`tests/tmachine/ansible/playbooks/openshell-k3s.yaml`). The
 //! client is built only from these variables; it never reads `KUBECONFIG` or
 //! `~/.kube/config`, so a test can't reach a cluster the environment didn't
 //! name. A missing variable fails the test; it never skips it.

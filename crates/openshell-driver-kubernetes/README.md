@@ -373,13 +373,13 @@ caller metadata. Legacy Secret-backed claims require the gateway that wrote them
 The destructive `kubernetes-warm-pool` suite checks physical Pod reuse, gateway
 restart recovery before and after claiming, refill, exec, stop/start with a new
 identity, and draining without workspace Secret reads. The
-`k3s-warm-pool-shared-supervisor` installer runs it with shared supervisors and
-`k3s-warm-pool` with dedicated ones:
+`shared-supervisor` and `warm-pool` features run it with shared supervisors and
+`warm-pool` alone with dedicated ones:
 
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-warm-pool \
-  --environment ubuntu-k3s --installer k3s-warm-pool-shared-supervisor
+  --environment ubuntu-k3s --feature shared-supervisor --feature warm-pool --installer k3s
 ```
 
 The Kubernetes API integration test exercises real Sandbox CRD defaulting, Pod
@@ -712,7 +712,8 @@ In a high-availability gateway, only the lease holder reconciles, while any
 replica can serve a lifecycle RPC. A restart marks the CR `Preparing` before it
 creates the supervisor Pod, and reconciliation respects that claim until the
 bootstrap grace period expires, then reaps it: a stale restart is suspended and
-a stale create is deleted. While the claim holds, reconciliation still re-checks
+a stale create is deleted. A create that already released its workload is
+suspended instead, so its workspace survives a node or gateway outage. While the claim holds, reconciliation still re-checks
 resource admission and the namespace workload fence, but defers the generation
 fence and control-path drift checks. The workload
 Pod stays behind its scheduling gate until the request releases the bootstrap.
