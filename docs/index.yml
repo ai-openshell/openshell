@@ -145,6 +145,9 @@ navigation:
 - section: "Upgrade Guides"
   slug: upgrade
   contents:
+  - page: "Single-host gateway"
+    path: upgrade/single-host.mdx
+    slug: single-host
   - page: "0.1.0"
     path: upgrade/0-1-0.mdx
   - page: "Registry Move"

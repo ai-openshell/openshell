@@ -439,7 +439,9 @@ identity belongs in the release manifest. The run ID and attempt distinguish
 reruns without overwriting earlier evidence.
 
 `release-notes.yml` uses Claude Code Action to
-summarize PRs since the previous stable tag. Prereleases retain a `release-notes`
+summarize PRs since the previous stable tag. The workflow appends Docker and
+Podman upgrade instructions and a link to the tagged rollback guide to each
+new set of notes. Prereleases retain a `release-notes`
 artifact, with advisory failures. Stable releases publish the promoted
 prerelease's preview with the prerelease tag replaced by the stable tag. If that
 preview is missing or expired, the Release workflow's notes job generates new

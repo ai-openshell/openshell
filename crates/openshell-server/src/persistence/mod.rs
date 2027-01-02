@@ -17,6 +17,7 @@ pub mod provisioning_events;
 mod refresh_lock_tests;
 mod sandbox_image;
 mod sqlite;
+pub mod sqlite_upgrade;
 mod tls_reload;
 
 pub use crate::storage_proto::{
@@ -563,6 +564,7 @@ impl Store {
             lock_max_connections,
             openshell_core::config::DatabaseAuthMode::Default,
             None,
+            None,
         )
         .await
     }
@@ -577,6 +579,7 @@ impl Store {
         lock_max_connections: Option<u32>,
         auth: openshell_core::config::DatabaseAuthMode,
         tls_reload_interval: Option<std::time::Duration>,
+        local_driver: Option<&str>,
     ) -> CoreResult<PersistenceResult<Self>> {
         let tls_reload = match tls_reload_interval {
             None => None,
@@ -656,7 +659,13 @@ impl Store {
             }
             Ok(async {
                 let store = SqliteStore::connect(url, max_connections).await?;
-                store.migrate().await?;
+                if let Some(driver) = local_driver {
+                    store
+                        .migrate_local_gateway(driver, openshell_core::VERSION)
+                        .await?;
+                } else {
+                    store.migrate().await?;
+                }
                 Ok(Self::Sqlite(store))
             }
             .await)

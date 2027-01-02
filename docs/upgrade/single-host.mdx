@@ -1,0 +1,111 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+title: "Upgrade a single-host gateway"
+sidebar-title: "Single-host gateway"
+description: "Prepare Docker and Podman sandboxes for a gateway upgrade and roll back an offline SQLite database."
+---
+
+Plan downtime for a Docker or Podman gateway that uses SQLite. A new supervisor
+can send bootstrap instructions that an older running sandbox cannot read.
+
+Gateways with the upgrade check compare the driver and gateway version with
+the values recorded in SQLite before running migrations. If either changes
+or no record exists, the gateway refuses to start unless every sandbox is
+`Stopped` or `Completed`. Restarting the same recorded version with the same
+driver skips this check. Older releases such as 0.1.11 lack this protection.
+
+Plan to recreate sandboxes on both drivers unless the target release confirms
+that it can reuse the previous runtime. Stopping and starting a sandbox can
+reuse its workload container. For example, when moving from 0.1.4 to 0.1.11,
+recreate it so the new supervisor and sandbox runtime can communicate.
+
+## Prepare and upgrade
+
+1. Record the gateway version, driver, configuration and both
+   [runtime images](/how-it-works/gateways/configuration#trusted-runtime-image-overrides).
+   Keep the previous artifacts. Block new workloads during the upgrade.
+2. Run `openshell sandbox list --all-workspaces` on the old gateway.
+   Save each sandbox's creation settings, export application data while it
+   still runs and back up volumes separately. For each workspace, run
+   `openshell sandbox stop <name> --workspace <workspace>` and wait for
+   `Stopped`. Resolve unknown or failed states on the old gateway. Verify
+   that no workload containers still run on the host.
+3. Stop the gateway. As its service user, run the following in the database
+   directory, substituting the configured file if needed. Use a new private
+   backup path. SQLite's backup includes committed writes in the WAL.
+
+   ```shell
+   umask 077
+   sqlite3 -readonly openshell.db ".backup before-upgrade.db"
+   sqlite3 -readonly before-upgrade.db 'PRAGMA integrity_check; SELECT max(version) FROM _sqlx_migrations;'
+   ```
+
+4. Verify that SQLite reports `ok`. Record the migration number. Install the new
+   gateway, matching driver, supervisor and sandbox runtime together. Check any
+   pinned image overrides. Start the gateway and verify `openshell status`.
+5. [Create one sandbox](/how-it-works/sandboxes/overview) under a fresh name
+   with the saved settings and restore its data. If the release supports
+   reuse, you can run `openshell sandbox start <name>` instead. Verify that
+   the sandbox reaches `Ready` and can access its data before repeating this
+   for the other workloads. Keep the old stopped sandboxes until you verify
+   the replacements.
+
+## Roll back
+
+Stop workloads and the gateway again. Keep the upgraded database and its
+sidecar files together. Work on a separate copy at a fresh path.
+
+Compare the current migration number with the one you recorded. For an
+upgrade that applied only migration 9, migration 10 or both, use a gateway
+binary that provides `db downgrade` to remove those indexes and their
+migration records in one transaction. The copy retains writes made after
+the upgrade. For example, to return from 0.1.11 to 0.1.4, use migration 8.
+
+```shell
+umask 077
+sqlite3 -readonly openshell.db ".backup rollback.db"
+openshell-gateway db downgrade --database rollback.db --to-migration 8
+sqlite3 -readonly rollback.db 'PRAGMA integrity_check; SELECT max(version) FROM _sqlx_migrations;'
+```
+
+| Target gateway | Last SQLite migration |
+| --- | --- |
+| 0.1.4 through 0.1.6 | 8 |
+| 0.1.7 through 0.1.8 | 9 |
+| 0.1.9 through 0.1.11 | 10 |
+| 0.1.12 through 0.1.14 | 11 |
+| 0.1.15 | 13 |
+
+When returning to 0.1.15 from a gateway that also uses migration 13, run
+the command on the copy with `--to-migration 13`. This clears only the
+recorded runtime. Otherwise a later upgrade can mistake the change for a
+restart and skip the sandbox check.
+
+To return from 0.1.15 to 0.1.14, use `--to-migration 11`. The command can
+undo migration 13 only if its provisioning events table is empty. If the
+table contains events, keep the upgraded database and use the backup
+procedure below.
+
+If the command reports an active sandbox, stop it on the upgraded gateway,
+shut down that gateway and take a fresh copy. If the schema or history
+differs from the expected migrations, investigate before proceeding.
+Never remove migration records by hand.
+
+For other schema changes, including migration 11 which rewrites stored
+records, restore a fresh copy of the pre-upgrade backup instead. **Restoring
+this backup loses later database writes, including revocations.** Reconcile
+those changes and any workloads created since the backup before reopening
+access.
+
+```shell
+umask 077
+sqlite3 -readonly before-upgrade.db ".backup restored.db"
+sqlite3 -readonly restored.db 'PRAGMA integrity_check; SELECT max(version) FROM _sqlx_migrations;'
+```
+
+Verify `ok` and the expected migration number. Restore the previous binaries,
+configuration and images. Set `OPENSHELL_DB_URL` in the gateway service to the
+verified copy, for example `sqlite:///var/lib/openshell/restored.db`. If you
+set `--db-url` on the command line, update that flag too. Restart
+the gateway, check `openshell status` and verify a single workload before
+resuming service.
