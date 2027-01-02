@@ -106,6 +106,12 @@ fn cedar_address_rejection(cedar: &CedarDestination, host: &str, ip: IpAddr) -> 
             "{host} resolves to always-blocked address {ip}, connection rejected"
         ));
     }
+    cedar_policy_rejection(cedar, host, ip)
+}
+
+// Ordinary DNS answers and backend pins have different network safety
+// checks. Both must satisfy every address condition and provider range.
+fn cedar_policy_rejection(cedar: &CedarDestination, host: &str, ip: IpAddr) -> Option<String> {
     let conditions = cedar.address_conditions();
     if !conditions
         .iter()
@@ -157,6 +163,9 @@ fn cedar_provider_rejection(cedar: &CedarDestination, host: &str, ip: IpAddr) ->
 impl openshell_policy_runtime_interface::ResolvedAddressPolicy for CedarDestination {
     fn rejection(&self, host: &str, ip: IpAddr) -> Option<String> {
         cedar_address_rejection(self, host, ip)
+    }
+    fn pinned_gateway_rejection(&self, host: &str, ip: IpAddr) -> Option<String> {
+        cedar_policy_rejection(self, host, ip)
     }
     fn blocks_control_plane(&self, host: &str) -> bool {
         let host = host

@@ -21,8 +21,8 @@ use tracing::debug;
 
 const MAX_IDENTITY_CACHE_ENTRIES: usize = 4096;
 
-#[derive(Clone)]
-struct FileFingerprint {
+#[derive(Debug, Clone)]
+pub(crate) struct FileFingerprint {
     len: u64,
     mtime: Option<(i64, i64)>,
     ctime: Option<(i64, i64)>,
@@ -33,7 +33,7 @@ struct FileFingerprint {
 }
 
 impl FileFingerprint {
-    fn from_metadata(metadata: &Metadata) -> Self {
+    pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
         #[cfg(unix)]
         let (mtime, ctime) = (
             Some((metadata.mtime(), metadata.mtime_nsec())),

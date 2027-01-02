@@ -20,7 +20,7 @@ use super::name::NormalizedName;
 use super::resolver::AddressFamily;
 use crate::proxy::destination::{
     DestinationRequest, DestinationValidationPlan, UpstreamConnector, build_pinned_validation_plan,
-    filter_resolved_addresses, validate_destination,
+    filter_mapping_addresses, validate_destination,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -52,6 +52,10 @@ pub(crate) struct PublishRequest {
     /// Trusted resolver addresses that passed the destination rules of at
     /// least one eligible endpoint, in resolver order.
     pub(crate) pinned_addresses: Vec<IpAddr>,
+    /// Resolver NAT64 verification revision active when IPv6 addresses were
+    /// filtered, including IPv6 gateway aliases. IPv4 and direct test fixtures
+    /// have no revision.
+    pub(crate) nat64_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +72,7 @@ pub(crate) struct ResolvedEndpointRecord {
     pub(crate) expires_at: Instant,
     /// Deduplicated, in resolver order. Empty for an observation.
     pub(crate) pinned_addresses: Vec<IpAddr>,
+    pub(crate) nat64_epoch: Option<u64>,
 }
 
 impl ResolvedEndpointRecord {
@@ -96,14 +101,23 @@ impl MappingLookup {
         &self,
         plan: &DestinationValidationPlan,
     ) -> Result<DestinationValidationPlan, MappingLookupError> {
+        self.pinned_plan_for_gateway(plan, None)
+    }
+
+    pub(crate) fn pinned_plan_for_gateway(
+        &self,
+        plan: &DestinationValidationPlan,
+        startup_gateway: Option<IpAddr>,
+    ) -> Result<DestinationValidationPlan, MappingLookupError> {
         if self.record.is_observation() {
             return Err(MappingLookupError::EndpointMismatch);
         }
-        let addresses = filter_resolved_addresses(
+        let addresses = filter_mapping_addresses(
             plan,
             self.record.normalized_name.as_str(),
             self.port,
             &self.record.pinned_addresses,
+            startup_gateway,
         )
         .map_err(|_| MappingLookupError::InvalidMapping)?;
         build_pinned_validation_plan(addresses).map_err(|_| MappingLookupError::InvalidMapping)
@@ -145,12 +159,12 @@ impl SyntheticPools {
             return Err(StoreConfigError::InvalidPool);
         }
         for address in [IpAddr::V4(*ipv4.start()), IpAddr::V4(*ipv4.end())] {
-            if openshell_core::net::is_always_blocked_ip(address) {
+            if openshell_core::net::is_always_blocked_net(ipnet::IpNet::from(address)) {
                 return Err(StoreConfigError::InvalidPool);
             }
         }
         for address in [IpAddr::V6(*ipv6.start()), IpAddr::V6(*ipv6.end())] {
-            if openshell_core::net::is_always_blocked_ip(address) {
+            if openshell_core::net::is_always_blocked_net(ipnet::IpNet::from(address)) {
                 return Err(StoreConfigError::InvalidPool);
             }
         }
@@ -252,6 +266,7 @@ struct Publication {
     policy_generation: u64,
     ttl: Duration,
     pinned_addresses: Vec<IpAddr>,
+    nat64_epoch: Option<u64>,
 }
 
 struct StoreState {
@@ -351,6 +366,7 @@ impl ResolvedEndpointStore {
                 policy_generation: request.policy_generation,
                 ttl: request.ttl,
                 pinned_addresses,
+                nat64_epoch: request.nat64_epoch,
             },
             now,
         )
@@ -380,6 +396,7 @@ impl ResolvedEndpointStore {
                 policy_generation,
                 ttl: super::MAX_MAPPING_TTL,
                 pinned_addresses: Vec::new(),
+                nat64_epoch: None,
             },
             now,
         )
@@ -405,6 +422,7 @@ impl ResolvedEndpointStore {
             policy_generation,
             ttl,
             pinned_addresses,
+            nat64_epoch,
         } = publication;
         let family = key.family;
         let mut state = self.state.write().map_err(|_| PublishError::LockPoisoned)?;
@@ -454,14 +472,16 @@ impl ResolvedEndpointStore {
             address
         };
 
-        // Defense in depth for callers outside the OPA generation guard: a
-        // delayed publication from an older generation must never replace a
-        // newer live correlation for the same name.
-        if state
-            .records
-            .get(&synthetic_address)
-            .is_some_and(|record| record.policy_generation > policy_generation)
-        {
+        // Defense in depth for callers outside the OPA generation and NAT64
+        // epoch guards: a delayed publication from an older policy generation
+        // or NAT64 verification epoch must never replace a newer live record.
+        if state.records.get(&synthetic_address).is_some_and(|record| {
+            record.policy_generation > policy_generation
+                || matches!(
+                    (record.nat64_epoch, nat64_epoch),
+                    (Some(existing), Some(incoming)) if existing > incoming
+                )
+        }) {
             return Err(PublishError::StalePolicy);
         }
 
@@ -476,6 +496,7 @@ impl ResolvedEndpointStore {
             created_at: now,
             expires_at: now + ttl,
             pinned_addresses,
+            nat64_epoch,
         };
         state.expired_allocations.remove(&synthetic_address);
         state.records.insert(synthetic_address, record.clone());
@@ -616,6 +637,7 @@ mod tests {
             policy_generation: generation,
             ttl,
             pinned_addresses: vec!["203.0.113.8".parse().unwrap()],
+            nat64_epoch: None,
         }
     }
 

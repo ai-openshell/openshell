@@ -6,15 +6,18 @@
 #[cfg(test)]
 use openshell_sandbox_backend::test_support as rpc_test;
 
-use crate::policy_dns::resolver::MAX_DNS_MESSAGE_BYTES;
+use crate::policy_dns::GatewayPin;
+use crate::policy_dns::resolver::{
+    MAX_DNS_MESSAGE_BYTES, is_unscoped_link_local, is_usable_resolver_ip,
+};
 use crate::policy_dns::store::{ResolvedEndpointStore, StoreConfig, SyntheticPools};
 use crate::policy_dns::{POLICY_LOCAL_ADDRESS, PolicyDnsService, SocketTrustedResolver, wire};
 use crate::policy_engine::PolicyEngine;
 use futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
-use miette::{IntoDiagnostic, Result, WrapErr};
+use miette::{IntoDiagnostic, Result};
 use openshell_core::net::set_tcp_nodelay_best_effort;
-use openshell_isolation_interface::contract::{DnsTransport, PendingDnsQuery};
-use openshell_ocsf::{ConfigStateChangeBuilder, SeverityId, StateId, StatusId};
+use openshell_isolation_interface::contract::{DnsTransport, MediationTiming, PendingDnsQuery};
+use openshell_ocsf::{ConfigStateChangeBuilder, OcsfEvent, SeverityId, StateId, StatusId};
 use openshell_sandbox_backend::NetworkMediationSource;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -48,10 +51,10 @@ async fn accept_mediated_dns(source: Arc<NetworkMediationSource>) -> PendingDnsQ
 pub(crate) struct PolicyDnsRuntimeConfig {
     pub(crate) ipv4_cidr: ipnet::Ipv4Net,
     pub(crate) ipv6_cidr: ipnet::Ipv6Net,
+    mcp_door: crate::gateway_mcp_door::DoorSwitch,
     pools: SyntheticPools,
     ipv6_egress: bool,
-    trusted_resolver: Option<SocketAddr>,
-    mcp_door: crate::gateway_mcp_door::DoorSwitch,
+    resolver: Option<SocketTrustedResolver>,
 }
 
 impl PolicyDnsRuntimeConfig {
@@ -84,11 +87,18 @@ impl PolicyDnsRuntimeConfig {
         Ok(Self {
             ipv4_cidr,
             ipv6_cidr,
+            mcp_door: crate::gateway_mcp_door::DoorSwitch::default(),
             pools,
             ipv6_egress: false,
-            trusted_resolver: None,
-            mcp_door: crate::gateway_mcp_door::DoorSwitch::default(),
+            resolver: None,
         })
+    }
+
+    /// Answer `openshell.local` while the sandbox's door `switch` is on.
+    #[must_use]
+    pub(crate) fn with_mcp_door(mut self, switch: crate::gateway_mcp_door::DoorSwitch) -> Self {
+        self.mcp_door = switch;
+        self
     }
 
     /// Answer AAAA queries from the synthetic IPv6 pool instead of returning
@@ -99,23 +109,134 @@ impl PolicyDnsRuntimeConfig {
         self
     }
 
-    /// Answer `openshell.local` while the sandbox's door `switch` is on.
+    /// Share the startup-probed trusted resolver so steady-state lookups reuse
+    /// its cached NAT64 discovery without re-probing.
     #[must_use]
-    pub(crate) fn with_mcp_door(mut self, switch: crate::gateway_mcp_door::DoorSwitch) -> Self {
-        self.mcp_door = switch;
+    pub(crate) fn with_resolver(mut self, resolver: Option<SocketTrustedResolver>) -> Self {
+        self.resolver = resolver;
         self
     }
 
     /// Use `server` instead of the resolver chosen by [`trusted_resolver`].
     #[cfg(test)]
     pub(crate) fn with_trusted_resolver(mut self, server: SocketAddr) -> Self {
-        self.trusted_resolver = Some(server);
+        self.resolver = Some(SocketTrustedResolver::new(server));
         self
     }
 
-    fn upstream(&self) -> Result<SocketAddr> {
-        self.trusted_resolver.map_or_else(trusted_resolver, Ok)
+    fn upstream(&self) -> Result<SocketTrustedResolver> {
+        self.resolver.clone().map_or_else(trusted_resolver, Ok)
     }
+
+    fn service(
+        self,
+        policy: PolicyEngine,
+        resolver: SocketTrustedResolver,
+        trusted_host_gateway: Option<GatewayPin>,
+    ) -> Result<Arc<PolicyDnsService>> {
+        let config = StoreConfig::new(self.pools, MAX_MAPPINGS)
+            .map_err(|error| miette::miette!(error.to_string()))?;
+        Ok(Arc::new(
+            PolicyDnsService::new(
+                policy,
+                resolver,
+                Arc::new(ResolvedEndpointStore::new(config)),
+                trusted_host_gateway,
+            )
+            .with_mcp_door(self.mcp_door),
+        ))
+    }
+}
+
+impl PolicyDnsService {
+    /// Explicit proxies also need fresh NAT64 verification. Without a DNS
+    /// runtime, use the startup resolver without binding any DNS listeners.
+    pub(crate) fn for_proxy(
+        runtime_service: Option<Arc<Self>>,
+        policy: &PolicyEngine,
+        resolver: Option<SocketTrustedResolver>,
+    ) -> Result<Option<Arc<Self>>> {
+        if runtime_service.is_some() {
+            return Ok(runtime_service);
+        }
+        resolver
+            .map(|resolver| {
+                PolicyDnsRuntimeConfig::for_epoch(0)?.service(policy.clone(), resolver, None)
+            })
+            .transpose()
+    }
+}
+
+fn startup_ready_event(
+    ipv6_egress: bool,
+    upstream_servers: &[SocketAddr],
+    message: impl FnOnce(&str) -> String,
+) -> OcsfEvent {
+    let servers = upstream_servers
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    ConfigStateChangeBuilder::new(openshell_ocsf::ctx::ctx())
+        .severity(SeverityId::Informational)
+        .status(StatusId::Success)
+        .state(StateId::Enabled, "ready")
+        .unmapped("ipv6_egress", ipv6_egress)
+        .unmapped("upstream_servers", serde_json::json!(servers))
+        .message(message(&servers.join(", ")))
+        .build()
+}
+
+fn mediated_lookup_deadline(
+    timing: &MediationTiming,
+    lookup_timeout: std::time::Duration,
+) -> tokio::time::Instant {
+    let elapsed = timing
+        .sandbox_notification_to_queue
+        .saturating_add(timing.sandbox_queue_wait)
+        .saturating_add(timing.supervisor_received_at.elapsed());
+    tokio::time::Instant::now() + lookup_timeout.saturating_sub(elapsed)
+}
+
+async fn handle_mediated_query<R: crate::policy_dns::TrustedResolver>(
+    service: &PolicyDnsService<R>,
+    transport: DnsTransport,
+    message: &[u8],
+    ipv6_egress: bool,
+    lookup_deadline: tokio::time::Instant,
+) -> std::result::Result<Vec<u8>, openshell_isolation_interface::contract::BackendError> {
+    let is_tcp = matches!(transport, DnsTransport::Tcp);
+    let now = tokio::time::Instant::now();
+    let headroom = (service.lookup_timeout() / 16).min(std::time::Duration::from_millis(50));
+    let resolve_deadline = lookup_deadline
+        .checked_sub(headroom)
+        .filter(|deadline| *deadline > now)
+        .unwrap_or(lookup_deadline);
+    let result = tokio::time::timeout_at(lookup_deadline, async {
+        if is_tcp {
+            wire::handle_tcp_query_with_options(
+                service,
+                message,
+                ipv6_egress,
+                Some(resolve_deadline),
+            )
+            .await
+        } else {
+            wire::handle_udp_query_with_options(
+                service,
+                message,
+                ipv6_egress,
+                Some(resolve_deadline),
+            )
+            .await
+        }
+    })
+    .await
+    .unwrap_or_else(|_| wire::servfail_response(message, is_tcp));
+    result.map_err(|error| {
+        openshell_isolation_interface::contract::BackendError::Process(format!(
+            "policy DNS response failed: {error}"
+        ))
+    })
 }
 
 pub(crate) struct PolicyDnsRuntime {
@@ -133,21 +254,15 @@ impl PolicyDnsRuntime {
         config: PolicyDnsRuntimeConfig,
         mut engine_ready: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
-        let upstream = config.upstream()?;
+        let resolver = config.upstream()?;
+        let upstream_servers = resolver.servers_snapshot();
         let ipv6_egress = config.ipv6_egress;
-        let store = Arc::new(ResolvedEndpointStore::new(
-            StoreConfig::new(config.pools, MAX_MAPPINGS)
-                .map_err(|error| miette::miette!(error.to_string()))?,
-        ));
-        let service = Arc::new(
-            PolicyDnsService::new(
-                policy,
-                SocketTrustedResolver::new(upstream),
-                store.clone(),
-                trusted_host_gateway,
-            )
-            .with_mcp_door(config.mcp_door),
-        );
+        let service = config.service(
+            policy,
+            resolver,
+            trusted_host_gateway.map(GatewayPin::Backend),
+        )?;
+        let store = service.store.clone();
         let dns_service = service.clone();
         let task = tokio::spawn(async move {
             if engine_ready.wait_for(|ready| *ready).await.is_err() {
@@ -167,21 +282,16 @@ impl PolicyDnsRuntime {
                 let service = dns_service.clone();
                 tokio::spawn(async move {
                     let timing = query.timing.clone();
-                    let response = match query.transport {
-                        DnsTransport::Udp => {
-                            wire::handle_udp_query_with_ipv6(&service, &query.message, ipv6_egress)
-                                .await
-                        }
-                        DnsTransport::Tcp => {
-                            wire::handle_tcp_query_with_ipv6(&service, &query.message, ipv6_egress)
-                                .await
-                        }
-                    }
-                    .map_err(|error| {
-                        openshell_isolation_interface::contract::BackendError::Process(format!(
-                            "policy DNS response failed: {error}"
-                        ))
-                    });
+                    let lookup_deadline =
+                        mediated_lookup_deadline(&timing, service.lookup_timeout());
+                    let response = handle_mediated_query(
+                        &service,
+                        query.transport,
+                        &query.message,
+                        ipv6_egress,
+                        lookup_deadline,
+                    )
+                    .await;
                     if query.response.send(response).is_err() {
                         tracing::warn!("sandbox DNS response channel closed before delivery");
                     }
@@ -208,18 +318,14 @@ impl PolicyDnsRuntime {
                 let _ = expiry_store.expire(std::time::Instant::now());
             }
         });
-        crate::telemetry::egress_emit!(
-            ConfigStateChangeBuilder::new(openshell_ocsf::ctx::ctx())
-                .severity(SeverityId::Informational)
-                .status(StatusId::Success)
-                .state(StateId::Enabled, "ready")
-                .unmapped("ipv6_egress", ipv6_egress)
-                .message(format!(
-                    "Policy DNS connected to isolation boundary (IPv6 egress {})",
-                    if ipv6_egress { "enabled" } else { "disabled" }
-                ))
-                .build()
-        );
+        crate::telemetry::egress_emit!(startup_ready_event(
+            ipv6_egress,
+            &upstream_servers,
+            |servers| format!(
+                "Policy DNS connected to isolation boundary (IPv6 egress {}, upstream {servers})",
+                if ipv6_egress { "enabled" } else { "disabled" },
+            ),
+        ));
         Ok(Self {
             service,
             tasks: vec![task, expiry_task],
@@ -234,21 +340,15 @@ impl PolicyDnsRuntime {
         config: PolicyDnsRuntimeConfig,
         engine_ready: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
-        let upstream = config.upstream()?;
+        let resolver = config.upstream()?;
+        let upstream_servers = resolver.servers_snapshot();
         let ipv6_egress = config.ipv6_egress;
-        let store = Arc::new(ResolvedEndpointStore::new(
-            StoreConfig::new(config.pools, MAX_MAPPINGS)
-                .map_err(|error| miette::miette!(error.to_string()))?,
-        ));
-        let service = Arc::new(
-            PolicyDnsService::new(
-                policy,
-                SocketTrustedResolver::new(upstream),
-                store.clone(),
-                trusted_host_gateway,
-            )
-            .with_mcp_door(config.mcp_door),
-        );
+        let service = config.service(
+            policy,
+            resolver,
+            trusted_host_gateway.map(GatewayPin::Hosts),
+        )?;
+        let store = service.store.clone();
         let address = udp.local_addr().into_diagnostic()?;
 
         let udp_service = service.clone();
@@ -331,15 +431,11 @@ impl PolicyDnsRuntime {
             }
         });
 
-        crate::telemetry::egress_emit!(
-            ConfigStateChangeBuilder::new(openshell_ocsf::ctx::ctx())
-                .severity(SeverityId::Informational)
-                .status(StatusId::Success)
-                .state(StateId::Enabled, "ready")
-                .unmapped("ipv6_egress", ipv6_egress)
-                .message(format!("Policy DNS listening on {address}"))
-                .build()
-        );
+        crate::telemetry::egress_emit!(startup_ready_event(
+            ipv6_egress,
+            &upstream_servers,
+            |servers| format!("Policy DNS listening on {address} (upstream {servers})"),
+        ));
         Ok(Self {
             service,
             tasks: vec![udp_task, tcp_task, expiry_task],
@@ -356,15 +452,17 @@ impl Drop for PolicyDnsRuntime {
 }
 
 /// The resolver policy DNS queries upstream. An explicit launcher setting wins;
-/// otherwise the first usable literal `/etc/resolv.conf` nameserver is used.
-/// Unscoped IPv6 link-local entries (`fe80::/10` without a `%scope`) are skipped,
-/// because a socket cannot reach them, and the next entry is used. If the file
-/// holds only such entries, supervisor startup fails with a configuration error.
-pub(crate) fn trusted_resolver() -> Result<SocketAddr> {
-    resolve_trusted_resolver(
-        std::env::var_os(openshell_core::sandbox_env::TRUSTED_DNS_SERVER),
-        trusted_resolver_from_resolv_conf,
-    )
+/// otherwise `/etc/resolv.conf` is tracked dynamically so host DNS changes take
+/// effect without restarting the supervisor. Link-local IPv6 resolvers need
+/// an interface scope, which only the explicit setting can provide.
+pub(crate) fn trusted_resolver() -> Result<SocketTrustedResolver> {
+    static HOST: std::sync::Mutex<Option<SocketTrustedResolver>> = std::sync::Mutex::new(None);
+    SocketTrustedResolver::for_host(&HOST, || {
+        resolve_trusted_resolver(
+            std::env::var_os(openshell_core::sandbox_env::TRUSTED_DNS_SERVER),
+            || SocketTrustedResolver::from_resolv_conf("/etc/resolv.conf"),
+        )
+    })
 }
 
 /// An explicit setting never falls back: a malformed value is an error. That
@@ -373,8 +471,8 @@ pub(crate) fn trusted_resolver() -> Result<SocketAddr> {
 /// different resolver; unset the variable to get the `/etc/resolv.conf` behaviour.
 fn resolve_trusted_resolver(
     explicit: Option<std::ffi::OsString>,
-    fallback: impl FnOnce() -> Result<SocketAddr>,
-) -> Result<SocketAddr> {
+    fallback: impl FnOnce() -> Result<SocketTrustedResolver>,
+) -> Result<SocketTrustedResolver> {
     let Some(value) = explicit else {
         return fallback();
     };
@@ -384,7 +482,7 @@ fn resolve_trusted_resolver(
             openshell_core::sandbox_env::TRUSTED_DNS_SERVER
         )
     })?;
-    parse_trusted_resolver(&value)
+    Ok(SocketTrustedResolver::new(parse_trusted_resolver(&value)?))
 }
 
 fn parse_trusted_resolver(value: &str) -> Result<SocketAddr> {
@@ -414,66 +512,13 @@ fn parse_trusted_resolver(value: &str) -> Result<SocketAddr> {
             openshell_core::sandbox_env::TRUSTED_DNS_SERVER
         ));
     }
-    let ip = address.ip();
-    let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
-    if ip.is_unspecified() || ip.is_multicast() || broadcast || address.port() == 0 {
+    if !is_usable_resolver_ip(address.ip()) || address.port() == 0 {
         return Err(miette::miette!(
             "{} must name a usable resolver address (not unspecified, multicast or broadcast, and a non-zero port), got {value:?}",
             openshell_core::sandbox_env::TRUSTED_DNS_SERVER
         ));
     }
     Ok(address)
-}
-
-/// An IPv6 link-local address with scope id 0 does not say which interface it is on.
-fn is_unscoped_link_local(address: SocketAddr) -> bool {
-    matches!(address, SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() && v6.scope_id() == 0)
-}
-
-pub(crate) fn trusted_resolver_from_resolv_conf() -> Result<SocketAddr> {
-    let contents = std::fs::read_to_string("/etc/resolv.conf")
-        .into_diagnostic()
-        .wrap_err("failed to read trusted supervisor resolver configuration")?;
-    resolver_from_resolv_conf_contents(&contents)
-}
-
-fn resolver_from_resolv_conf_contents(contents: &str) -> Result<SocketAddr> {
-    // The first unscoped link-local nameserver that was skipped, kept so the error can name it.
-    let mut skipped_link_local = None;
-    for line in contents.lines() {
-        let line = line.split('#').next().unwrap_or_default();
-        let mut fields = line.split_whitespace();
-        if fields.next() != Some("nameserver") {
-            continue;
-        }
-        let Some(value) = fields.next() else {
-            continue;
-        };
-        if let Ok(ip) = value.parse::<IpAddr>() {
-            let address = SocketAddr::new(ip, 53);
-            // Same rule as the explicit setting: skip an unscoped link-local nameserver
-            // and keep looking, so a later usable nameserver still wins.
-            if is_unscoped_link_local(address) {
-                skipped_link_local.get_or_insert(ip);
-                continue;
-            }
-            return Ok(address);
-        }
-    }
-    if let Some(ip) = skipped_link_local {
-        // The file does have a literal nameserver; it was rejected for the missing scope, so
-        // saying that none is configured would send the operator looking for the wrong problem.
-        return Err(miette::miette!(
-            "the nameserver {ip} in supervisor /etc/resolv.conf is an IPv6 link-local address \
-             and needs an interface scope, and no other usable nameserver is listed. Add a \
-             nameserver with an IPv4 or global IPv6 address to /etc/resolv.conf, or set {} to \
-             the scoped address, for example [{ip}%5]:53 (5 is an interface index)",
-            openshell_core::sandbox_env::TRUSTED_DNS_SERVER
-        ));
-    }
-    Err(miette::miette!(
-        "no literal nameserver is configured in supervisor /etc/resolv.conf"
-    ))
 }
 
 #[cfg(test)]
@@ -590,58 +635,6 @@ mod tests {
     }
 
     #[test]
-    fn resolv_conf_skips_an_unscoped_link_local_nameserver_and_keeps_the_next() {
-        let contents = "nameserver fe80::1\nnameserver 10.0.0.2\n";
-        assert_eq!(
-            resolver_from_resolv_conf_contents(contents)
-                .unwrap()
-                .to_string(),
-            "10.0.0.2:53"
-        );
-        // A global IPv6 nameserver listed first is still used.
-        assert_eq!(
-            resolver_from_resolv_conf_contents("nameserver 2001:db8::1\n")
-                .unwrap()
-                .to_string(),
-            "[2001:db8::1]:53"
-        );
-    }
-
-    #[test]
-    fn resolv_conf_with_only_an_unscoped_link_local_nameserver_is_an_error() {
-        let message = resolver_from_resolv_conf_contents("nameserver fe80::1\n")
-            .unwrap_err()
-            .to_string();
-
-        // The error names the rejected nameserver and the missing scope, and says what to do,
-        // instead of claiming that no nameserver is configured.
-        assert!(message.contains("fe80::1"), "{message}");
-        assert!(message.contains("interface scope"), "{message}");
-        assert!(
-            message.contains(openshell_core::sandbox_env::TRUSTED_DNS_SERVER),
-            "{message}"
-        );
-        assert!(message.contains("[fe80::1%5]:53"), "{message}");
-        assert!(!message.contains("no literal nameserver"), "{message}");
-    }
-
-    #[test]
-    fn resolv_conf_without_any_nameserver_still_reports_that_none_is_configured() {
-        // Control: the scope message is only for a rejected link-local nameserver.
-        for contents in [
-            "",
-            "# no nameservers\nsearch example.test\n",
-            "nameserver ns.test\n",
-        ] {
-            let message = resolver_from_resolv_conf_contents(contents)
-                .unwrap_err()
-                .to_string();
-            assert!(message.contains("no literal nameserver"), "{message}");
-            assert!(!message.contains("interface scope"), "{message}");
-        }
-    }
-
-    #[test]
     fn explicit_resolver_trims_tabs_and_newlines() {
         assert_eq!(
             parse_trusted_resolver("\t10.0.0.1\n").unwrap().to_string(),
@@ -675,14 +668,18 @@ mod tests {
             panic!("resolv.conf must not be read when a resolver is set")
         })
         .unwrap();
-        assert_eq!(resolved.to_string(), "10.1.2.3:53");
+        assert_eq!(
+            resolved.servers_snapshot(),
+            vec!["10.1.2.3:53".parse::<SocketAddr>().unwrap()]
+        );
     }
 
     #[test]
     fn without_an_explicit_resolver_resolv_conf_is_used() {
+        let expected: SocketAddr = "192.0.2.9:53".parse().unwrap();
         let resolved =
-            resolve_trusted_resolver(None, || Ok("192.0.2.9:53".parse().unwrap())).unwrap();
-        assert_eq!(resolved.to_string(), "192.0.2.9:53");
+            resolve_trusted_resolver(None, || Ok(SocketTrustedResolver::new(expected))).unwrap();
+        assert_eq!(resolved.servers_snapshot(), vec![expected]);
     }
 
     #[test]
@@ -793,5 +790,249 @@ mod tests {
         assert_eq!(ipv4_capacity, 512);
         assert_eq!(ipv6_capacity, 512);
         assert_eq!(MAX_MAPPINGS, ipv4_capacity + ipv6_capacity);
+    }
+
+    #[test]
+    fn startup_ready_event_records_upstream_servers_and_ipv6_egress() {
+        let servers = [
+            "192.0.2.1:53".parse::<SocketAddr>().unwrap(),
+            "198.51.100.2:53".parse::<SocketAddr>().unwrap(),
+        ];
+        let event = startup_ready_event(true, &servers, |list| {
+            format!("Policy DNS ready (upstream {list})")
+        });
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["unmapped"]["ipv6_egress"], true);
+        assert_eq!(
+            json["unmapped"]["upstream_servers"],
+            serde_json::json!(["192.0.2.1:53", "198.51.100.2:53"])
+        );
+    }
+
+    #[test]
+    fn mediated_lookup_deadline_deducts_prior_mediation_wait() {
+        let timeout = std::time::Duration::from_secs(8);
+        let timing = MediationTiming {
+            sandbox_notification_to_queue: std::time::Duration::from_secs(2),
+            sandbox_queue_wait: std::time::Duration::from_secs(3),
+            supervisor_received_at: std::time::Instant::now(),
+        };
+        let deadline = mediated_lookup_deadline(&timing, timeout);
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            remaining <= std::time::Duration::from_secs(3)
+                && remaining >= std::time::Duration::from_secs(2),
+            "expected ~3s remaining budget, got {remaining:?}"
+        );
+
+        let exhausted = MediationTiming {
+            sandbox_notification_to_queue: std::time::Duration::from_secs(5),
+            sandbox_queue_wait: std::time::Duration::from_secs(5),
+            supervisor_received_at: std::time::Instant::now(),
+        };
+        let exhausted_deadline = mediated_lookup_deadline(&exhausted, timeout);
+        assert!(
+            exhausted_deadline.saturating_duration_since(tokio::time::Instant::now())
+                <= std::time::Duration::from_millis(50)
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_gateway_alias_rechecks_failed_startup_discovery_before_publishing() {
+        use crate::policy_dns::resolver::tests::{dns_response, spawn_mock_dns};
+        use hickory_proto::op::{Message, Query, ResponseCode};
+        use hickory_proto::rr::{Name, RData, RecordType, rdata::AAAA};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let _guard = crate::test_support::lock_nat64_test().await;
+        let gateway: IpAddr = "fd00:10::5054:ff:fe12:3456".parse().unwrap();
+        let mut query = Message::query();
+        query.add_query(Query::query(
+            Name::from_ascii("host.openshell.internal.").unwrap(),
+            RecordType::AAAA,
+        ));
+        let wire = query.to_vec().unwrap();
+
+        for recovered in [false, true] {
+            let ready = Arc::new(AtomicBool::new(false));
+            let upstream = Arc::clone(&ready);
+            let (server, hits, task) = spawn_mock_dns(move |request| {
+                // The gateway is pinned by the backend. Only discovery may go upstream.
+                assert_eq!(request.queries[0].name.to_ascii(), "ipv4only.arpa.");
+                let code = if upstream.load(Ordering::Acquire) {
+                    ResponseCode::NoError
+                } else {
+                    ResponseCode::ServFail
+                };
+                Some(dns_response(request, code, Vec::new()))
+            })
+            .await;
+            let resolver = SocketTrustedResolver::new(server);
+            assert!(resolver.discover_nat64().await.is_err());
+            ready.store(recovered, Ordering::Release);
+            let config = PolicyDnsRuntimeConfig::for_epoch(0).unwrap();
+            let policy = PolicyEngine::from(Arc::new(
+                crate::opa::OpaEngine::from_strings(
+                    include_str!("../../data/sandbox-policy.rego"),
+                    r"
+network_policies:
+  gateway:
+    name: gateway
+    endpoints:
+      - { host: host.openshell.internal, port: 8080, protocol: tcp }
+    binaries: [{ path: /usr/bin/python3 }]
+",
+                )
+                .unwrap(),
+            ));
+            let store = Arc::new(ResolvedEndpointStore::new(
+                StoreConfig::new(config.pools, MAX_MAPPINGS).unwrap(),
+            ));
+            let service =
+                PolicyDnsService::new(policy, resolver, store, Some(GatewayPin::Backend(gateway)));
+            let mut framed = u16::try_from(wire.len()).unwrap().to_be_bytes().to_vec();
+            framed.extend_from_slice(&wire);
+            let mut synthetic = None;
+            for (transport, request, offset) in [
+                (DnsTransport::Udp, &wire, 0),
+                (DnsTransport::Tcp, &framed, 2),
+            ] {
+                let bytes = handle_mediated_query(
+                    &service,
+                    transport,
+                    request,
+                    true,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                )
+                .await
+                .unwrap();
+                if offset == 2 {
+                    assert_eq!(
+                        usize::from(u16::from_be_bytes([bytes[0], bytes[1]])),
+                        bytes.len() - 2
+                    );
+                }
+                let response = Message::from_vec(&bytes[offset..]).unwrap();
+                assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+                let RData::AAAA(AAAA(address)) = response.answers[0].data else {
+                    panic!("expected a synthetic IPv6 gateway address");
+                };
+                assert!(config.ipv6_cidr.contains(&address));
+                assert_eq!(*synthetic.get_or_insert(address), address);
+                let pinned = service.lookup_for_pin(address.into(), 8080).await.unwrap();
+                assert_eq!(pinned.record.pinned_addresses, [gateway]);
+                assert_eq!(pinned.record.nat64_epoch, Some(service.nat64_epoch()));
+            }
+            assert_eq!(
+                openshell_core::net::nat64::is_discovery_unverified(),
+                !recovered
+            );
+            assert_eq!(hits.load(Ordering::Acquire), 2);
+            let address = IpAddr::V6(synthetic.unwrap());
+            let stale = service.lookup_for_pin(address, 8080).await.unwrap();
+            service.store().expire(stale.record.expires_at).unwrap();
+            let refreshed = service.lookup_for_pin(address, 8080).await.unwrap();
+            assert!(refreshed.record.mapping_generation > stale.record.mapping_generation);
+            assert_eq!(refreshed.record.pinned_addresses, [gateway]);
+            assert_eq!(refreshed.record.nat64_epoch, Some(service.nat64_epoch()));
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_mediated_query_reserves_headroom_for_configured_fallback() {
+        use crate::policy_dns::{
+            AddressFamily, NormalizedName, TrustedAnswer, TrustedResolveError,
+        };
+        use hickory_proto::op::{Message, Query, ResponseCode};
+        use hickory_proto::rr::{Name, RecordType};
+
+        struct DeadlineFallbackResolver(std::time::Duration);
+
+        impl crate::policy_dns::TrustedResolver for DeadlineFallbackResolver {
+            async fn resolve(
+                &self,
+                _: &NormalizedName,
+                _: AddressFamily,
+            ) -> std::result::Result<TrustedAnswer, TrustedResolveError> {
+                Err(TrustedResolveError::Timeout)
+            }
+
+            async fn resolve_with_deadline(
+                &self,
+                _: &NormalizedName,
+                _: AddressFamily,
+                deadline: Option<tokio::time::Instant>,
+            ) -> std::result::Result<TrustedAnswer, TrustedResolveError> {
+                let deadline = deadline.expect("mediated query supplies resolve deadline");
+                tokio::time::sleep_until(deadline).await;
+                Ok(TrustedAnswer {
+                    addresses: vec!["2001:db8:44::1".parse().unwrap()],
+                    ttl: std::time::Duration::from_mins(1),
+                    config_epoch: None,
+                    nat64_epoch: Some(1),
+                })
+            }
+
+            fn nat64_epoch(&self) -> u64 {
+                1
+            }
+
+            fn lookup_timeout(&self) -> std::time::Duration {
+                self.0
+            }
+        }
+
+        let _guard = crate::test_support::lock_nat64_test().await;
+        openshell_core::net::nat64::replace_discovered_prefixes(Vec::new());
+        let policy = PolicyEngine::from(Arc::new(
+            crate::opa::OpaEngine::from_strings(
+                include_str!("../../data/sandbox-policy.rego"),
+                r"
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: fallback.example
+        port: 443
+    binaries:
+      - path: /usr/bin/curl
+",
+            )
+            .unwrap(),
+        ));
+        let store = Arc::new(ResolvedEndpointStore::new(
+            StoreConfig::new(
+                PolicyDnsRuntimeConfig::for_epoch(0).unwrap().pools,
+                MAX_MAPPINGS,
+            )
+            .unwrap(),
+        ));
+        let service = PolicyDnsService::new(
+            policy,
+            DeadlineFallbackResolver(std::time::Duration::from_millis(80)),
+            store,
+            None,
+        );
+        let mut query = Message::query();
+        query.metadata.id = 0x4242;
+        query.add_query(Query::query(
+            Name::from_ascii("fallback.example.").unwrap(),
+            RecordType::AAAA,
+        ));
+        let wire = query.to_vec().unwrap();
+        let response_wire = handle_mediated_query(
+            &service,
+            DnsTransport::Udp,
+            &wire,
+            true,
+            tokio::time::Instant::now() + std::time::Duration::from_millis(80),
+        )
+        .await
+        .unwrap();
+        let response = Message::from_vec(&response_wire).unwrap();
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(response.answers.len(), 1);
     }
 }

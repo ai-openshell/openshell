@@ -40,6 +40,8 @@ impl crate::policy_dns::TrustedResolver for FixedResolver {
         Ok(crate::policy_dns::TrustedAnswer {
             addresses: self.0.clone(),
             ttl: std::time::Duration::from_secs(30),
+            config_epoch: None,
+            nat64_epoch: None,
         })
     }
 }
