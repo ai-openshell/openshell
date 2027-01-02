@@ -117,6 +117,7 @@ Contributor and maintainer skills live in `.agents/skills/`. They are marked int
 | Triage          | `triage-issue`            | Assess and route community-filed issues                                                  |
 | Triage          | `triage-helper`           | Report an issue or PR submitter's profile and contribution history alongside `triage-issue`        |
 | Triage          | `label-issue`             | Classify accepted issues and PRs, correct labels, and migrate legacy associations                   |
+| Triage          | `summarize-review`        | Summarize verified Deimo requests for the Triage Engineer                                       |
 | Triage          | `review-triage-queue`     | Create a local, read-only queue report from GitHub intake                                           |
 | Triage          | `apply-triage-action`     | Apply, reject, or defer one explicitly selected triage recommendation                               |
 | Platform        | `helm-dev-environment`    | Start and manage the local Kubernetes development environment                                       |

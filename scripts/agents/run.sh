@@ -222,6 +222,14 @@ esac
 
 [[ -d "$AGENT_DIR" ]] || fail "missing agent directory: $AGENT_DIR"
 AGENT_DIR="$(cd "$AGENT_DIR" && pwd)"
+review_delivery=0
+if [[ "$AGENT_DIR" == "$ROOT_DIR/.agents/agents/labeler" && -n "${OPENSHELL_REVIEW_DATABASE:-}" && "$BUILD_ONLY" != 1 ]]; then
+    # Only hand off an assignment from the operator-approved labeler.
+    [[ "${LABELER_IMAGE_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ &&
+       "$AGENT_IMAGE" == "quay.io/ai-openshell/factory/labeler@$LABELER_IMAGE_DIGEST" ]] ||
+        fail "Review delivery requires the approved labeler image"
+    review_delivery=1
+fi
 MANIFEST_FILE="$AGENT_DIR/agent.yaml"
 [[ -f "$MANIFEST_FILE" ]] || fail "missing agent manifest: $MANIFEST_FILE"
 
@@ -1035,7 +1043,19 @@ run_agent_sandbox() {
 }
 
 log "Launching $AGENT_DISPLAY_NAME sandbox '$SANDBOX_NAME' on gateway '$GATEWAY'."
-run_agent_sandbox
+if [[ "$review_delivery" == 1 ]]; then
+    report="$PAYLOAD_PARENT/labeler.stdout"
+    status=0
+    run_agent_sandbox >"$report" || status=$?
+    cat "$report"
+    if [[ "$status" == 2 ]]; then
+        GH_TOKEN="${DEIMO_REVIEW_TOKEN:-}" uv run --no-project python "$ROOT_DIR/.agents/agents/escalation/run.py" \
+            --assignment "$USER_PROMPT" --report "$report" --database "$OPENSHELL_REVIEW_DATABASE" --apply
+    fi
+    if [[ "$status" != 0 ]]; then exit "$status"; fi
+else
+    run_agent_sandbox
+fi
 
 # Scope manifest settings to this sandbox so launches never change gateway-wide
 # behavior for other users. The supervisor picks them up on its settings poll.

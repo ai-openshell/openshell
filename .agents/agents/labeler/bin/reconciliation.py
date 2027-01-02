@@ -22,6 +22,7 @@ from pathlib import Path
 
 import checkpoint as checkpoint
 import evidence as evidence
+import human_review
 from github import GitHubClient
 from policy import format_report, is_inspected_source, plan_labels
 
@@ -257,6 +258,10 @@ def prepare(
         snapshot["_assessment_labels"] = sorted(assessment_labels)
         snapshot["assessment_only"] = bool(assessment_only)
         _hydrate(snapshot, api)
+        if pending := human_review.pending(snapshot):
+            return _report(
+                snapshot, "held", "Awaiting a documented triage decision"
+            ) | {"pending_review": pending}
         if not assessment_only:
             material = _material(snapshot)
             if discovery["status"] == "found" and not (
@@ -576,6 +581,10 @@ def _preview(snapshot, result, api, assessment, bookkeeping_label, executor):
                 "held" if current["eligibility"]["lifecycle"] == "hold" else "skipped",
                 current["eligibility"]["reason"],
             )
+        if pending := human_review.pending(current):
+            return _report(current, "held", "Awaiting a documented triage decision") | {
+                "pending_review": pending
+            }
         if set(snapshot["existing_labels"]) != set(current["existing_labels"]):
             return _report(snapshot, "stale", "Live labels changed since preparation")
         if not _same_material(snapshot, current, set(snapshot["existing_labels"])):
@@ -712,6 +721,14 @@ def apply(
                 bookkeeping_label=bookkeeping_label,
                 executor=executor,
             )
+            if (
+                report["status"] == "review_requested"
+                and executor
+                and executor.casefold() in actors
+            ):
+                report["review_id"] = human_review.fingerprint(
+                    snapshot, report["request_human_review"]
+                )
             if report["status"] != "preview":
                 return report
             if expected_preview is not None:

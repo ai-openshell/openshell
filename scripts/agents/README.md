@@ -8,6 +8,10 @@ and execution live in `runtime/harnesses/<name>/`.
 Agent-specific bundles live in `.agents/agents/<name>/`; see the
 [agent layout](../../.agents/agents/README.md).
 
+For a factory labeler with human review enabled, the launcher checks the approved
+image and passes blocked apply reports to the [escalation job](../../.agents/agents/escalation/README.md).
+The launcher preserves the blocked exit code. Preview never schedules a review.
+
 ## Directory Layout
 
 ```text
