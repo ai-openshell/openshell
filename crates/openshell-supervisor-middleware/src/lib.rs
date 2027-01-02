@@ -4507,10 +4507,13 @@ mod tests {
 
     #[test]
     fn external_registration_rejects_payload_limit_above_platform_maximum() {
-        let registration = external_registration(u64::MAX);
-        let error = validate_registration(&registration)
-            .expect_err("extreme payload limit must be rejected before allocation");
-        assert!(error.to_string().contains("platform maximum"));
+        let limit = 4 * 1024 * 1024;
+        validate_registration_config(&external_registration(limit)).expect("4 MiB is allowed");
+        for size in [limit + 1, u64::MAX] {
+            let error = validate_registration_config(&external_registration(size))
+                .expect_err("over-limit registration must fail before allocation");
+            assert!(error.to_string().contains("platform maximum"));
+        }
     }
 
     #[test]

@@ -5268,6 +5268,7 @@ mod trace_tests {
 
 #[cfg(test)]
 mod tests {
+    mod multimodal;
     mod protocol_fields;
 
     use super::*;
@@ -16169,6 +16170,8 @@ network_policies:
     /// an empty body. It rejects at `input_end` when `reject` is set, and
     /// records every preflight it receives.
     struct HookEchoRequestStage {
+        /// When set, withhold output until this exact fixture prefix matches.
+        required_prefix: &'static [u8],
         header_mutations: Vec<openshell_core::proto::HeaderMutation>,
         drop_body: bool,
         reject: bool,
@@ -16227,6 +16230,8 @@ network_policies:
                 http_request_hook_result,
             };
             let header_mutations = self.header_mutations.clone();
+            let prefix = self.required_prefix;
+            let mut required = prefix;
             let (drop_body, reject) = (self.drop_body, self.reject);
             let preflights = Arc::clone(&self.preflights);
             let (sender, receiver) = tokio::sync::mpsc::channel(4);
@@ -16250,6 +16255,9 @@ network_policies:
                                 ..Default::default()
                             })
                         }
+                        Some(http_request_hook_event::Event::Begin(_)) if !required.is_empty() => {
+                            continue;
+                        }
                         Some(http_request_hook_event::Event::Begin(_)) => {
                             http_request_hook_result::Result::OutputStart(HttpOutputStart {
                                 header_mutations: header_mutations.clone(),
@@ -16259,12 +16267,60 @@ network_policies:
                         Some(http_request_hook_event::Event::InputChunk(_)) if drop_body => {
                             continue;
                         }
+                        Some(http_request_hook_event::Event::InputChunk(chunk))
+                            if !required.is_empty() =>
+                        {
+                            let n = required.len().min(chunk.data.len());
+                            if chunk.data[..n] == required[..n] {
+                                required = &required[n..];
+                                if !required.is_empty() {
+                                    continue;
+                                }
+                                let start = HttpOutputStart {
+                                    output_body_bytes: declared,
+                                    ..Default::default()
+                                };
+                                for output in [
+                                    http_request_hook_result::Result::OutputStart(start),
+                                    http_request_hook_result::Result::OutputChunk(
+                                        HttpOutputChunk {
+                                            data: prefix.to_vec(),
+                                        },
+                                    ),
+                                ] {
+                                    if sender
+                                        .send(Ok(HttpRequestHookResult {
+                                            result: Some(output),
+                                        }))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                if chunk.data.len() == n {
+                                    continue;
+                                }
+                                http_request_hook_result::Result::OutputChunk(HttpOutputChunk {
+                                    data: chunk.data[n..].to_vec(),
+                                })
+                            } else {
+                                http_request_hook_result::Result::Deny(HttpDenial {
+                                    diagnostics: Some(MiddlewareDiagnostics {
+                                        reason_code: "unexpected_tools".into(),
+                                        ..Default::default()
+                                    }),
+                                })
+                            }
+                        }
                         Some(http_request_hook_event::Event::InputChunk(chunk)) => {
                             http_request_hook_result::Result::OutputChunk(HttpOutputChunk {
                                 data: chunk.data,
                             })
                         }
-                        Some(http_request_hook_event::Event::InputEnd(_)) if reject => {
+                        Some(http_request_hook_event::Event::InputEnd(_))
+                            if reject || !required.is_empty() =>
+                        {
                             http_request_hook_result::Result::Deny(HttpDenial {
                                 diagnostics: Some(MiddlewareDiagnostics {
                                     reason_code: "late_match".into(),
@@ -16338,6 +16394,7 @@ network_policies:
             let engine = OpaEngine::from_strings(TEST_POLICY, data).expect("test policy");
             engine.set_middleware_runner_for_tests(
                 openshell_supervisor_middleware::ChainRunner::new(Arc::new(HookEchoRequestStage {
+                    required_prefix: b"",
                     header_mutations: ["Traceparent", "Tracestate"]
                         .into_iter()
                         .map(|name| {
@@ -16601,6 +16658,7 @@ network_policies:
             let preflights = Arc::default();
             engine.set_middleware_runner_for_tests(
                 openshell_supervisor_middleware::ChainRunner::new(Arc::new(HookEchoRequestStage {
+                    required_prefix: b"",
                     header_mutations: Vec::new(),
                     drop_body: false,
                     reject: false,
@@ -16824,6 +16882,7 @@ network_policies:
             tonic::Status,
         > {
             HookEchoRequestStage {
+                required_prefix: b"",
                 drop_body: false,
                 header_mutations: Vec::new(),
                 reject: false,

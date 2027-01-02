@@ -41,7 +41,7 @@ timeout = "500ms"
 </ParamField>
 
 <ParamField path="max_payload_bytes" type="integer" required={true}>
-  Largest request body, response body, or WebSocket message the service inspects. Must be at most 4 MiB and no larger than the service advertises. May be `0` only when the service uses [HTTP hooks](/extensibility/supervisor-middleware/operations#http) and every binding advertises a `0` payload limit.
+  Set a limit in bytes for each buffered HTTP body, WebSocket text message or [DUPLEX chunk](/extensibility/supervisor-middleware/operations#stream-large-model-requests). A streamed HTTP body can exceed this value. OpenShell rejects a registration above 4 MiB or above the service’s advertised limit. May be `0` only when the service uses [HTTP hooks](/extensibility/supervisor-middleware/operations#http) and every binding advertises a `0` payload limit.
 </ParamField>
 
 <ParamField path="binding_policy" type="'dynamic' | 'allowlist' | 'exact'" default="dynamic">

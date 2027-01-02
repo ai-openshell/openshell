@@ -60,6 +60,17 @@ OpenShell applies middleware changes before it injects provider credentials. Mid
 
 Request output streams to the external service while the sandbox uploads. OpenShell instead buffers output when a stage selects WHOLE_BODY, the route needs SigV4 signing or body credential rewriting, or the request uses the forward proxy, HTTP/1.0, or `Upgrade`. JSON-RPC, MCP, and GraphQL endpoints also buffer output so OpenShell can check the replaced body against policy. Buffered output can be up to 10 MiB for SigV4 signing, 256 KiB for body credential rewriting, and 4 MiB otherwise. The preflight reports this limit to DUPLEX stages as `limits.max_output_body_bytes`. Larger output fails with `body_over_limit`.
 
+#### Stream Large Model Requests
+
+A 5 MiB image takes about 7 MB in a base64-encoded JSON request. On an HTTP/1.1 REST endpoint with credentials in headers, you can inspect that request with a streaming hook. Keep the [registration](/extensibility/supervisor-middleware/configure#use-your-own-middleware-service) and binding at or below 4 MiB. Set a positive `max_payload_bytes`. The service selects the mode at preflight.
+
+1. Bind `HTTP_REQUEST` at `PRE_CREDENTIALS` and require the HTTP hooks capability. Attach the service to the model host with `on_error: fail_closed`.
+2. Select `inspect.duplex` when preflight permits `DUPLEX`, including for chunked uploads with no declared length. Check `limits.max_output_body_bytes` for a route-specific limit. Deny requests you cannot inspect.
+3. Parse JSON across chunk boundaries. For a tools allowlist, withhold output until you can decide. If the tools list comes too late for your buffer budget, deny the request. Handle duplicate fields and malformed input according to the model endpoint's parsing rules.
+4. For an allowed request, send `output_start`, replay the held bytes and forward the remaining bytes in chunks within `limits.max_chunk_bytes`. Send `finish` after `input_end`.
+
+A late denial prevents completion but bytes already sent may have reached the provider. If the provider must receive nothing on denial, wait for the complete decision before sending any output.
+
 ### Responses
 
 Your service receives the response status, headers, and request context. It can return `continue_without_body` or choose a body mode with `inspect`.
