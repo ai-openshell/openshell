@@ -256,15 +256,16 @@ mod tests {
     // Deprecated PushSandboxLogs restores two public-only message roots;
     // peer forwarding can identify legacy ingestion without changing storage.
     // The unused legacy lease message and envelope field are deprecated.
-    // Peer discovery notifications carry an explicit workspace selector.
-    // Main adds SandboxParent to the public and durable closures; logging
-    // preserves that ownership and the durable/overlap fingerprints.
+    // Peer discovery notifications now carry an explicit workspace selector.
+    // WorkspaceSet extends public selectors without changing durable messages.
+    // SandboxParent joins the public and durable closures; logging preserves
+    // that ownership and the durable/overlap fingerprints.
     // JWT Bearer adds strategy 8 and profile fields 8 and 9. Public profiles
     // and durable refresh rows share the JwtBearerScopePlacement enum.
     // Provisioning-event imports add a public-only relay operation.
     // SandboxResources adds CPU and memory requests 4 and 5; empty mirrors the limit.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "8b7500a803b2082b136b87eb5b03c3acaa8e034ee6f57c5443248f3c6ef32bf1";
+        "13f9d2c7ac2c7ee0115aef254fc700f3288db3dcd554f42b3d146732c5c90dbd";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     // Fields 119 and 120 pin the JWT audience and scope placement at configuration.
@@ -835,7 +836,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (378, 34),
+                (379, 34),
                 (105, 24),
                 (89, 24),
                 PUBLIC_RPC_SCHEMA_SHA256,

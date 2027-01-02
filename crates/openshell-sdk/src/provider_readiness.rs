@@ -323,7 +323,8 @@ fn request_for_receipt(
 fn request_workspace(request: &GetSandboxProviderStatusRequest) -> Option<&str> {
     match request.workspace_scope.as_ref()?.selection.as_ref()? {
         workspace_selector::Selection::Workspace(workspace) => Some(workspace),
-        workspace_selector::Selection::AllWorkspaces(_) => None,
+        workspace_selector::Selection::AllWorkspaces(_)
+        | workspace_selector::Selection::Workspaces(_) => None,
     }
 }
 

@@ -198,6 +198,7 @@ comma-separated key-value pair to match and apply before pagination.
 openshell provider create --name public-pypi --type pypi --label env=dev --label team=ml
 openshell provider list --label-selector env=dev,team=ml
 openshell provider list --all-workspaces --label-selector team=ml --output json
+openshell provider list --workspaces team-ml team-research --output json
 openshell provider get public-pypi
 ```
 
@@ -205,6 +206,13 @@ Use an imported profile, such as `pypi` in this example. `get` displays labels;
 structured list output includes them. `--all-workspaces` requires Platform
 Admin access. Preserve the selector and workspace scope when passing the next
 `--page-token`. Labels cannot be changed or removed after provider creation.
+
+Use `--workspaces NAME...` on `sandbox list`, `sandbox template list`,
+`provider list`, or `service list` to select a bounded set of workspaces. The
+gateway requires access to every selected workspace, deduplicates and sorts the
+names, and binds pagination to the normalized set. `--workspaces` cannot be
+combined with `--all-workspaces`; service lists also cannot combine either
+cross-workspace option with a positional sandbox name.
 
 ### Inspect and manage provider profiles
 

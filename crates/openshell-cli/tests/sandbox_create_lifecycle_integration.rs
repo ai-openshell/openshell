@@ -53,7 +53,8 @@ fn selected_workspace(
         openshell_core::proto::datamodel::v1::workspace_selector::Selection::Workspace(
             workspace,
         ) => Some(workspace),
-        openshell_core::proto::datamodel::v1::workspace_selector::Selection::AllWorkspaces(_) => {
+        openshell_core::proto::datamodel::v1::workspace_selector::Selection::AllWorkspaces(_)
+        | openshell_core::proto::datamodel::v1::workspace_selector::Selection::Workspaces(_) => {
             None
         }
     }
@@ -2646,6 +2647,7 @@ async fn sandbox_template_list_and_delete_send_workspace_requests() {
                 "table",
                 "default",
                 false,
+                &[],
                 &tls,
             )
             .await
@@ -7061,6 +7063,7 @@ async fn sandbox_list_sends_the_parent_filter_and_labels_children() {
         "table",
         "default",
         false,
+        &[],
         &tls,
     )
     .await
@@ -7092,6 +7095,7 @@ async fn sandbox_list_by_parent_does_not_show_an_empty_page_from_a_gateway_that_
         "table",
         "default",
         false,
+        &[],
         &tls,
     )
     .await
@@ -7125,6 +7129,7 @@ async fn sandbox_list_by_parent_reports_a_gateway_that_ignores_the_filter() {
         "table",
         "default",
         false,
+        &[],
         &tls,
     )
     .await

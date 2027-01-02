@@ -11,7 +11,7 @@ import "google/protobuf/timestamp.proto";
 // Selects the workspace scope for a public API request.
 //
 // Requests that operate on one workspace require a non-empty `workspace`.
-// Cross-workspace requests additionally accept `all_workspaces` when documented.
+// Cross-workspace requests may also accept `workspaces` or `all_workspaces`.
 // An omitted selector is invalid for workspace-scoped operations.
 message WorkspaceSelector {
   oneof selection {
@@ -21,11 +21,20 @@ message WorkspaceSelector {
     // All workspaces the caller is authorized to access. Only supported by
     // requests that explicitly document cross-workspace behavior.
     AllWorkspaces all_workspaces = 2;
+    // An explicit finite set of workspaces. Only supported by collection-list
+    // and service-discovery requests that document finite-set selection.
+    WorkspaceSet workspaces = 3;
   }
 }
 
 // Marker for the all-workspaces selector variant.
 message AllWorkspaces {}
+
+// Supply 1 to 100 canonical workspace names. Duplicate names are
+// ignored and the remaining names are normalized in lexical order.
+message WorkspaceSet {
+  repeated string names = 1;
+}
 
 // Kubernetes-style metadata shared by all top-level OpenShell domain objects.
 //
